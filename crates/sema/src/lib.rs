@@ -4105,6 +4105,13 @@ impl Checker {
                         lhs.location().unwrap_or(span));
                     self.warn_implicit_sign_conversion(&right, &common,
                         rhs.location().unwrap_or(span));
+                    // The usual arithmetic conversions apply before the
+                    // operation, just as for an implicit assignment. Reuse
+                    // the same precision and constant-fit diagnostics.
+                    self.warn_implicit_float_conversion(&left, &common,
+                        lhs.location().unwrap_or(span));
+                    self.warn_implicit_float_conversion(&right, &common,
+                        rhs.location().unwrap_or(span));
                 }
                 let left = self.convert(left, &common);
                 let right = self.convert(right, &common);
@@ -4347,6 +4354,10 @@ impl Checker {
                     self.warn_implicit_sign_conversion(&lhs, &computation_ty, lhs_span);
                 }
                 self.warn_implicit_sign_conversion(&rhs_checked, &rhs_ty, rhs_span);
+                if !pointer_arithmetic && arithmetic {
+                    self.warn_implicit_float_conversion(&lhs, &computation_ty, lhs_span);
+                    self.warn_implicit_float_conversion(&rhs_checked, &rhs_ty, rhs_span);
+                }
                 if !pointer_arithmetic {
                     // GCC classifies a narrowed compound store as
                     // -Wconversion, not -Wsign-conversion. At equal widths

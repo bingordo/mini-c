@@ -597,3 +597,67 @@ fn decimal_subnormal_float_warning_uses_same_rounding_as_codegen() {
         &["-Wfloat-conversion"]);
     assert_eq!(reports.len(), 1, "{reports:?}");
 }
+
+#[test]
+fn mixed_float_arithmetic_warns_only_for_inexact_integer_operand() {
+    let reports = warnings(
+        "float f(float x, int y) { return x + y; }", &["-Wconversion"]);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].warning_group, Some("conversion"));
+}
+
+#[test]
+fn mixed_double_arithmetic_can_preserve_all_int_values() {
+    let reports = warnings(
+        "double f(double x, int y) { return x + y; }", &["-Wconversion"]);
+    assert!(reports.is_empty(), "{reports:?}");
+}
+
+#[test]
+fn exactly_representable_arithmetic_constant_does_not_warn() {
+    let reports = warnings(
+        "float f(float x) { return x + 16777216; }",
+        &["-Wconversion"]);
+    assert!(reports.is_empty(), "{reports:?}");
+}
+
+#[test]
+fn inexact_arithmetic_constant_reports_float_conversion() {
+    let reports = warnings(
+        "float f(float x) { return x + 16777217; }",
+        &["-Wconversion"]);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].warning_group, Some("float-conversion"));
+}
+
+#[test]
+fn arithmetic_explicit_cast_is_not_an_implicit_conversion() {
+    let reports = warnings(
+        "float f(float x, int y) { return x + (float)y; }",
+        &["-Wconversion"]);
+    assert!(reports.is_empty(), "{reports:?}");
+}
+
+#[test]
+fn compound_float_arithmetic_checks_rhs_precision() {
+    let reports = warnings(
+        "float f(float x, int y) { x += y; return x; }",
+        &["-Wconversion"]);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].warning_group, Some("conversion"));
+}
+
+#[test]
+fn compound_float_arithmetic_explicit_cast_suppresses_rhs_warning() {
+    let reports = warnings(
+        "float f(float x, int y) { x += (float)y; return x; }",
+        &["-Wconversion"]);
+    assert!(reports.is_empty(), "{reports:?}");
+}
+
+#[test]
+fn floating_arithmetic_warnings_remain_disabled_under_wall() {
+    let reports = warnings(
+        "float f(float x, int y) { return x + y; }", &["-Wall"]);
+    assert!(reports.is_empty(), "{reports:?}");
+}
