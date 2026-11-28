@@ -12,9 +12,9 @@ fn nested_scopes_restore_prior_state_and_resolve_late_reports() {
     let mut base = WarningPolicy::default();
     base.apply_flag("-Werror=shadow").unwrap();
     let mut source = SourceWarningPolicy::default();
-    source.push();
+    source.push(0).unwrap();
     source.set(10, "shadow", SourceWarningSetting::Ignored).unwrap();
-    source.push();
+    source.push(15).unwrap();
     source.set(20, "shadow", SourceWarningSetting::Warning).unwrap();
     source.pop(30).unwrap();
     source.pop(40).unwrap();
@@ -31,7 +31,7 @@ fn nested_scopes_restore_prior_state_and_resolve_late_reports() {
 fn source_can_enable_disabled_producer_without_enabling_other_locations() {
     let base = WarningPolicy::default();
     let mut source = SourceWarningPolicy::default();
-    source.push();
+    source.push(0).unwrap();
     source.set(10, "unused-variable", SourceWarningSetting::Error).unwrap();
     source.pop(20).unwrap();
     let producers = source.producer_policy(&base);
@@ -64,5 +64,10 @@ fn same_offset_last_setting_wins_and_invalid_events_do_not_change_state() {
     source.set(10, "shadow", SourceWarningSetting::Warning).unwrap();
     assert!(source.set(9, "shadow", SourceWarningSetting::Ignored).is_err());
     assert_eq!(source.resolve(&base, &warning(10, "shadow")), Some(DiagnosticSeverity::Warning));
+    assert_eq!(source.changes.len(), 1);
+    source.push(30).unwrap();
+    assert!(source.pop(29).is_err());
+    assert!(source.set(20, "shadow", SourceWarningSetting::Ignored).is_err());
+    source.pop(30).unwrap();
     assert_eq!(source.changes.len(), 1);
 }
