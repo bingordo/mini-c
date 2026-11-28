@@ -249,6 +249,8 @@ pub enum Expr {
     Name(Ident),
     /// C sizeof(type-name): operand is a type, never evaluated at runtime.
     SizeofType(Type),
+    /// C11 _Alignof(type-name) and GNU __alignof__(type-name).
+    AlignofType(Type),
     /// ISO C99 sizeof unary-expression: type-check but never evaluate operand.
     SizeofExpr(Box<Expr>),
     Unary(UnOp, Box<Expr>),
