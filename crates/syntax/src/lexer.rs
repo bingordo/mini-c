@@ -173,6 +173,14 @@ impl<'a> Scanner<'a> {
         Self { source, offset: 0 }
     }
     pub fn next_token(&mut self, scopes: Option<&Scopes>) -> Result<Option<Token<'a>>, Diagnostic> {
+        self.next_token_with_directives(scopes, |_, _| {})
+    }
+
+    /// Observe skipped preprocessor directive lines using the same lexical
+    /// rules as the parser (including comment and literal handling).
+    pub(crate) fn next_token_with_directives(
+        &mut self, scopes: Option<&Scopes>, mut directive: impl FnMut(usize, &str),
+    ) -> Result<Option<Token<'a>>, Diagnostic> {
         let source = self.source;
         let mut offset = self.offset;
         while offset < source.len() {
@@ -183,7 +191,9 @@ impl<'a> Scanner<'a> {
                 continue;
             }
             if ch == '#' && source[..offset].rsplit('\n').next().is_some_and(|prefix| prefix.trim().is_empty()) {
-                offset += rest.find('\n').unwrap_or(rest.len());
+                let len = rest.find('\n').unwrap_or(rest.len());
+                directive(offset + len, &rest[..len]);
+                offset += len;
                 continue;
             }
             if rest.starts_with("//") {
