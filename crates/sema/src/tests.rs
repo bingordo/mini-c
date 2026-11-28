@@ -1942,6 +1942,22 @@ fn inline_struct_member_errors() {
 }
 
 #[test]
+fn top_level_const_aggregate_call_values_assign_by_record_identity() {
+    check(concat!(
+        "struct S { int x; }; union U { int x; long y; };",
+        "const struct S f(void){const struct S s={3};return s;}",
+        "const union U g(void){const union U u={4};return u;}",
+        "int take(struct S s){return s.x;}",
+        "int probe(void){struct S s=f(); union U u=g();",
+        "s=f(); u=g(); return take(f())+s.x+u.x;}"
+    )).unwrap();
+    reject("struct S{int x;}; struct T{int x;}; const struct S f(void); int g(void){struct T t=f();return t.x;}",
+        "incompatible assignment");
+    reject("struct S{int x;}; const struct S f(void); int g(void){const struct S s={1};s=f();return s.x;}",
+        "modifiable");
+}
+
+#[test]
 fn structure_assignment_respects_type_identity() {
     check("int main(void) { struct { int x; long y; } a[2]; a[0].x=17; a[1]=a[0]; return a[1].x; }").unwrap();
     reject("int main(void) { struct { int x; } a; struct { int x; } b; a=b; return 0; }",
