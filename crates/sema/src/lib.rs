@@ -3135,6 +3135,18 @@ impl Checker {
         Ok(())
     }
 
+    /// Resolve a type-name and obtain its target alignment for both source
+    /// alignment queries and declaration attributes.
+    fn alignment_of_type(&mut self, source: &Type, span: Span) -> Result<u64, Diagnostic> {
+        let source = self.resolve_sizeof_type(source, span)?;
+        let source = self.try_complete_tag_type(source)?;
+        if !source.is_object() || source.size_bytes(self.target).is_none() {
+            return Err(type_error(span, "alignment requires a complete object type"));
+        }
+        source.align_bytes(self.target).ok_or_else(||
+            type_error(span, "alignment requires a complete object type"))
+    }
+
     /// Evaluate alignment once, using the checked target layout and
     /// integer-constant evaluator shared by members and declarators.
     fn requested_alignment(
@@ -3143,13 +3155,7 @@ impl Checker {
         use mini_c_syntax::ast::MemberAlignment;
         let requested = match alignment {
             MemberAlignment::AlignOf(source) => {
-                let source = self.resolve_sizeof_type(source, span)?;
-                let source = self.try_complete_tag_type(source)?;
-                if !source.is_object() || source.size_bytes(self.target).is_none() {
-                    return Err(type_error(span, "alignment requires a complete object type"));
-                }
-                source.align_bytes(self.target).ok_or_else(||
-                    type_error(span, "alignment requires a complete object type"))?
+                self.alignment_of_type(source, span)?
             }
             MemberAlignment::Constant(expr) => {
                 let typed = self.check_expr(expr, span)?.rvalue();
@@ -3838,6 +3844,10 @@ impl Checker {
                 } else { Ok(size) }
             }
             Expr::SizeofType(type_name) => self.sizeof_type_expression(type_name, span),
+            Expr::AlignofType(type_name) => {
+                let align = self.alignment_of_type(type_name, span)?;
+                Ok(CheckedExpr::value(self.size_type(), CheckedExprKind::Literal(align)))
+            }
             Expr::Int(number) => {
                 let ty = self.target.decimal_literal(*number).ok_or_else(|| type_error(span, "decimal literal exceeds supported signed integer types"))?;
                 Ok(CheckedExpr::value(ty, CheckedExprKind::Literal(*number)))
