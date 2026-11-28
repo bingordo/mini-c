@@ -3165,7 +3165,15 @@ fn s12_gnu_assembler_alias_survives_semantics_and_redeclarations() {
         "extern int f(void) __asm__(\"one\");",
         "extern int f(void) __asm__(\"two\");"
     ), "conflicting asm linkage");
-    check("extern int f(void) __asm__(\"impl\");").unwrap();
+    for spelling in ["asm", "__asm", "__asm__"] {
+        let source = format!("extern int f(void) {spelling}(\"im\" \"pl\"); extern int f(void); int g(void) {{ return f(); }}");
+        let items = check(&source).unwrap();
+        for item in &items[..2] {
+            let CheckedItem::Declaration(decl) = item else { panic!("declaration"); };
+            assert_eq!(decl.asm_label.as_deref(), Some("impl"));
+        }
+        assert!(check(&format!("extern int f(void) {spelling}(\"one\"); extern int f(void) {spelling}(\"two\");")).is_err());
+    }
 }
 
 #[test]
