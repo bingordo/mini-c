@@ -233,7 +233,7 @@ impl<'a> Parser<'a> {
         if self.brace_depth == 0
             && error.message.starts_with("expected ';'")
             && self.peek().ok().flatten().is_some_and(|t| matches!(
-                t.text.as_ref(), "int" | "_Bool" | "char" | "short" | "long" | "_Float128" | "float" | "double" | "void" | "signed" |
+                t.text.as_ref(), "int" | "_Bool" | "char" | "short" | "long" | "_Float128" | "typeof" | "__typeof" | "__typeof__" | "float" | "double" | "void" | "signed" |
                     "unsigned" | "static" | "extern" | "register" | "typedef" | "struct" | "union" | "enum"
             ) || t.kind == TokenKind::TypedefName)
         {
@@ -1782,7 +1782,7 @@ impl<'a> Parser<'a> {
             "typedef" => { self.take()?; Ok(Stmt::Typedef(self.parse_decl(true)?)) },
             "static" | "extern" | "register" | "__auto_type" | "typeof" | "__typeof" | "__typeof__" => Ok(Stmt::Decl(self.parse_decl(false)?)),
             "struct" | "union" | "enum" => self.parse_tag_or_decl(),
-            "int" | "_Bool" | "char" | "short" | "long" | "_Float128" | "typeof" | "__typeof" | "__typeof__" | "float" | "double" | "void" | "unsigned" | "signed"
+            "int" | "_Bool" | "char" | "short" | "long" | "_Float128" | "float" | "double" | "void" | "unsigned" | "signed"
                 | "const" | "volatile" | "restrict" | "__restrict" | "__restrict__" => Ok(Stmt::Decl(self.parse_decl(false)?)),
             _ if matches!(token.kind, TokenKind::Identifier | TokenKind::TypedefName)
                 && self.followed_by_colon()? => {
