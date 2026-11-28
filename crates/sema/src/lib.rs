@@ -3510,6 +3510,9 @@ impl Checker {
             return Err(type_error(span, "atomic compare-exchange weak flag must be 0 or 1"));
         }
         let weak = weak.unwrap_or(0) != 0;
+        let by_address=matches!(spec.name,"__atomic_load"|"__atomic_store"|
+            "__atomic_exchange"|"__atomic_compare_exchange");
+        let mut output=None;
         let mut operands = Vec::new();
         let (result_ty, bytes, alignment) =
             if matches!(spec.id, A::AtomicThreadFence | A::AtomicSignalFence) {
@@ -3533,13 +3536,24 @@ impl Checker {
                 let value_ty = pointee.unqualified().clone();
                 operands.push(address);
                 let result_ty = match spec.id {
-                    A::AtomicLoadN => value_ty,
+                    A::AtomicLoadN => {
+                        if by_address {
+                            output=Some(self.atomic_address_operand(&args[1],&value_ty,true,span)?);
+                        }
+                        value_ty
+                    },
                     A::AtomicStoreN | A::AtomicExchangeN |
                     A::AtomicFetchAdd | A::AtomicFetchSub |
                     A::AtomicFetchAnd | A::AtomicFetchOr | A::AtomicFetchXor => {
                         let argument = &args[1];
-                        let checked = self.check_expr(argument,
-                            argument.location().unwrap_or(span))?;
+                        let checked = if by_address {
+                            self.atomic_address_operand(argument,&value_ty,false,span)?.rvalue()
+                        } else {
+                            self.check_expr(argument,argument.location().unwrap_or(span))?
+                        };
+                        if by_address && spec.id==A::AtomicExchangeN {
+                            output=Some(self.atomic_address_operand(&args[2],&value_ty,true,span)?);
+                        }
                         // GNU pointer fetch arithmetic adds raw bytes, unlike
                         // ordinary C pointer arithmetic. Convert the offset
                         // to an integer of the target pointer width.
@@ -3586,8 +3600,11 @@ impl Checker {
                         }
                         operands.push(expected);
                         let argument = &args[2];
-                        let checked = self.check_expr(argument,
-                            argument.location().unwrap_or(span))?;
+                        let checked = if by_address {
+                            self.atomic_address_operand(argument,&value_ty,false,span)?.rvalue()
+                        } else {
+                            self.check_expr(argument,argument.location().unwrap_or(span))?
+                        };
                         operands.push(self.convert_for_assignment(
                             checked, &value_ty, argument, argument.location().unwrap_or(span))?);
                         CType::Integer { rank: IntRank::Bool, unsigned: true }
@@ -3596,11 +3613,17 @@ impl Checker {
                 };
                 (result_ty, bytes, alignment)
             };
-        let mut result=CheckedExpr::value(result_ty,
+        let atomic=CheckedExpr::value(result_ty,
             CheckedExprKind::BuiltinAtomic(Box::new(CheckedAtomicBuiltin {
                 builtin: spec.id, operands, bytes, alignment,
                 success_order: success, failure_order: failure, weak,
             })));
+        // Normalize the ordinary output buffer without new atomic IR.
+        let mut result=if let Some(destination)=output {
+            let assigned=CheckedExpr::value(atomic.ty.clone(),
+                CheckedExprKind::Assign(Box::new(destination),Box::new(atomic)));
+            CheckedExpr::value(CType::Void,CheckedExprKind::Convert(Box::new(assigned)))
+        } else { atomic };
         // C argument evaluation order is unspecified. Evaluate dynamic order
         // arguments once before the operation, preserving their side effects
         // without adding runtime order operands to the shared atomic IR.
@@ -3609,6 +3632,26 @@ impl Checker {
                 CheckedExprKind::Comma(Box::new(eval),Box::new(result)));
         }
         Ok(result)
+    }
+
+    /// Check a by-address GNU atomic value buffer as ordinary scalar storage.
+    /// Preserve volatile access and prohibit hidden atomic buffer accesses.
+    fn atomic_address_operand(
+        &mut self, expr:&Expr, value_ty:&CType, writable:bool, span:Span,
+    )->Result<CheckedExpr,Diagnostic> {
+        let at=expr.location().unwrap_or(span);
+        let pointer=self.check_expr(expr,at)?.rvalue();
+        let CType::Pointer(pointee)=&pointer.ty else {
+            return Err(type_error(at,"GNU atomic value buffer requires a pointer"));
+        };
+        if pointee.is_atomic() || !pointee.unqualified().same_type(value_ty)
+            || (writable && pointee.is_const()) {
+            return Err(type_error(at,"GNU atomic value buffer requires matching ordinary scalar storage"));
+        }
+        let ty=pointee.as_ref().clone();
+        Ok(CheckedExpr {ty, category:Category::LValue,
+            kind:CheckedExprKind::Unary(UnOp::Deref,Box::new(pointer)),
+            source_span:Some(at)})
     }
 
     /// Return a validated constant order or a checked runtime expression.
@@ -3857,8 +3900,11 @@ impl Checker {
                         source_span:None,
                     }
                 } else {
-                    if base.category != Category::LValue {
-                        return Err(Diagnostic::coded(span, DiagnosticCode::SemanticInvalidMemberAccess, "dot operator requires an addressable struct"));
+                    // Aggregate calls own a temporary result object. Permit
+                    // read-only member selection without creating a C lvalue.
+                    if base.category != Category::LValue
+                        && !matches!(&base.kind, CheckedExprKind::Call(..)) {
+                        return Err(Diagnostic::coded(span, DiagnosticCode::SemanticInvalidMemberAccess, "dot operator requires an addressable struct or aggregate call"));
                     }
                     base
                 };
@@ -3880,18 +3926,28 @@ impl Checker {
                 let mut field_ty = field.ty.clone();
                 if object.ty.is_const() { field_ty = field_ty.with_const(); }
                 if object.ty.is_volatile() { field_ty = field_ty.with_volatile(); }
+                let temporary = object.category != Category::LValue;
+                if temporary && (!field_ty.is_scalar() || field.bit_field.is_some()) {
+                    return Err(type_error(span, "temporary aggregate member requires a non-bitfield scalar"));
+                }
                 let offset = field.offset;
                 let kind = match field.bit_field {
                     Some(info) => CheckedExprKind::BitFieldMember(
                         Box::new(object), offset, info.shift, info.width),
                     None => CheckedExprKind::Member(Box::new(object), offset),
                 };
-                Ok(CheckedExpr {
+                let member = CheckedExpr {
                     ty: field_ty,
-                    category: Category::LValue,
+                    category: if temporary { Category::Value } else { Category::LValue },
                     kind,
                     source_span:None,
-                })
+                };
+                if temporary {
+                    Ok(CheckedExpr::value(member.ty.unqualified().clone(),
+                        CheckedExprKind::Load(Box::new(member))))
+                } else {
+                    Ok(member)
+                }
             }
             Expr::Index(base, offset) => {
                 // C defines E1[E2] as *((E1) + (E2)); either operand may
@@ -4532,7 +4588,13 @@ impl Checker {
                                 _ => return self.check_atomic_builtin(spec, args, span),
                             }
                         }
-                    } else if builtins::reserved_name(name) {
+                    } else if builtins::reserved_name(name)
+                        && !(name.starts_with("__builtin_") && self.lookup(name).is_some_and(|symbol|
+                            symbol.kind == SymbolKind::Function && symbol.linkage == Linkage::Internal
+                            && symbol.defined)) {
+                        // Unknown reserved names still fail closed. A previously
+                        // defined internal C helper (e.g. mrustc's clz64) has a
+                        // checked body and is not an unresolved intrinsic.
                         return Err(Diagnostic::coded(span,
                             DiagnosticCode::SemanticInvalidOperatorOperands,
                             format!("unsupported compiler builtin {name}; no implicit external call")));
