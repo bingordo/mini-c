@@ -93,6 +93,19 @@ pub fn file_with_origins(path: &Path, config: &Config) -> Result<(String, token_
     file(path, config).map(|text| (text, token_origins::TokenOrigins::default()))
 }
 
+/// Collect source warning policy in the materialized internal CPP path.
+/// External CPP still uses the ordinary text/origins path until its preserved
+/// diagnostic directives are consumed by a separate adapter.
+pub fn file_with_warning_policy(path: &Path, config: &Config)
+    -> Result<(String, token_origins::TokenOrigins, mini_c_syntax::diag::SourceWarningPolicy), Error>
+{
+    #[cfg(feature = "internal-rcc")]
+    if config.executable == std::ffi::OsStr::new("internal") {
+        return internal_rcc::file_with_warning_policy(path, &config.args).map_err(Error::Internal);
+    }
+    file_with_origins(path, config).map(|(text, origins)| (text, origins, Default::default()))
+}
+
 /// For already-preprocessed input, bypass all subprocesses and preserve the bytes.
 pub fn already_preprocessed(source: &str) -> &str {
     source
