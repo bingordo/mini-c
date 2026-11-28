@@ -380,3 +380,18 @@
         assert!(error.contains("#define OUTER INNER"), "{error}");
         assert!(error.contains("int x = OUTER;"), "{error}");
     }
+
+#[test]
+fn global_warning_suppression_is_parsed_and_does_not_hide_errors() {
+    let opts = parse_options(["check", "--cpp=none", "-w", "-Wall", "-Werror=unused-variable", "a.c"]
+        .into_iter().map(str::to_owned)).unwrap();
+    assert!(!opts.warnings.any_enabled());
+    let path = std::env::temp_dir().join(format!("mini-c-suppress-all-{}.c", std::process::id()));
+    std::fs::write(&path, "int f(void) { int unused = 0; return 1; }").unwrap();
+    let result = check_with_policy(path.to_str().unwrap(), None, &opts.warnings);
+    assert!(result.is_ok(), "{result:?}");
+    std::fs::write(&path, "int f(void) { return missing; }").unwrap();
+    let result = check_with_policy(path.to_str().unwrap(), None, &opts.warnings);
+    std::fs::remove_file(&path).unwrap();
+    assert!(result.is_err(), "{result:?}");
+}
