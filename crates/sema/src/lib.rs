@@ -3010,6 +3010,16 @@ impl Checker {
             CType::TagRef { .. } => self.complete_tag_type(ty.unqualified().clone(), span)?,
             other => other.clone(),
         };
+        // A function call may produce a top-level const-qualified record
+        // value, not a const lvalue. C assignment compares the unqualified
+        // aggregate identity. Normalize only the value's outer type, retaining
+        // the checked expression kind and every member/pointee qualifier.
+        if matches!(expr.category, Category::Value)
+            && matches!(expr.ty.unqualified(), CType::Struct { .. } | CType::Union { .. })
+            && value_ty.same_type(expr.ty.unqualified())
+        {
+            expr.ty = expr.ty.unqualified().clone();
+        }
         let compatible = match (&value_ty, &expr.ty) {
             (CType::Struct { .. }, CType::Struct { .. }) |
             (CType::Union { .. }, CType::Union { .. }) => value_ty.same_type(&expr.ty),
