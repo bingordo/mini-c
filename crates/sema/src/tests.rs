@@ -5333,17 +5333,18 @@ fn alignment_type_queries_share_target_layout_and_constant_evaluation() {
         struct S { char c; long x; };
         union U { char c; double x; };
         typedef struct S Alias;
-        _Static_assert(_Alignof(struct S) == 8, "struct");
-        _Static_assert(__alignof__(union U) == 8, "union");
-        _Static_assert(__alignof(Alias) == _Alignof(struct S), "typedef");
-        _Static_assert(_Alignof(char[37]) == 1, "array");
-        _Static_assert(_Alignof(struct Forward *) == 8, "pointer");
+        typedef char alignof_assert_struct[(_Alignof(struct S) == 8) ? 1 : -1];
+        typedef char alignof_assert_union[(__alignof__(union U) == 8) ? 1 : -1];
+        typedef char alignof_assert_alias[(__alignof(Alias) == _Alignof(struct S)) ? 1 : -1];
+        typedef char alignof_assert_array[(_Alignof(char[37]) == 1) ? 1 : -1];
+        typedef char alignof_assert_pointer[(_Alignof(struct Forward *) == 8) ? 1 : -1];
         unsigned long f(void) { return __alignof__(struct S) == 8; }
     "#;
     // Declare the forward tag before the query, as required by the shared
     // type-name resolver.
     check(&format!("struct Forward; {source}")).unwrap();
     for source in [
+        "struct S { char c; long x; }; typedef char alignof_assert_wrong[(__alignof__(struct S) == 1) ? 1 : -1];",
         "struct F; int f(void){return _Alignof(struct F);}",
         "int f(void){return _Alignof(void);}",
         "int f(void){return _Alignof(int[]);}",
