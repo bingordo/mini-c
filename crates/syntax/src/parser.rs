@@ -1214,7 +1214,7 @@ impl<'a> Parser<'a> {
     /// advisory GNU attributes it must be preserved through native lowering.
     /// GCC accepts adjacent string literals, including an empty prefix.
     fn parse_asm_linkage_label(&mut self) -> Result<Option<String>, Diagnostic> {
-        if !self.peek()?.is_some_and(|t| matches!(t.text.as_ref(), "__asm__" | "__asm")) {
+        if !self.peek()?.is_some_and(|t| matches!(t.text.as_ref(), "asm" | "__asm__" | "__asm")) {
             return Ok(None);
         }
         let keyword = self.take()?.expect("peeked asm");
