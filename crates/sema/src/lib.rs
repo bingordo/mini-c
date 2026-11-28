@@ -971,7 +971,7 @@ impl Checker {
                     }
                     match const_eval::evaluate(&typed, self.target) {
                         Ok(value) => {
-                            let count = self.checked_constant_array_bound(value, span)?;
+                            let count = self.checked_constant_array_bound(value, expr, span)?;
                             CType::Array(Box::new(element), Some(count))
                         }
                         Err("not an integer constant expression") if self.capturing_vla_bounds.is_some() => {
@@ -3241,8 +3241,8 @@ impl Checker {
     /// Validate a folded constant bound consistently for declarations and
     /// type-name queries. Distinguish an extension from an invalid negative
     /// bound (including failed compile-time layout assertions).
-    fn checked_constant_array_bound(&self, value: i128, span: Span) -> Result<u64, Diagnostic> {
-        if value == 0 {
+    fn checked_constant_array_bound(&self, value: i128, bound: &Expr, span: Span) -> Result<u64, Diagnostic> {
+        if value == 0 && matches!(bound.without_location(), Expr::IsoArrayBound(_)) {
             return Err(type_error(span, "array bound must be positive: zero-length array"));
         }
         if value < 0 {
@@ -3270,7 +3270,7 @@ impl Checker {
             }
             let count = match const_eval::evaluate(&count, self.target) {
                 Ok(n) => {
-                    let n = self.checked_constant_array_bound(n, span)?;
+                    let n = self.checked_constant_array_bound(n, bound, span)?;
                     CheckedExpr::value(size_ty.clone(), CheckedExprKind::Literal(n))
                 }
                 Err("not an integer constant expression") => {
@@ -3383,7 +3383,7 @@ impl Checker {
                     let value = const_eval::evaluate(&typed, self.target)
                         .map_err(|why| type_error(span, format!(
                             "array bound requires an integer constant expression: {why}")))?;
-                    self.checked_constant_array_bound(value, span)
+                    self.checked_constant_array_bound(value, expr, span)
                 }).transpose()?;
                 CType::Array(Box::new(element), count)
             }
@@ -3731,6 +3731,7 @@ impl Checker {
                     error
                 })
             },
+            Expr::IsoArrayBound(bound) => self.check_expr(bound, span),
             Expr::StatementExpression(statements) => self.check_statement_expression(statements, span),
             Expr::Initializer(_) | Expr::Designated { .. } => Err(type_error(span,
                 "brace initializer is only valid in an object declaration")),
