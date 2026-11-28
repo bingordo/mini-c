@@ -129,6 +129,8 @@ pub enum Type {
     BitField(Box<Type>, Box<Expr>),
     /// GNU member alignment request, checked against target object layout.
     MemberAligned(Box<Type>, MemberAlignment),
+    /// Minimum alignment on a struct/union type definition, not an object.
+    AggregateAligned(Box<Type>, Vec<MemberAlignment>),
     /// Complete structure definition, initially inlined into its declarator.
     /// Separate tag-only declarations and references are a follow-up.
     Struct { tag: Option<Ident>, members: Vec<Decl> },
@@ -249,6 +251,8 @@ pub enum Expr {
     Name(Ident),
     /// C sizeof(type-name): operand is a type, never evaluated at runtime.
     SizeofType(Type),
+    /// C11 _Alignof(type-name) and GNU __alignof__(type-name).
+    AlignofType(Type),
     /// ISO C99 sizeof unary-expression: type-check but never evaluate operand.
     SizeofExpr(Box<Expr>),
     Unary(UnOp, Box<Expr>),

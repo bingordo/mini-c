@@ -640,7 +640,7 @@ impl Checker {
                 }
                 Ok(())
             }
-            Type::Struct { .. } | Type::Union { .. } | Type::Enum { .. } => {
+            Type::Struct { .. } | Type::Union { .. } | Type::AggregateAligned(..) | Type::Enum { .. } => {
                 self.resolve(ty, span)?;
                 Ok(())
             }
@@ -900,83 +900,8 @@ impl Checker {
                     self.try_complete_tag_type(reference)?
                 } else { reference }
             },
-            Type::Struct { tag, members } | Type::Union { tag, members } => {
-                let kind = if matches!(ty, Type::Union { .. }) {
-                    TagKind::Union
-                } else { TagKind::Struct };
-                let identity = if let Some(name) = tag {
-                    let current = self.tags.borrow().last().expect("tag scope")
-                        .get(name).cloned();
-                    if let Some(entry) = current {
-                        if entry.kind != kind {
-                            return Err(type_error(span, format!("conflicting tag kind for '{name}'")));
-                        }
-                        if entry.complete.is_some() {
-                            return Err(type_error(span, format!("redefinition of aggregate tag '{name}'")));
-                        }
-                        entry.identity
-                    } else {
-                        let identity = self.new_tag_identity();
-                        self.tags.borrow_mut().last_mut().expect("tag scope")
-                            .insert(name.clone(), TagEntry { kind, identity, complete: None });
-                        identity
-                    }
-                } else { self.new_tag_identity() };
-                let mut fields = Vec::with_capacity(members.len());
-                for member in members {
-                    if member.init.is_some() || member.storage != StorageClass::Default {
-                        return Err(type_error(member.span, "aggregate members cannot have initializers or storage classes"));
-                    }
-                    // A member's written type can refer to a tag or typedef
-                    // completed earlier in this translation unit. Resolve its
-                    // nominal reference to that completed layout *before*
-                    // layout_struct/layout_union inspect its byte size and
-                    // alignment. Keep pointer targets nominal, so legal
-                    // self-referential `struct Node *next` fields do not
-                    // require completing the enclosing Node prematurely.
-                    // Truly incomplete by-value members still fail below.
-                    let (written, alignment) = match &member.ty {
-                        Type::MemberAligned(base, alignment) => (base.as_ref(), Some(alignment)),
-                        ty => (ty, None),
-                    };
-                    let (declared, bit_width) = match written {
-                        Type::BitField(base, width) => {
-                            (base.as_ref(), Some(width.as_ref()))
-                        }
-                        _ => (written, None),
-                    };
-                    let resolved = self.resolve(declared, member.span)?;
-                    let resolved = self.try_complete_tag_type(resolved)?;
-                    if resolved.is_variably_modified() {
-                        return Err(type_error(member.span, "aggregate member cannot have variably modified type"));
-                    }
-                    let width = bit_width.map(|width| {
-                        self.check_bit_width(width, &resolved, member.name.is_empty(), member.span)
-                    }).transpose()?;
-                    self.check_member_alignment(alignment, &resolved, width.is_some(), member.span)?;
-                    fields.push((member.name.clone(), resolved, width));
-                }
-                let mut complete = if kind == TagKind::Union {
-                    types::layout_union_with_bits(tag.clone(), fields, self.target)
-                } else {
-                    types::layout_struct_with_bits(tag.clone(), fields, self.target)
-                }.map_err(|reason| type_error(span, reason))?;
-                match &mut complete {
-                    CType::Struct { identity: id, .. } |
-                    CType::Union { identity: id, .. } => *id = identity,
-                    _ => unreachable!(),
-                }
-                if let Some(name) = tag {
-                    self.tags.borrow_mut().last_mut().expect("tag scope")
-                        .insert(name.clone(), TagEntry {
-                            kind, identity, complete: Some(complete.clone()),
-                        });
-                }
-                if tag.is_some() {
-                    self.tag_definitions.borrow_mut().insert(identity, complete.clone());
-                }
-                complete
-            }
+            Type::Struct { .. } | Type::Union { .. } | Type::AggregateAligned(..) =>
+                self.resolve_aggregate(ty, span, false)?,
             // Outside a member declaration the wrapper describes a GNU
             // declarator alignment. An exact natural alignment changes
             // neither an object layout nor a typedef's effective alignment.
@@ -3135,6 +3060,18 @@ impl Checker {
         Ok(())
     }
 
+    /// Resolve a type-name and obtain its target alignment for both source
+    /// alignment queries and declaration attributes.
+    fn alignment_of_type(&mut self, source: &Type, span: Span) -> Result<u64, Diagnostic> {
+        let source = self.resolve_sizeof_type(source, span)?;
+        let source = self.try_complete_tag_type(source)?;
+        if !source.is_object() || source.size_bytes(self.target).is_none() {
+            return Err(type_error(span, "alignment requires a complete object type"));
+        }
+        source.align_bytes(self.target).ok_or_else(||
+            type_error(span, "alignment requires a complete object type"))
+    }
+
     /// Evaluate alignment once, using the checked target layout and
     /// integer-constant evaluator shared by members and declarators.
     fn requested_alignment(
@@ -3143,13 +3080,7 @@ impl Checker {
         use mini_c_syntax::ast::MemberAlignment;
         let requested = match alignment {
             MemberAlignment::AlignOf(source) => {
-                let source = self.resolve_sizeof_type(source, span)?;
-                let source = self.try_complete_tag_type(source)?;
-                if !source.is_object() || source.size_bytes(self.target).is_none() {
-                    return Err(type_error(span, "alignment requires a complete object type"));
-                }
-                source.align_bytes(self.target).ok_or_else(||
-                    type_error(span, "alignment requires a complete object type"))?
+                self.alignment_of_type(source, span)?
             }
             MemberAlignment::Constant(expr) => {
                 let typed = self.check_expr(expr, span)?.rvalue();
@@ -3204,45 +3135,50 @@ impl Checker {
         u8::try_from(value).map_err(|_| type_error(span, "bit-field width overflow"))
     }
 
-    fn resolve_typename_aggregate(
-        &mut self, ty: &Type, span: Span,
-    ) -> Result<CType, Diagnostic> {
+    /// Resolve and publish a single aggregate layout for declarations and
+    /// inline type-names, preserving their distinct member-name resolution.
+    fn resolve_aggregate(&mut self, ty: &Type, span: Span, type_name: bool)
+        -> Result<CType, Diagnostic> {
+        let (ty, alignments) = match ty {
+            Type::AggregateAligned(base, alignments) => (base.as_ref(), alignments.as_slice()),
+            ty => (ty, &[][..]),
+        };
         let (kind, tag, members) = match ty {
             Type::Struct { tag, members } => (TagKind::Struct, tag, members),
             Type::Union { tag, members } => (TagKind::Union, tag, members),
-            _ => return Err(type_error(span,
-                "inline aggregate type-name requires struct or union definition")),
+            _ => return Err(type_error(span, "aggregate type definition required")),
         };
         let identity = if let Some(name) = tag {
-            let existing = self.tags.borrow().last()
-                .and_then(|scope| scope.get(name)).cloned();
-            if let Some(entry) = existing {
+            let current = self.tags.borrow().last().expect("tag scope")
+                .get(name).cloned();
+            if let Some(entry) = current {
                 if entry.kind != kind {
-                    return Err(type_error(span,
-                        format!("conflicting tag kind for '{name}'")));
+                    return Err(type_error(span, format!("conflicting tag kind for '{name}'")));
                 }
                 if entry.complete.is_some() {
-                    return Err(type_error(span,
-                        format!("redefinition of aggregate tag '{name}'")));
+                    return Err(type_error(span, format!("redefinition of aggregate tag '{name}'")));
                 }
                 entry.identity
             } else {
-                let id = self.new_tag_identity();
+                let identity = self.new_tag_identity();
                 self.tags.borrow_mut().last_mut().expect("tag scope")
-                    .insert(name.clone(), TagEntry {
-                        kind, identity: id, complete: None,
-                    });
-                id
+                    .insert(name.clone(), TagEntry { kind, identity, complete: None });
+                identity
             }
-        } else {
-            self.new_tag_identity()
-        };
+        } else { self.new_tag_identity() };
         let mut fields = Vec::with_capacity(members.len());
         for member in members {
             if member.init.is_some() || member.storage != StorageClass::Default {
-                return Err(type_error(member.span,
-                    "aggregate members cannot have initializers or storage classes"));
+                return Err(type_error(member.span, "aggregate members cannot have initializers or storage classes"));
             }
+            // A member's written type can refer to a tag or typedef
+            // completed earlier in this translation unit. Resolve its
+            // nominal reference to that completed layout *before*
+            // layout_struct/layout_union inspect its byte size and
+            // alignment. Keep pointer targets nominal, so legal
+            // self-referential `struct Node *next` fields do not
+            // require completing the enclosing Node prematurely.
+            // Truly incomplete by-value members still fail below.
             let (written, alignment) = match &member.ty {
                 Type::MemberAligned(base, alignment) => (base.as_ref(), Some(alignment)),
                 ty => (ty, None),
@@ -3253,19 +3189,36 @@ impl Checker {
                 }
                 _ => (written, None),
             };
-            let member_ty = self.resolve_sizeof_type(declared, member.span)?;
-            let member_ty = self.try_complete_tag_type(member_ty)?;
+            let resolved = if type_name {
+                self.resolve_sizeof_type(declared, member.span)?
+            } else { self.resolve(declared, member.span)? };
+            let resolved = self.try_complete_tag_type(resolved)?;
+            if resolved.is_variably_modified() {
+                return Err(type_error(member.span, "aggregate member cannot have variably modified type"));
+            }
             let width = bit_width.map(|width| {
-                self.check_bit_width(width, &member_ty, member.name.is_empty(), member.span)
+                self.check_bit_width(width, &resolved, member.name.is_empty(), member.span)
             }).transpose()?;
-            self.check_member_alignment(alignment, &member_ty, width.is_some(), member.span)?;
-            fields.push((member.name.clone(), member_ty, width));
+            self.check_member_alignment(alignment, &resolved, width.is_some(), member.span)?;
+            fields.push((member.name.clone(), resolved, width));
         }
-        let mut complete = if kind == TagKind::Struct {
-            types::layout_struct_with_bits(tag.clone(), fields, self.target)
-        } else {
+        let mut complete = if kind == TagKind::Union {
             types::layout_union_with_bits(tag.clone(), fields, self.target)
-        }.map_err(|why| type_error(span, why))?;
+        } else {
+            types::layout_struct_with_bits(tag.clone(), fields, self.target)
+        }.map_err(|reason| type_error(span, reason))?;
+        // GNU aggregate alignment is a minimum. Validate every request
+        // before publishing the completed tag; never silently substitute
+        // an object's alignment or mutate an already-published layout.
+        let natural = complete.align_bytes(self.target).expect("aggregate layout");
+        let mut minimum = natural;
+        for alignment in alignments {
+            minimum = minimum.max(self.requested_alignment(alignment, span)?);
+        }
+        if minimum != natural {
+            return Err(type_error(span,
+                "over-aligned aggregate requires backend layout support"));
+        }
         match &mut complete {
             CType::Struct { identity: id, .. } |
             CType::Union { identity: id, .. } => *id = identity,
@@ -3276,8 +3229,9 @@ impl Checker {
                 .insert(name.clone(), TagEntry {
                     kind, identity, complete: Some(complete.clone()),
                 });
-            self.tag_definitions.borrow_mut()
-                .insert(identity, complete.clone());
+        }
+        if tag.is_some() {
+            self.tag_definitions.borrow_mut().insert(identity, complete.clone());
         }
         Ok(complete)
     }
@@ -3348,8 +3302,8 @@ impl Checker {
             Type::Long => CType::Integer { rank: IntRank::Long, unsigned: false },
             Type::LongLong => CType::Integer { rank: IntRank::LongLong, unsigned: false },
             Type::Floating(rank) => CType::Floating(*rank),
-            Type::Struct { .. } | Type::Union { .. } =>
-                self.resolve_typename_aggregate(ty, span)?,
+            Type::Struct { .. } | Type::Union { .. } | Type::AggregateAligned(..) =>
+                self.resolve_aggregate(ty, span, true)?,
             Type::TagRef(kind, name) => {
                 // sizeof(struct Tag) needs the *visible* tag definition, not
                 // an ordinary identifier lookup. This is deliberately
@@ -3838,6 +3792,10 @@ impl Checker {
                 } else { Ok(size) }
             }
             Expr::SizeofType(type_name) => self.sizeof_type_expression(type_name, span),
+            Expr::AlignofType(type_name) => {
+                let align = self.alignment_of_type(type_name, span)?;
+                Ok(CheckedExpr::value(self.size_type(), CheckedExprKind::Literal(align)))
+            }
             Expr::Int(number) => {
                 let ty = self.target.decimal_literal(*number).ok_or_else(|| type_error(span, "decimal literal exceeds supported signed integer types"))?;
                 Ok(CheckedExpr::value(ty, CheckedExprKind::Literal(*number)))

@@ -5326,3 +5326,61 @@ fn dynamic_atomic_orders_use_seqcst_and_preserve_evaluation() {
         assert_eq!(evaluations,if spec.id==A::AtomicCompareExchangeN {2}else{1});
     }
 }
+
+#[test]
+fn alignment_type_queries_share_target_layout_and_constant_evaluation() {
+    let source = r#"
+        struct S { char c; long x; };
+        union U { char c; double x; };
+        typedef struct S Alias;
+        typedef char alignof_assert_struct[(_Alignof(struct S) == 8) ? 1 : -1];
+        typedef char alignof_assert_union[(__alignof__(union U) == 8) ? 1 : -1];
+        typedef char alignof_assert_alias[(__alignof(Alias) == _Alignof(struct S)) ? 1 : -1];
+        typedef char alignof_assert_array[(_Alignof(char[37]) == 1) ? 1 : -1];
+        typedef char alignof_assert_pointer[(_Alignof(struct Forward *) == 8) ? 1 : -1];
+        unsigned long f(void) { return __alignof__(struct S) == 8; }
+    "#;
+    // Declare the forward tag before the query, as required by the shared
+    // type-name resolver.
+    check(&format!("struct Forward; {source}")).unwrap();
+    for source in [
+        "struct S { char c; long x; }; typedef char alignof_assert_wrong[(__alignof__(struct S) == 1) ? 1 : -1];",
+        "struct F; int f(void){return _Alignof(struct F);}",
+        "int f(void){return _Alignof(void);}",
+        "int f(void){return _Alignof(int[]);}",
+        "int f(void){return _Alignof(int named);}",
+    ] {
+        assert!(check(source).is_err(), "invalid alignment type accepted: {source}");
+    }
+}
+
+#[test]
+fn aggregate_alignment_uses_shared_tag_and_typename_layout() {
+    // GNU aggregate alignment is a minimum, independent of attribute position
+    // and whether the definition also declares an object or a typedef.
+    for (kind, members, size) in [
+        ("struct", "char c; long x;", 16),
+        ("union", "char c; long x;", 8),
+    ] {
+        for requested in [1, 2, 4, 8] {
+            for definition in [
+                format!("{kind} __attribute__((aligned({requested}))) R {{ {members} }}"),
+                format!("{kind} R {{ {members} }} __attribute__((__aligned__({requested})))"),
+            ] {
+                let checks = format!("typedef char align_check[(_Alignof({kind} R)==8)?1:-1]; typedef char size_check[(sizeof({kind} R)=={size})?1:-1];");
+                for declaration in [";", " obj;"] {
+                    check(&format!("{definition}{declaration} {checks}")).unwrap();
+                }
+                check(&format!("typedef {definition} R_t; {checks} typedef char alias_check[(_Alignof(R_t)==8)?1:-1];")).unwrap();
+                check(&format!("typedef char inline_check[(_Alignof({definition})==8)?1:-1];")).unwrap();
+            }
+        }
+    }
+    for invalid in [
+        "struct R { int x; } __attribute__((aligned(3)));",
+        "union R { long x; } __attribute__((aligned(0)));",
+        "struct R { int x; } __attribute__((aligned(16)));",
+    ] {
+        assert!(check(invalid).is_err(), "unsupported alignment accepted: {invalid}");
+    }
+}
