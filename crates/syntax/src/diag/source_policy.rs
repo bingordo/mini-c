@@ -67,6 +67,15 @@ impl SourceWarningPolicy {
         Ok(())
     }
 
+    /// GCC-compatible pop: an unmatched pop restores the command-line state.
+    pub fn pop_or_reset(&mut self, offset: usize) -> Result<(), &'static str> {
+        self.check_offset(offset)?;
+        let state = self.stack.pop().unwrap_or_else(|| vec![None; WarningPolicy::GROUPS.len()]);
+        self.record(offset, state);
+        self.last_event = Some(offset);
+        Ok(())
+    }
+
     /// Apply a setting to an implemented leaf warning group. Umbrella pragma
     /// expansion belongs to the directive adapter, not this storage layer.
     pub fn set(&mut self, offset: usize, group: &str, setting: SourceWarningSetting)
