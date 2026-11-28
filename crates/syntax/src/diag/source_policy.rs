@@ -21,6 +21,7 @@ pub enum SourceWarningSetting {
 pub struct SourceWarningPolicy {
     changes: Vec<(usize, Vec<Option<SourceWarningSetting>>)>,
     stack: Vec<Vec<Option<SourceWarningSetting>>>,
+    last_event: Option<usize>,
 }
 
 impl SourceWarningPolicy {
@@ -31,7 +32,7 @@ impl SourceWarningPolicy {
 
     /// Check that events arrive in preprocessed byte order.
     fn check_offset(&self, offset: usize) -> Result<(), &'static str> {
-        if self.changes.last().is_some_and(|(prior, _)| *prior > offset) {
+        if self.last_event.is_some_and(|prior| prior > offset) {
             return Err("diagnostic pragma events out of source order");
         }
         Ok(())
@@ -50,8 +51,11 @@ impl SourceWarningPolicy {
     }
 
     /// Save the current settings without altering warning behavior.
-    pub fn push(&mut self) {
+    pub fn push(&mut self, offset: usize) -> Result<(), &'static str> {
+        self.check_offset(offset)?;
         self.stack.push(self.current());
+        self.last_event = Some(offset);
+        Ok(())
     }
 
     /// Restore the last pushed settings at the given source position.
@@ -59,6 +63,7 @@ impl SourceWarningPolicy {
         self.check_offset(offset)?;
         let state = self.stack.pop().ok_or("diagnostic pop without matching push")?;
         self.record(offset, state);
+        self.last_event = Some(offset);
         Ok(())
     }
 
@@ -73,6 +78,7 @@ impl SourceWarningPolicy {
         let mut state = self.current();
         state[index] = Some(setting);
         self.record(offset, state);
+        self.last_event = Some(offset);
         Ok(())
     }
 
