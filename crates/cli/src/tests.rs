@@ -442,3 +442,41 @@ int f(void) { int unused = 0; return 1; }
     std::fs::remove_file(path).unwrap();
     assert!(result.unwrap_err().contains("warnings treated as errors"));
 }
+
+#[cfg(feature = "internal-cpp")]
+#[test]
+fn pragma_events_preserve_order_within_expansion_and_across_repeated_includes() {
+    use mini_c_syntax::{ast::Span, diag::{Diagnostic, ReportedDiagnostic}};
+    let dir = std::env::temp_dir().join(format!("mini-c-pragma-order-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.join("main.c");
+    std::fs::write(dir.join("set.h"), "#pragma GCC diagnostic ignored \"-Wunused-variable\"\n").unwrap();
+    std::fs::write(&root, r#"
+#pragma GCC diagnostic error "-Wunused-variable"
+#pragma pack(1)
+#define CHANGES struct first {int x;}; _Pragma("GCC diagnostic ignored \"-Wunused-variable\"") int middle; _Pragma("GCC diagnostic error \"-Wunused-variable\"") int last;
+CHANGES
+#include "set.h"
+int header_first;
+#pragma GCC diagnostic error "-Wunused-variable"
+int between;
+#include "set.h"
+int header_second;
+"#).unwrap();
+    let config = preprocess::Config { executable: "internal".into(), args: vec!["-E".into(), "-nostdinc".into()] };
+    let (source, _, policy) = preprocess::file_with_warning_policy(&root, &config).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    for (name, severity) in [
+        ("first", Some(DiagnosticSeverity::Error)), ("middle", None),
+        ("last", Some(DiagnosticSeverity::Error)), ("header_first", None),
+        ("between", Some(DiagnosticSeverity::Error)), ("header_second", None),
+    ] {
+        // Search token spelling, not #line filenames or substrings of other identifiers.
+        let offset = source.match_indices(name).find(|(i, _)| {
+            source[..*i].chars().next_back().is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+                && source[*i + name.len()..].chars().next().is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+        }).expect(name).0;
+        let report = ReportedDiagnostic::warning(Diagnostic::semantic(Span { lo: offset, hi: offset + name.len() }, name), "unused-variable");
+        assert_eq!(policy.resolve(&WarningPolicy::default(), &report), severity, "{name}: {source}");
+    }
+}
