@@ -1,6 +1,9 @@
 //! Structured source diagnostics, independent of CLI presentation.
 use crate::ast::Span;
 
+mod source_policy;
+pub use source_policy::{SourceWarningPolicy, SourceWarningSetting};
+
 /// Stable diagnostic codes. General categories are retained for compatibility;
 /// new kinds identify actionable errors independently of English messages.
 /// Codes are never derived by matching diagnostic text.
