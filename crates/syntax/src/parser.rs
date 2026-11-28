@@ -513,6 +513,25 @@ impl<'a> Parser<'a> {
             let hi=inner.location().map_or(marker.span.hi,|s|s.hi);
             return Ok(self.located(inner,Span{lo:marker.span.lo,hi}));
         }
+        if self.peek()?.is_some_and(|token|
+            matches!(token.text.as_ref(), "_Alignof" | "__alignof__" | "__alignof")) {
+            let keyword = self.take()?.expect("peeked alignment operator");
+            if keyword.text.as_ref() != "_Alignof" {
+                self.require_gnu(keyword.span, "GNU alignment operator")?;
+            }
+            self.expect("(")?;
+            let (base, _) = self.parse_type()?.ok_or_else(||
+                Diagnostic::new(keyword.span, "alignment requires a type name"))?;
+            let (name, ty, nested, _) = self.parse_declarator_shape(true)?.finish(base);
+            if !name.is_empty() || nested.is_some() {
+                return Err(Diagnostic::coded(keyword.span,
+                    DiagnosticCode::SyntaxExpectedExpression,
+                    "alignment requires an abstract type-name declarator"));
+            }
+            let close = self.expect(")")?;
+            return Ok(self.located(Expr::AlignofType(ty),
+                Span { lo: keyword.span.lo, hi: close.span.hi }));
+        }
         if self.peek()?.is_some_and(|token| token.text.as_ref() == "sizeof") {
             let keyword = self.take()?.expect("peeked sizeof");
             if self.peek()?.is_some_and(|t| t.text.as_ref() == "(") {
