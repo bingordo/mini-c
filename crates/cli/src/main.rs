@@ -1,7 +1,7 @@
 use mini_c_preprocess::{self as preprocess, source_map::SourceMap};
 use mini_c_sema::{Checker, Target};
 use mini_c_syntax::parser::{Parser,GnuExtensions};
-use mini_c_syntax::diag::{DiagnosticSeverity, WarningPolicy};
+use mini_c_syntax::diag::{DiagnosticSeverity, SourceWarningPolicy, WarningPolicy};
 use mini_c_syntax::source::SourceFile;
 use mini_c_syntax::stream::ItemSource;
 use std::env;
@@ -41,7 +41,11 @@ fn check_with_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&WarningPo
     let (source, origins, source_warnings) = match cpp {
         Some(config) => preprocess::file_with_warning_policy(Path::new(path), config)
             .map_err(|e| format!("{path}: {e}"))?,
-        None => (fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?, Default::default(), Default::default()),
+        None => {
+            let source = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let policy = SourceWarningPolicy::from_preprocessed(&source);
+            (source, Default::default(), policy)
+        },
     };
     let file = SourceFile::new(path, &source);
     let map = cpp.map(|_| SourceMap::from_preprocessed(&source, path));
