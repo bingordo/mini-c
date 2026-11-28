@@ -20,6 +20,10 @@ on:
       - 'tools/test_glibc_s12_hello.py'
       - '.github/workflows/glibc-s12-hello.yml'
 
+concurrency:
+  group: mini-c-glibc-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -29,6 +33,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: glibc-s12
       - name: Report toolchain and glibc headers
         run: |
           cc --version | head -n 1
