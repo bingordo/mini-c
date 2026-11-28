@@ -5326,3 +5326,29 @@ fn dynamic_atomic_orders_use_seqcst_and_preserve_evaluation() {
         assert_eq!(evaluations,if spec.id==A::AtomicCompareExchangeN {2}else{1});
     }
 }
+
+#[test]
+fn alignment_type_queries_share_target_layout_and_constant_evaluation() {
+    let source = r#"
+        struct S { char c; long x; };
+        union U { char c; double x; };
+        typedef struct S Alias;
+        _Static_assert(_Alignof(struct S) == 8, "struct");
+        _Static_assert(__alignof__(union U) == 8, "union");
+        _Static_assert(__alignof(Alias) == _Alignof(struct S), "typedef");
+        _Static_assert(_Alignof(char[37]) == 1, "array");
+        _Static_assert(_Alignof(struct Forward *) == 8, "pointer");
+        unsigned long f(void) { return __alignof__(struct S) == 8; }
+    "#;
+    // Declare the forward tag before the query, as required by the shared
+    // type-name resolver.
+    check(&format!("struct Forward; {source}")).unwrap();
+    for source in [
+        "struct F; int f(void){return _Alignof(struct F);}",
+        "int f(void){return _Alignof(void);}",
+        "int f(void){return _Alignof(int[]);}",
+        "int f(void){return _Alignof(int named);}",
+    ] {
+        assert!(check(source).is_err(), "invalid alignment type accepted: {source}");
+    }
+}
