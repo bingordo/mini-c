@@ -91,6 +91,60 @@ impl SourceWarningPolicy {
         Ok(())
     }
 
+    /// Apply a named source option consistently for internal and external CPP.
+    /// Unknown groups are ignored here; reporting unsupported options belongs
+    /// to the diagnostic-directive adapter. Conversion includes float-conversion.
+    pub fn set_option(&mut self, offset: usize, name: &str, setting: SourceWarningSetting)
+        -> Result<(), &'static str>
+    {
+        let Some(group) = name.strip_prefix("-W") else { return Ok(()); };
+        if !WarningPolicy::known_group(group) { return Ok(()); }
+        self.set(offset, group, setting)?;
+        if group == "conversion" { self.set(offset, "float-conversion", setting)?; }
+        Ok(())
+    }
+
+    /// Read active directive lines preserved by an external preprocessor.
+    /// The input must already be preprocessed; this does not evaluate macros
+    /// or conditionals. No additional token scan on inputs without the word
+    /// diagnostic. The ordinary parser remains responsible for lexical errors.
+    pub fn from_preprocessed(source: &str) -> Self {
+        let mut policy = Self::default();
+        if !source.contains("diagnostic") { return policy; }
+        let mut scanner = crate::lexer::Scanner::new(source);
+        while let Ok(Some(_)) = scanner.next_token_with_directives(None, |offset, line| {
+            // The scanner visits directive ends monotonically. Only known
+            // options are applied, so these operations cannot fail here.
+            let _ = policy.apply_directive(offset, line);
+        }) {}
+        policy
+    }
+
+    /// Decode the small directive grammar preserved in preprocessed text.
+    fn apply_directive(&mut self, offset: usize, line: &str) -> Result<(), &'static str> {
+        let Some(body) = line.strip_prefix('#') else { return Ok(()); };
+        let mut parts = body.split_ascii_whitespace();
+        if parts.next() != Some("pragma") || parts.next() != Some("GCC")
+            || parts.next() != Some("diagnostic") { return Ok(()); }
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("push"), None, None) => self.push(offset),
+            (Some("pop"), None, None) => self.pop_or_reset(offset),
+            (Some(action), Some(quoted), None) => {
+                let setting = match action {
+                    "ignored" => SourceWarningSetting::Ignored,
+                    "warning" => SourceWarningSetting::Warning,
+                    "error" => SourceWarningSetting::Error,
+                    _ => return Ok(()),
+                };
+                if let Some(name) = quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    self.set_option(offset, name, setting)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Resolve using the diagnostic's original span, even if emitted after pop.
     pub fn resolve(&self, base: &WarningPolicy, report: &ReportedDiagnostic)
         -> Option<DiagnosticSeverity>
