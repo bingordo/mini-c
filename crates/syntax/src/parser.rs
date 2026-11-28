@@ -233,7 +233,7 @@ impl<'a> Parser<'a> {
         if self.brace_depth == 0
             && error.message.starts_with("expected ';'")
             && self.peek().ok().flatten().is_some_and(|t| matches!(
-                t.text.as_ref(), "int" | "_Bool" | "char" | "short" | "long" | "_Float128" | "typeof" | "__typeof" | "__typeof__" | "float" | "double" | "void" | "signed" |
+                t.text.as_ref(), "int" | "_Bool" | "char" | "short" | "long" | "_Float128" | "float" | "double" | "void" | "signed" |
                     "unsigned" | "static" | "extern" | "register" | "typedef" | "struct" | "union" | "enum"
             ) || t.kind == TokenKind::TypedefName)
         {
