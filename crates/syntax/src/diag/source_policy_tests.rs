@@ -1,0 +1,68 @@
+//! Source-local warning policy regressions, independent of directive parsing.
+use super::*;
+use crate::ast::Span;
+use crate::diag::Diagnostic;
+
+fn warning(offset: usize, group: &'static str) -> ReportedDiagnostic {
+    ReportedDiagnostic::warning(Diagnostic::semantic(Span { lo: offset, hi: offset }, "test"), group)
+}
+
+#[test]
+fn nested_scopes_restore_prior_state_and_resolve_late_reports() {
+    let mut base = WarningPolicy::default();
+    base.apply_flag("-Werror=shadow").unwrap();
+    let mut source = SourceWarningPolicy::default();
+    source.push();
+    source.set(10, "shadow", SourceWarningSetting::Ignored).unwrap();
+    source.push();
+    source.set(20, "shadow", SourceWarningSetting::Warning).unwrap();
+    source.pop(30).unwrap();
+    source.pop(40).unwrap();
+    for (offset, severity) in [
+        (40, Some(DiagnosticSeverity::Error)), (10, None),
+        (20, Some(DiagnosticSeverity::Warning)), (30, None),
+        (9, Some(DiagnosticSeverity::Error)), (39, None),
+    ] {
+        assert_eq!(source.resolve(&base, &warning(offset, "shadow")), severity);
+    }
+}
+
+#[test]
+fn source_can_enable_disabled_producer_without_enabling_other_locations() {
+    let base = WarningPolicy::default();
+    let mut source = SourceWarningPolicy::default();
+    source.push();
+    source.set(10, "unused-variable", SourceWarningSetting::Error).unwrap();
+    source.pop(20).unwrap();
+    let producers = source.producer_policy(&base);
+    assert!(producers.enabled("unused-variable"));
+    assert!(!producers.enabled("unused-parameter"));
+    assert_eq!(source.resolve(&base, &warning(9, "unused-variable")), None);
+    assert_eq!(source.resolve(&base, &warning(10, "unused-variable")), Some(DiagnosticSeverity::Error));
+    assert_eq!(source.resolve(&base, &warning(20, "unused-variable")), None);
+}
+
+#[test]
+fn global_suppression_does_not_hide_errors_even_with_source_override() {
+    let mut base = WarningPolicy::default();
+    base.apply_flag("-w").unwrap();
+    let mut source = SourceWarningPolicy::default();
+    source.set(0, "shadow", SourceWarningSetting::Error).unwrap();
+    assert!(!source.producer_policy(&base).any_enabled());
+    assert_eq!(source.resolve(&base, &warning(0, "shadow")), None);
+    let error = ReportedDiagnostic::error(warning(0, "shadow").diagnostic);
+    assert_eq!(source.resolve(&base, &error), Some(DiagnosticSeverity::Error));
+}
+
+#[test]
+fn same_offset_last_setting_wins_and_invalid_events_do_not_change_state() {
+    let base = WarningPolicy::default();
+    let mut source = SourceWarningPolicy::default();
+    assert!(source.pop(0).is_err());
+    assert!(source.set(0, "unsupported", SourceWarningSetting::Error).is_err());
+    source.set(10, "shadow", SourceWarningSetting::Error).unwrap();
+    source.set(10, "shadow", SourceWarningSetting::Warning).unwrap();
+    assert!(source.set(9, "shadow", SourceWarningSetting::Ignored).is_err());
+    assert_eq!(source.resolve(&base, &warning(10, "shadow")), Some(DiagnosticSeverity::Warning));
+    assert_eq!(source.changes.len(), 1);
+}
