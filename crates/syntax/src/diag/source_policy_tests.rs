@@ -71,3 +71,32 @@ fn same_offset_last_setting_wins_and_invalid_events_do_not_change_state() {
     source.pop(30).unwrap();
     assert_eq!(source.changes.len(), 1);
 }
+
+#[test]
+fn preprocessed_directives_use_lexical_order_and_ignore_comment_contents() {
+    let text = r#"
+# 1 "header.h" 1
+# pragma GCC diagnostic error "-Wconversion"
+int first;
+/*
+#pragma GCC diagnostic ignored "-Wconversion"
+*/
+int second;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wfloat-conversion"
+int third;
+#pragma GCC diagnostic pop
+int fourth;
+#pragma GCC diagnostic pop
+int fifth;
+"#;
+    let policy = SourceWarningPolicy::from_preprocessed(text);
+    let base = WarningPolicy::default();
+    for (name, severity) in [
+        ("first", Some(DiagnosticSeverity::Error)), ("second", Some(DiagnosticSeverity::Error)),
+        ("third", None), ("fourth", Some(DiagnosticSeverity::Error)), ("fifth", None),
+    ] {
+        assert_eq!(policy.resolve(&base, &warning(text.find(name).unwrap(), "float-conversion")), severity, "{name}");
+    }
+    assert!(policy.producer_policy(&base).enabled("float-conversion"));
+}
