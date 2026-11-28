@@ -480,3 +480,32 @@ int header_second;
         assert_eq!(policy.resolve(&WarningPolicy::default(), &report), severity, "{name}: {source}");
     }
 }
+
+#[test]
+fn preserved_pragmas_work_in_preprocessed_and_external_cpp_modes() {
+    let path = std::env::temp_dir().join(format!("mini-c-external-warning-{}.c", std::process::id()));
+    let source = r#"
+#pragma GCC diagnostic error "-Wunused-variable"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+int f(void) { int ignored = 0; return 1; }
+#pragma GCC diagnostic pop
+int g(void) { int diagnosed = 0; return 1; }
+"#;
+    std::fs::write(&path, source).unwrap();
+    let base = WarningPolicy::default();
+    let result = check_with_policy(path.to_str().unwrap(), None, &base);
+    assert!(result.unwrap_err().contains("warnings treated as errors"));
+    let config = preprocess::Config::default();
+    // Host preprocessor is optional in standalone Rust test environments.
+    if std::process::Command::new(&config.executable).arg("--version").output().is_ok() {
+        let result = check_with_policy(path.to_str().unwrap(), Some(&config), &base);
+        assert!(result.unwrap_err().contains("warnings treated as errors"));
+        std::fs::write(&path, source.replace("int diagnosed = 0;", "")).unwrap();
+        assert!(check_with_policy(path.to_str().unwrap(), Some(&config), &base).is_ok());
+    }
+    std::fs::write(&path, source.replace("int diagnosed = 0;", "")).unwrap();
+    let result = check_with_policy(path.to_str().unwrap(), None, &base);
+    std::fs::remove_file(path).unwrap();
+    assert!(result.is_ok(), "{result:?}");
+}
