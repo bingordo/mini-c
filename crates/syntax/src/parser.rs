@@ -783,7 +783,15 @@ impl<'a> Parser<'a> {
         Ok(alignment)
     }
 
-    fn parse_gnu_declarator_attributes(&mut self, function_params: Option<(usize, bool)>, mut decl_type: Option<&mut Type>)
+    fn parse_gnu_declarator_attributes(&mut self, function_params: Option<(usize, bool)>, decl_type: Option<&mut Type>)
+        -> Result<(), Diagnostic>
+    {
+        self.parse_gnu_attributes(function_params, decl_type, None)
+    }
+
+    /// Parse the common GNU attribute list with the appropriate layout owner.
+    fn parse_gnu_attributes(&mut self, function_params: Option<(usize, bool)>,
+        mut decl_type: Option<&mut Type>, mut aggregate_alignments: Option<&mut Vec<MemberAlignment>>)
         -> Result<(), Diagnostic>
     {
         let function = function_params.is_some();
@@ -1027,9 +1035,13 @@ impl<'a> Parser<'a> {
                         return Err(Diagnostic::coded(token.span,DiagnosticCode::SyntaxInvalidDeclaration,"unsupported GNU attribute: function alignment requires backend support"));
                     }
                     let alignment=self.parse_gnu_alignment(token.span)?;
-                    let declared=decl_type.as_deref_mut().ok_or_else(||
-                        Diagnostic::new(token.span,"GNU alignment requires an object declarator"))?;
-                    *declared=Type::MemberAligned(Box::new(declared.clone()),alignment);
+                    if let Some(requests)=aggregate_alignments.as_deref_mut() {
+                        requests.push(alignment);
+                    } else {
+                        let declared=decl_type.as_deref_mut().ok_or_else(||
+                            Diagnostic::new(token.span,"GNU alignment requires an object declarator"))?;
+                        *declared=Type::MemberAligned(Box::new(declared.clone()),alignment);
+                    }
                 }
                 "mode" => {
                     // GCC's __mode__(__word__) on a signed/unsigned int
@@ -1984,11 +1996,20 @@ impl<'a> Parser<'a> {
             "struct" | "union" => {
                 let is_union = token.text.as_ref() == "union";
                 self.take()?;
+                let mut alignments = Vec::new();
+                while self.peek()?.is_some_and(|t|
+                    matches!(t.text.as_ref(), "__attribute__" | "__attribute")) {
+                    self.parse_gnu_attributes(None, None, Some(&mut alignments))?;
+                }
                 let tag = self.peek()?.filter(|t| matches!(t.kind,
                     TokenKind::Identifier | TokenKind::TypedefName))
                     .map(|t| t.text.to_string());
                 if tag.is_some() { self.take()?; }
                 if !self.peek()?.is_some_and(|t| t.text.as_ref() == "{") {
+                    if !alignments.is_empty() {
+                        return Err(Diagnostic::new(token.span,
+                            "alignment on an incomplete aggregate declaration requires layout support"));
+                    }
                     let tag = tag.ok_or_else(|| Diagnostic::new(token.span,
                         "anonymous struct or union requires a member definition"))?;
                     let kind = if is_union { TagKind::Union } else { TagKind::Struct };
@@ -2078,8 +2099,14 @@ impl<'a> Parser<'a> {
                 if members.is_empty() {
                     return Err(Diagnostic::new(token.span, "empty structs are unsupported"));
                 }
-                if is_union { Type::Union { tag, members } }
-                else { Type::Struct { tag, members } }
+                let aggregate = if is_union { Type::Union { tag, members } }
+                    else { Type::Struct { tag, members } };
+                while self.peek()?.is_some_and(|t|
+                    matches!(t.text.as_ref(), "__attribute__" | "__attribute")) {
+                    self.parse_gnu_attributes(None, None, Some(&mut alignments))?;
+                }
+                if alignments.is_empty() { aggregate }
+                else { Type::AggregateAligned(Box::new(aggregate), alignments) }
             }
             "void" => { self.take()?; Type::Void }
             "_Bool" => { self.take()?; Type::Bool }
@@ -2366,7 +2393,7 @@ impl Parser<'_> {
                 return Err(Diagnostic::coded(storage_span, DiagnosticCode::SyntaxInvalidDeclaration,
                     "inline requires a function declarator"));
             }
-            if !matches!(&base, Type::Struct { .. } | Type::Union { .. } | Type::Enum { .. } | Type::TagRef(..)) {
+            if !matches!(&base, Type::Struct { .. } | Type::Union { .. } | Type::AggregateAligned(..) | Type::Enum { .. } | Type::TagRef(..)) {
                 return Err(Diagnostic::coded(self.peek()?.expect("peeked").span,
                     DiagnosticCode::SyntaxExpectedDeclarator,
                     "declaration requires an identifier"));
