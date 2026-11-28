@@ -29,7 +29,7 @@ fn check_with_policy(
 fn check_with_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&WarningPolicy,mode:GnuExtensions)->Result<(),String>{
     if let Some(config) = cpp {
         if config.executable == std::ffi::OsStr::new("internal-stream") {
-            if warnings.wall || warnings.wextra || warnings.overrides.iter().any(|(_, enabled)| *enabled) {
+            if warnings.any_enabled() {
                 return Err("warnings are not yet supported with --cpp=internal-stream".into());
             }
             #[cfg(feature = "internal-cpp")]
@@ -123,7 +123,7 @@ fn usage() {
         "usage: mini-c check [--cpp=internal|--cpp=internal-stream|--cpp=cc|--cpp=none|--cpp=clang|--cpp=<path>] \
          [-I<dir>|-I <dir>] [-D<name>[=<value>]|-D <name>[=<value>]] \
          [-U<name>|-U <name>] [--cpp-arg=<arg>] \
-         [-std=c11|-std=gnu11] [--max-errors=<positive integer>] [-Wall|-Wextra|-Werror|-Wno-*] [--] <file.c> [file.c ...]"
+         [-std=c11|-std=gnu11] [--max-errors=<positive integer>] [-w|-Wall|-Wextra|-Werror|-Wno-*] [--] <file.c> [file.c ...]"
     );
 }
 
@@ -162,7 +162,7 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, Stri
                 Ok(n) if n > 0 => max_errors = Some(n),
                 _ => return Err("--max-errors requires a positive integer".into()),
             }
-        } else if arg.starts_with("-W") {
+        } else if arg == "-w" || arg.starts_with("-W") {
             warnings.apply_flag(&arg)?;
         } else if cpp.consume(&arg, &mut args)? {
             // Recognized preprocessor option, with any split argument consumed.
@@ -196,8 +196,7 @@ fn main() -> ExitCode {
     for path in options.paths {
         let result = match options.max_errors {
             Some(limit) => {
-                if options.warnings.wall || options.warnings.wextra
-                    || options.warnings.overrides.iter().any(|(_, enabled)| *enabled)
+                if options.warnings.any_enabled()
                 {
                     Err("warning analyses are not supported with --max-errors yet".into())
                 } else {
