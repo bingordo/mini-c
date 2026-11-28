@@ -434,7 +434,7 @@ pub fn layout_struct_with_bits(
         }
         let field_size = ty.size_bytes(target).ok_or("structure member has incomplete type")?;
         let field_align = ty.align_bytes(target).ok_or("structure member has incomplete type")?;
-        if field_size == 0 || !ty.is_object() {
+        if !ty.is_object() {
             return Err("structure member must have a complete object type");
         }
         if let Some(width) = bit_width {
@@ -531,7 +531,7 @@ pub fn layout_union_with_bits(
         }
         let field_size = ty.size_bytes(target).ok_or("union member has incomplete type")?;
         let field_align = ty.align_bytes(target).ok_or("union member has incomplete type")?;
-        if field_size == 0 || !ty.is_object() {
+        if !ty.is_object() {
             return Err("union member must have a complete object type");
         }
         if let Some(width) = bit_width {
