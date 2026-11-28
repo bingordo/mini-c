@@ -1169,7 +1169,10 @@ impl<'a> Parser<'a> {
                 let bound = if self.peek()?.is_some_and(|token| token.text.as_ref() == "]") {
                     None
                 } else {
-                    Some(self.parse_expr()?)
+                    let bound = self.parse_expr()?;
+                    Some(if self.gnu_extensions == GnuExtensions::Disabled && !self.extension_scope {
+                        Expr::IsoArrayBound(Box::new(bound))
+                    } else { bound })
                 };
                 self.expect("]")?;
                 direct = Declarator::Array(Box::new(direct), bound);
