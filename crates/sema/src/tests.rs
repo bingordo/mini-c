@@ -5392,3 +5392,18 @@ fn aggregate_alignment_uses_shared_tag_and_typename_layout() {
         assert!(check(invalid).is_err(), "unsupported alignment accepted: {invalid}");
     }
 }
+
+#[test]
+fn constant_array_bound_diagnostics_are_consistent() {
+    for (bound, diagnostic) in [("0", "zero-length array"), ("3-3", "zero-length array"),
+        ("-1", "negative array bound"), ("1-3", "negative array bound")] {
+        for source in [
+            format!("int a[{bound}];"),
+            format!("int f(void) {{ int a[{bound}]; return 0; }}"),
+            format!("int f(void) {{ return sizeof(int[{bound}]); }}"),
+            format!("int f(void) {{ return _Alignof(int[{bound}]); }}"),
+        ] {
+            reject(&source, diagnostic);
+        }
+    }
+}
