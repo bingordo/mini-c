@@ -38,16 +38,16 @@ fn check_with_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&WarningPo
             return Err("internal-stream requires --features internal-cpp".into());
         }
     }
-    let (source, origins) = match cpp {
-        Some(config) => preprocess::file_with_origins(Path::new(path), config)
+    let (source, origins, source_warnings) = match cpp {
+        Some(config) => preprocess::file_with_warning_policy(Path::new(path), config)
             .map_err(|e| format!("{path}: {e}"))?,
-        None => (fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?, Default::default()),
+        None => (fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?, Default::default(), Default::default()),
     };
     let file = SourceFile::new(path, &source);
     let map = cpp.map(|_| SourceMap::from_preprocessed(&source, path));
     let mut parser = Parser::new_with_spans(&source).with_gnu_extensions(mode);
     let mut checker = Checker::new(Target::default()).expect("valid default target");
-    checker.set_warning_policy(warnings.clone());
+    checker.set_warning_policy(source_warnings.producer_policy(warnings));
     let mut warning_failed = false;
     loop {
         // The checker only retains symbol/type state, not completed function ASTs.
@@ -57,7 +57,7 @@ fn check_with_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&WarningPo
         match checked {
             Ok(Some(_)) => {
                 for warning in checker.take_warnings() {
-                    if let Some(severity) = warnings.resolve(&warning) {
+                    if let Some(severity) = source_warnings.resolve(warnings, &warning) {
                         let level = match severity {
                             DiagnosticSeverity::Error => {
                                 warning_failed = true;
