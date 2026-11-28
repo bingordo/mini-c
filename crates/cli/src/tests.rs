@@ -395,3 +395,50 @@ fn global_warning_suppression_is_parsed_and_does_not_hide_errors() {
     std::fs::remove_file(&path).unwrap();
     assert!(result.is_err(), "{result:?}");
 }
+
+#[cfg(feature = "internal-cpp")]
+#[test]
+fn internal_diagnostic_pragmas_override_command_line_at_declaration_location() {
+    let path = std::env::temp_dir().join(format!("mini-c-source-warning-{}.c", std::process::id()));
+    let config = preprocess::Config { executable: "internal".into(), args: vec!["-E".into(), "-nostdinc".into()] };
+    let mut policy = WarningPolicy::default();
+    policy.apply_flag("-Werror=unused-variable").unwrap();
+    std::fs::write(&path, r#"
+#define IGNORE _Pragma("GCC diagnostic ignored \"-Wunused-variable\"")
+int f(void) {
+#pragma GCC diagnostic push
+IGNORE int ignored = 0;
+#pragma GCC diagnostic pop
+return 1;
+}
+"#).unwrap();
+    let result = check_with_policy(path.to_str().unwrap(), Some(&config), &policy);
+    assert!(result.is_ok(), "{result:?}");
+    std::fs::write(&path, r#"
+int f(void) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+int ignored = 0;
+#pragma GCC diagnostic pop
+int not_ignored = 0;
+return 1;
+}
+"#).unwrap();
+    let result = check_with_policy(path.to_str().unwrap(), Some(&config), &policy);
+    assert!(result.unwrap_err().contains("warnings treated as errors"));
+    std::fs::write(&path, r#"
+#if 0
+#pragma GCC diagnostic error "-Wunused-variable"
+#endif
+int f(void) { int unused = 0; return 1; }
+"#).unwrap();
+    let result = check_with_policy(path.to_str().unwrap(), Some(&config), &WarningPolicy::default());
+    assert!(result.is_ok(), "{result:?}");
+    std::fs::write(&path, r#"
+#pragma GCC diagnostic error "-Wunused-variable"
+int f(void) { int unused = 0; return 1; }
+"#).unwrap();
+    let result = check_with_policy(path.to_str().unwrap(), Some(&config), &WarningPolicy::default());
+    std::fs::remove_file(path).unwrap();
+    assert!(result.unwrap_err().contains("warnings treated as errors"));
+}
