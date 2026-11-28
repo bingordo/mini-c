@@ -129,6 +129,8 @@ pub enum Type {
     BitField(Box<Type>, Box<Expr>),
     /// GNU member alignment request, checked against target object layout.
     MemberAligned(Box<Type>, MemberAlignment),
+    /// Minimum alignment on a struct/union type definition, not an object.
+    AggregateAligned(Box<Type>, Vec<MemberAlignment>),
     /// Complete structure definition, initially inlined into its declarator.
     /// Separate tag-only declarations and references are a follow-up.
     Struct { tag: Option<Ident>, members: Vec<Decl> },
