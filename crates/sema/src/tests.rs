@@ -2,7 +2,11 @@ use super::*;
 use mini_c_syntax::parser::Parser;
 
 fn check(src: &str) -> Result<Vec<CheckedItem>, Diagnostic> {
-    let mut parser = Parser::new(src);
+    check_mode(src, mini_c_syntax::parser::GnuExtensions::Enabled)
+}
+
+fn check_mode(src: &str, mode: mini_c_syntax::parser::GnuExtensions) -> Result<Vec<CheckedItem>, Diagnostic> {
+    let mut parser = Parser::new(src).with_gnu_extensions(mode);
     let mut checker = Checker::new(Target::default()).unwrap();
     let mut items = Vec::new();
     check_stream(&mut parser, &mut checker, |item| { items.push(item); Ok(()) })?;
@@ -819,7 +823,8 @@ fn array_types_and_parameter_adjustments() {
 
 #[test]
 fn invalid_array_types_and_assignments() {
-    reject("int a[0];", "positive");
+    assert!(check_mode("int a[0];", mini_c_syntax::parser::GnuExtensions::Disabled)
+        .unwrap_err().message.contains("zero-length array"));
     reject("int a[-1];", "positive");
     reject("int a[1 / 0];", "array bound requires");
     reject("int n; int a[n];", "integer constant expression");
@@ -5403,7 +5408,32 @@ fn constant_array_bound_diagnostics_are_consistent() {
             format!("int f(void) {{ return sizeof(int[{bound}]); }}"),
             format!("int f(void) {{ return _Alignof(int[{bound}]); }}"),
         ] {
-            reject(&source, diagnostic);
+            let strict = check_mode(&source, mini_c_syntax::parser::GnuExtensions::Disabled);
+            assert!(strict.unwrap_err().message.contains(diagnostic), "{source}");
+            if diagnostic == "zero-length array" {
+                check(&source).unwrap();
+            } else {
+                reject(&source, diagnostic);
+            }
         }
     }
+}
+
+#[test]
+fn gnu_zero_length_arrays_preserve_exact_size_alignment_and_padding() {
+    for (kind, fields, size, align) in [
+        ("struct", "char a; long z[0]; char b;", 16, 8),
+        ("struct", "char a; long z[0];", 8, 8),
+        ("struct", "long z[0];", 0, 8),
+        ("union", "char a; long z[0];", 8, 8),
+        ("union", "long z[0];", 0, 8),
+    ] {
+        let source = format!("{kind} R {{ {fields} }}; typedef char check_size[(sizeof({kind} R)=={size})?1:-1]; typedef char check_align[(_Alignof({kind} R)=={align})?1:-1]; typedef char check_array[(sizeof({kind} R[3])==3*{size})?1:-1];");
+        check(&source).unwrap();
+        assert!(check_mode(&source, mini_c_syntax::parser::GnuExtensions::Disabled).is_err());
+    }
+    check("struct Z { long z[0]; }; struct N { char a; struct Z z; char b; }; typedef char size_check[(sizeof(struct N)==16)?1:-1]; typedef char align_check[(_Alignof(struct N)==8)?1:-1];").unwrap();
+    check_mode("__extension__ typedef long Z[0]; typedef char size_check[(sizeof(Z)==0)?1:-1];",
+        mini_c_syntax::parser::GnuExtensions::Disabled).unwrap();
+    reject("int a[-1];", "negative array bound");
 }
