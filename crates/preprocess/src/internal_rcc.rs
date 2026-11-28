@@ -201,7 +201,7 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options
 }
 
 use crate::token_origins::{MacroOrigin, SourceSite, TokenOrigin, TokenOrigins};
-use mini_c_syntax::diag::{SourceWarningPolicy, SourceWarningSetting, WarningPolicy};
+use mini_c_syntax::diag::{SourceWarningPolicy, SourceWarningSetting};
 use rcc_preprocess::DiagnosticPragmaEvent;
 
 pub fn file(path: &Path, args: &[std::ffi::OsString]) -> Result<String, String> {
@@ -232,11 +232,7 @@ fn apply_diagnostic_event(policy: &mut SourceWarningPolicy, offset: usize, event
         DiagnosticPragmaEvent::Warning(name) => (name, SourceWarningSetting::Warning),
         DiagnosticPragmaEvent::Error(name) => (name, SourceWarningSetting::Error),
     };
-    let Some(group) = name.strip_prefix("-W") else { return Ok(()); };
-    if !WarningPolicy::known_group(group) { return Ok(()); }
-    policy.set(offset, group, setting)?;
-    if group == "conversion" { policy.set(offset, "float-conversion", setting)?; }
-    Ok(())
+    policy.set_option(offset, name, setting)
 }
 
 fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy: bool)
