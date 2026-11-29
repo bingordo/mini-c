@@ -19,7 +19,7 @@ mod asm_names_tests;
 #[cfg(test)]
 mod asm_gp_mov_tests;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::cell::{Cell, RefCell};
 use mini_c_syntax::ast::{BinOp, Decl, Designator, Expr, FloatRank, Function, Span, Stmt, StorageClass, TagKind, Type, UnOp};
 use mini_c_syntax::diag::{Diagnostic, DiagnosticCode, ReportedDiagnostic, WarningPolicy};

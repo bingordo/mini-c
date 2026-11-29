@@ -1739,7 +1739,7 @@ impl<'a> Parser<'a> {
                 let value = self.parse_conditional()?;
                 let high=if self.peek()?.is_some_and(|token|token.text.as_ref()=="...") {
                     self.take()?;
-                    Some(self.parse_conditional()?)
+                    Some(Box::new(self.parse_conditional()?))
                 } else {None};
                 self.expect(":")?;
                 Ok(Stmt::Case { value, high, body: Box::new(self.parse_stmt()?) })
