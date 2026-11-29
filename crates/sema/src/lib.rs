@@ -19,7 +19,7 @@ mod asm_names_tests;
 #[cfg(test)]
 mod asm_gp_mov_tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::cell::{Cell, RefCell};
 use mini_c_syntax::ast::{BinOp, Decl, Designator, Expr, FloatRank, Function, Span, Stmt, StorageClass, TagKind, Type, UnOp};
 use mini_c_syntax::diag::{Diagnostic, DiagnosticCode, ReportedDiagnostic, WarningPolicy};
@@ -279,7 +279,7 @@ pub enum CheckedStmt {
     Switch { control: CheckedExpr, body: Box<CheckedStmt> },
     /// The case value has been constant-evaluated and converted to the
     /// promoted controlling integer type, so duplicate detection is exact.
-    Case { value: i128, body: Box<CheckedStmt> },
+    Case { value: i128, high: i128, body: Box<CheckedStmt> },
     Default(Box<CheckedStmt>),
     DoWhile { body: Box<CheckedStmt>, cond: CheckedExpr },
     For(Box<CheckedFor>),
@@ -459,7 +459,7 @@ struct TagEntry {
 #[derive(Clone)]
 struct SwitchContext {
     control_type: CType,
-    seen_cases: HashSet<i128>,
+    seen_cases: BTreeMap<i128,i128>,
     seen_default: bool,
     vm_region: usize,
 }
@@ -2540,7 +2540,7 @@ impl Checker {
                 let control = self.convert(control, &promoted);
                 self.switches.push(SwitchContext {
                     control_type: promoted,
-                    seen_cases: HashSet::new(),
+                    seen_cases: BTreeMap::new(),
                     seen_default: false,
                     vm_region: self.vm_scopes.current(),
                 });
@@ -2549,7 +2549,7 @@ impl Checker {
                 self.switches.pop();
                 CheckedStmt::Switch { control, body: Box::new(checked?) }
             }
-            Stmt::Case { value, body } => {
+            Stmt::Case { value, high, body } => {
                 let case_span = value.location().unwrap_or(span);
                 let context = self.switches.last().ok_or_else(||
                     type_error(case_span, "case label outside switch"))?;
@@ -2557,21 +2557,31 @@ impl Checker {
                     return Err(type_error(case_span, "case label enters the scope of a variably modified identifier"));
                 }
                 let promoted = context.control_type.clone();
-                let value = self.check_expr(value, case_span)?.rvalue();
-                if !value.ty.is_integer() {
-                    return Err(type_error(case_span,
-                        "case label requires an integer constant expression"));
+                let mut endpoint=|expr:&Expr| -> Result<i128,Diagnostic> {
+                    let span=expr.location().unwrap_or(case_span);
+                    let value=self.check_expr(expr,span)?.rvalue();
+                    if !value.ty.is_integer() {
+                        return Err(type_error(span,"case label requires an integer constant expression"));
+                    }
+                    const_eval::evaluate(&self.convert(value,&promoted),self.target)
+                        .map_err(|why|type_error(span,format!(
+                            "case label requires an integer constant expression: {why}")))
+                };
+                let value=endpoint(value)?;
+                let high=match high {Some(expr)=>endpoint(expr)?,None=>value};
+                if high<value {
+                    return Err(type_error(case_span,"reversed case range in switch"));
                 }
-                // The case's integer constant expression is converted to the
-                // promoted switch type before duplicate detection (C99 6.8.4.2).
-                let value = const_eval::evaluate(&self.convert(value, &promoted), self.target)
-                    .map_err(|why| type_error(case_span,
-                        format!("case label requires an integer constant expression: {why}")))?;
-                if !self.switches.last_mut().expect("active switch").seen_cases.insert(value) {
-                    return Err(type_error(case_span, format!(
-                        "duplicate case value {value} in switch")));
+                // Nonoverlapping intervals ordered by their converted lower
+                // endpoint: only the predecessor and successor can overlap.
+                let seen=&mut self.switches.last_mut().expect("active switch").seen_cases;
+                if seen.range(..=value).next_back().is_some_and(|(_,end)|*end>=value)
+                    || seen.range(value..).next().is_some_and(|(start,_)|*start<=high) {
+                    return Err(type_error(case_span,format!(
+                        "duplicate case or overlapping case range {value} ... {high} in switch")));
                 }
-                CheckedStmt::Case { value, body: Box::new(self.check_stmt(body, span)?) }
+                seen.insert(value,high);
+                CheckedStmt::Case { value, high, body: Box::new(self.check_stmt(body, span)?) }
             }
             Stmt::Default(body) => {
                 let context = self.switches.last_mut().ok_or_else(||

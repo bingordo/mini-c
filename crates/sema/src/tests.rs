@@ -5462,3 +5462,24 @@ fn symbolic_pointer_width_integer_static_initializers_are_not_integer_constants(
     reject("int f(void){int x; static unsigned long address=(unsigned long)&x;return 0;}", "initializer");
     reject("int x; typedef char A[(unsigned long)&x];", "constant expression");
 }
+
+#[test]
+fn gnu_case_ranges_are_compact_checked_intervals(){
+    let items=check("int f(int x){switch(x){case -1000000000 ... 1000000000: return 1; case 1000000001: return 2; default: break;}return 0;}").unwrap();
+    let CheckedItem::Function(f)=&items[0] else {panic!("function")};
+    let CheckedStmt::Block(stmts)=&f.body else {panic!("body")};
+    let CheckedStmt::Switch{body,..}=&stmts[0] else {panic!("switch")};
+    let CheckedStmt::Block(arms)=body.as_ref() else {panic!("arms")};
+    assert!(matches!(&arms[0],CheckedStmt::Case{value:-1000000000,high:1000000000,..}));
+    assert!(matches!(&arms[1],CheckedStmt::Case{value:1000000001,high:1000000001,..}));
+    check("int f(unsigned long x){switch(x){case 0 ... 18446744073709551615UL:break;}return 0;}").unwrap();
+    check("int f(int x){switch(x){case 1 ... 3:switch(x){case 2 ... 4:break;}break;case 4 ... 5:break;}return 0;}").unwrap();
+    for labels in ["case 1 ... 5:break;case 5:break;",
+        "case 5:break;case 1 ... 5:break;",
+        "case 3 ... 7:break;case 1 ... 9:break;",
+        "case 1 ... 9:break;case 3 ... 7:break;"] {
+        reject(&format!("int f(int x){{switch(x){{{labels}}}return 0;}}"),"overlapping case range");
+    }
+    reject("int f(int x){switch(x){case 5 ... 1:break;}return 0;}","reversed case range");
+    reject("int f(int x){switch(x){case 1 ... x:break;}return 0;}","integer constant expression");
+}

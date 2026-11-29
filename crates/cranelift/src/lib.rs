@@ -2575,11 +2575,11 @@ impl Lower<'_> {
     /// namespace (and will build its own dispatch map on lowering).
     fn collect_switch_cases<'a>(
         stmt: &'a CheckedStmt,
-        labels: &mut Vec<(&'a CheckedStmt, Option<i128>)>,
+        labels: &mut Vec<(&'a CheckedStmt, Option<(i128,i128)>)>,
     ) {
         match stmt {
-            CheckedStmt::Case { value, body } => {
-                labels.push((stmt, Some(*value)));
+            CheckedStmt::Case { value, high, body } => {
+                labels.push((stmt, Some((*value,*high))));
                 Self::collect_switch_cases(body, labels);
             }
             CheckedStmt::Default(body) => {
@@ -2654,7 +2654,7 @@ impl Lower<'_> {
         }
 
         let exit = b.create_block();
-        for (value, arm) in cases {
+        for ((value,high), arm) in cases {
             let next = b.create_block();
             // Checked case values were normalized to the promoted controlling
             // type. Preserve the same low-bit conversion for both signed and
@@ -2664,8 +2664,18 @@ impl Lower<'_> {
             } else {
                 value as i32 as i64
             };
-            let equal = b.ins().icmp_imm_s(IntCC::Equal, control_value, immediate);
-            b.ins().brif(equal, arm, &[], next, &[]);
+            let matches=if value==high {
+                b.ins().icmp_imm_s(IntCC::Equal,control_value,immediate)
+            } else {
+                // Modular subtraction maps the inclusive source interval to
+                // [0, high-low], including signed ranges crossing zero.
+                let offset=b.ins().iadd_imm(control_value,immediate.wrapping_neg());
+                let span=if control_type==types::I64 {
+                    (high-value) as i64
+                } else {(high-value) as i32 as i64};
+                b.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual,offset,span)
+            };
+            b.ins().brif(matches, arm, &[], next, &[]);
             b.switch_to_block(next);
         }
         b.ins().jump(default.unwrap_or(exit), &[]);

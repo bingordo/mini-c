@@ -1737,8 +1737,12 @@ impl<'a> Parser<'a> {
             "case" => {
                 self.take()?;
                 let value = self.parse_conditional()?;
+                let high=if self.peek()?.is_some_and(|token|token.text.as_ref()=="...") {
+                    self.take()?;
+                    Some(self.parse_conditional()?)
+                } else {None};
                 self.expect(":")?;
-                Ok(Stmt::Case { value, body: Box::new(self.parse_stmt()?) })
+                Ok(Stmt::Case { value, high, body: Box::new(self.parse_stmt()?) })
             }
             "default" => {
                 self.take()?;
