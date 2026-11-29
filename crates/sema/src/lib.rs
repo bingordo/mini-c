@@ -302,6 +302,8 @@ pub struct CheckedFor {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckedFunction {
     pub linkage: Linkage,
+    /// Source noinline/noipa promise, enforced by the native TypeId inliner.
+    pub noinline: bool,
     /// A plain inline definition with external linkage supplies an external
     /// symbol only if another file-scope declaration requires it.
     pub inline_only_candidate: bool,
@@ -1994,7 +1996,7 @@ impl Checker {
             inline.body_violation = violation;
         }
         let linkage = self.global(&func.name).expect("registered function").linkage;
-        Ok(CheckedFunction { linkage,
+        Ok(CheckedFunction { linkage, noinline:func.noinline,
             inline_only_candidate: func.is_inline && func.storage == StorageClass::Default && linkage == Linkage::External,
             name: func.name, signature, params, body, span: func.span })
     }
@@ -3137,7 +3139,7 @@ impl Checker {
         let max_width = match ty.unqualified() {
             CType::Integer { rank: IntRank::Bool, .. } => 1i128,
             CType::Integer { rank: IntRank::Char | IntRank::Short
-                | IntRank::Int | IntRank::Long, .. } =>
+                | IntRank::Int | IntRank::Long | IntRank::LongLong, .. } =>
                 i128::from(match ty.unqualified() {
                     CType::Integer { rank, .. } => self.target.bits(*rank),
                     _ => unreachable!(),
@@ -4505,7 +4507,8 @@ impl Checker {
                         if matches!(spec.lowering, builtins::LoweringClass::AtomicIrRequired
                             | builtins::LoweringClass::AtomicCapabilityQuery
                             | builtins::LoweringClass::FloatNan
-                            | builtins::LoweringClass::FloatClassify)
+                            | builtins::LoweringClass::FloatClassify
+                            | builtins::LoweringClass::AbortCall)
                             || self.lookup(name).is_none()
                         {
                             if args.len() != spec.argument_count {
@@ -4518,6 +4521,18 @@ impl Checker {
                                     }));
                             }
                             match spec.id {
+                                builtins::BuiltinId::Abort => {
+                                    // Checked effect-only direct libc call; never
+                                    // leave a reserved builtin as an unresolved symbol.
+                                    let callee=CheckedExpr {
+                                        ty:CType::Function{result:Box::new(CType::Void),params:vec![]},
+                                        category:Category::Function,
+                                        kind:CheckedExprKind::Name("abort".into()),
+                                        source_span:Some(span),
+                                    };
+                                    return Ok(CheckedExpr::value(CType::Void,
+                                        CheckedExprKind::Call(Box::new(callee),vec![])));
+                                }
                                 builtins::BuiltinId::AtomicIsLockFree =>
                                     return self.check_atomic_lock_free(&args[0],span),
                                 builtins::BuiltinId::IsInfSign => {
