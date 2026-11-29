@@ -2653,8 +2653,13 @@ impl Checker {
             return Err(type_error(span, "array initializer requires aggregate initialization support"));
         }
         if ty.is_integer() {
-            const_eval::evaluate(expression, self.target).map_err(|why|
-                type_error(span, format!("initializer is not a valid integer constant expression: {why}")))?;
+            if let Err(why) = const_eval::evaluate(expression, self.target) {
+                if !const_eval::static_integer_address(expression, self.target)
+                    .is_some_and(|(root, _)| self.static_address_root(root)) {
+                    return Err(type_error(span,
+                        format!("initializer is not a valid integer constant expression: {why}")));
+                }
+            }
         } else if matches!(ty, CType::Pointer(_)) {
             // A checked C null pointer initializer is commonly represented
             // as a conversion from an integer constant expression (including
