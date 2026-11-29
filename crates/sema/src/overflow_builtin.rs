@@ -92,7 +92,8 @@ impl Checker {
         let zero = || literal(&wide, 0);
         let sign = |v: &CheckedExpr| {
             if matches!(v.ty.unqualified(), CType::Integer { unsigned: false, .. }) {
-                cmp(BinOp::Lt, v.clone(), literal(&v.ty, 0))
+                let signed = CType::Integer { rank: IntRank::LongLong, unsigned: false };
+                cmp(BinOp::Lt, self.convert(v.clone(), &signed), literal(&signed, 0))
             } else { literal(&CType::int(), 0) }
         };
         let sa = t.save(sign(&a));
@@ -148,5 +149,46 @@ impl Checker {
         Ok(CheckedExpr::value(boolean.clone(), CheckedExprKind::StatementExpression {
             statements: t.statements, result: Some(Box::new(self.convert(overflow, &boolean))),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn registry_covers_generic_and_fixed_operations() {
+        for op in ["add", "sub", "mul"] {
+            for prefix in ["", "s", "u"] {
+                for suffix in if prefix.is_empty() { &[""][..] } else { &["", "l", "ll"][..] } {
+                    let name = format!("__builtin_{prefix}{op}{suffix}_overflow");
+                    assert!(builtins::overflow_builtin(&name).is_some(), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn checked_overflow_builtin_preserves_operand_types_and_output_contract() {
+        use mini_c_syntax::parser::Parser;
+        fn check(src: &str) -> Result<(), Diagnostic> {
+            let mut parser = Parser::new(src);
+            let mut checker = Checker::new(Target::default())?;
+            check_stream(&mut parser, &mut checker, |_| Ok(()))
+        }
+        for op in ["add", "sub", "mul"] {
+            for (a,b,out) in [("int","unsigned long","long"), ("long","long","long"),
+                ("unsigned long","long","unsigned long"), ("short","int","short"),
+                ("unsigned char","long","unsigned char")] {
+                let source = format!("int f({a} a,{b} b,{out} *out){{return __builtin_{op}_overflow(a,b,out);}}");
+                check(&source).unwrap_or_else(|e| panic!("{source}: {e:?}"));
+            }
+        }
+        for source in [
+            "int f(int a,int b){return __builtin_add_overflow(a,b,0);}",
+            "int f(int a,int b,const int *p){return __builtin_mul_overflow(a,b,p);}",
+            "int f(int a,int b,_Bool *p){return __builtin_sub_overflow(a,b,p);}",
+            "int f(double a,int b,int *p){return __builtin_add_overflow(a,b,p);}",
+            "int f(int a,int b,long *p){return __builtin_sadd_overflow(a,b,p);}",
+        ] { assert!(check(source).is_err(), "{source}"); }
     }
 }
