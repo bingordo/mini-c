@@ -61,17 +61,6 @@ jobs:
             mini-c-${{ runner.os }}-${{ steps.rust.outputs.release }}-
       - name: Workspace tests (single Cargo invocation)
         run: cargo test -p mini-c-syntax -p mini-c-preprocess -p mini-c-sema -p mini-c -p mini-c-fuzz
-      # Temporary diagnostic for PR #326; remove before merging.
-      - name: GDB backtrace for musl memmem stack overflow
-        if: failure()
-        shell: bash
-        run: |
-          set -euo pipefail
-          command -v gdb || { sudo apt-get update && sudo apt-get install -y gdb; }
-          cargo test -p mini-c --bin mini-c --no-run --message-format=json > /tmp/mini-c-test-build.json
-          exe=$(python3 -c 'import json; print(next(x["executable"] for x in map(json.loads, open("/tmp/mini-c-test-build.json")) if x.get("reason")=="compiler-artifact" and x.get("profile",{}).get("test") and x.get("target",{}).get("name")=="mini-c" and x.get("executable")))')
-          echo "Debugging $exe at $(git rev-parse HEAD)"
-          gdb -batch -nx -ex 'set pagination off' -ex 'set debuginfod enabled off' -ex 'run' -ex 'bt 120' -ex 'info registers sp pc' --args "$exe" tests::unchanged_musl_memmem_passes_checked_frontend --exact --nocapture
       - name: Assert the normal syntax dependency tree excludes the parser generator and regex lexer
         shell: bash
         run: |
