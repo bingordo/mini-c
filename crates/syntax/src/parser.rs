@@ -4,6 +4,7 @@ use crate::ast::{AsmOperand, BinOp, Decl, Designator, Expr, FloatRank, Function,
 use crate::diag::{Diagnostic, DiagnosticCode};
 use crate::lexer::{BorrowedParserTokenSource, ParserToken, ParserTokenSource, Scanner, TokenKind, TokenSource};
 use crate::stream::{ExternalItem, ItemSource};
+use std::collections::HashSet;
 use crate::scopes::{Binding, Scopes};
 
 /// Accept an unadorned GNU attribute identifier or its exactly double-
@@ -105,6 +106,8 @@ pub struct Parser<'a> {
     // cannot work for one-shot preprocessing token iterators.
     second_lookahead: Option<Option<ParserToken<'a>>>,
     scopes: Scopes,
+    /// Function declarations carrying noinline/noipa, retained for later definitions.
+    noinline_functions: HashSet<String>,
     brace_depth: usize,
     pending_file_binding: Option<(String, Option<Binding>)>,
     // Incremental external comma declarators. Keep only their common base
@@ -151,6 +154,7 @@ impl<'a> Parser<'a> {
             lookahead: None,
             second_lookahead: None,
             scopes: Scopes::new(),
+            noinline_functions: HashSet::new(),
             brace_depth: 0,
             pending_file_binding: None,
             pending_file_group: None,
@@ -784,7 +788,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_gnu_declarator_attributes(&mut self, function_params: Option<(usize, bool)>, decl_type: Option<&mut Type>)
-        -> Result<(), Diagnostic>
+        -> Result<bool, Diagnostic>
     {
         self.parse_gnu_attributes(function_params, decl_type, None)
     }
@@ -792,7 +796,7 @@ impl<'a> Parser<'a> {
     /// Parse the common GNU attribute list with the appropriate layout owner.
     fn parse_gnu_attributes(&mut self, function_params: Option<(usize, bool)>,
         mut decl_type: Option<&mut Type>, mut aggregate_alignments: Option<&mut Vec<MemberAlignment>>)
-        -> Result<(), Diagnostic>
+        -> Result<bool, Diagnostic>
     {
         let function = function_params.is_some();
         let start = self.take()?.expect("peeked GNU attribute").span;
@@ -800,6 +804,7 @@ impl<'a> Parser<'a> {
         self.expect("(")?;
         self.expect("(")?;
         let mut count = 0usize;
+        let mut noinline = false;
         loop {
             let token = self.peek()?.ok_or_else(|| Diagnostic::coded(
                 self.eof_span(), DiagnosticCode::SyntaxInvalidDeclaration,
@@ -855,6 +860,21 @@ impl<'a> Parser<'a> {
                         }
                         self.expect(")")?;
                     }
+                }
+                // Preserve noinline/noipa through semantic checking so the
+                // native TypeId optimizer cannot erase a deliberate ABI boundary.
+                "noinline" | "noipa" => {
+                    if !function {
+                        return Err(Diagnostic::coded(token.span,
+                            DiagnosticCode::SyntaxInvalidDeclaration,
+                            "noinline/noipa attribute requires a function declarator"));
+                    }
+                    if self.peek()?.is_some_and(|t|t.text.as_ref()=="(") {
+                        return Err(Diagnostic::coded(token.span,
+                            DiagnosticCode::SyntaxInvalidDeclaration,
+                            "noinline/noipa attributes take no arguments"));
+                    }
+                    noinline=true;
                 }
                 // noreturn is a promise about control flow; cold only
                 // suggests unlikely execution and size-oriented optimization.
@@ -1105,7 +1125,7 @@ impl<'a> Parser<'a> {
                 "empty GNU attribute list is unsupported"));
         }
         self.expect(")")?;
-        Ok(())
+        Ok(noinline)
     }
 
     /// Parse C declarator binding order independently of the base type.
@@ -1194,7 +1214,7 @@ impl<'a> Parser<'a> {
                 && self.peek()?.is_some_and(|token|
                     token.text.as_ref() == "__attribute__" || token.text.as_ref() == "__attribute")
             {
-                self.parse_gnu_declarator_attributes(
+                let _ = self.parse_gnu_declarator_attributes(
                     match &direct {
                         Declarator::Function(_, params, variadic, _) => Some((params.len(), *variadic)),
                         _ => None,
@@ -1392,7 +1412,8 @@ impl<'a> Parser<'a> {
 
     /// Apply trailing declarator attributes consistently for block objects,
     /// including tag-based declarations and each comma-separated declarator.
-    fn parse_local_declarator_attributes(&mut self, ty:&mut Type)->Result<(),Diagnostic> {
+    fn parse_local_declarator_attributes(&mut self, ty:&mut Type)->Result<bool,Diagnostic> {
+        let mut noinline=false;
         while self.peek()?.is_some_and(|t|
             matches!(t.text.as_ref(),"__attribute__"|"__attribute")) {
             let signature=match ty {
@@ -1400,9 +1421,9 @@ impl<'a> Parser<'a> {
                 Type::VariadicFunction{params,..}=>Some((params.len(),true)),
                 _=>None,
             };
-            self.parse_gnu_declarator_attributes(signature,Some(ty))?;
+            noinline |= self.parse_gnu_declarator_attributes(signature,Some(ty))?;
         }
-        Ok(())
+        Ok(noinline)
     }
 
     fn parse_decl(&mut self, is_typedef: bool) -> Result<Decl, Diagnostic> {
@@ -1461,7 +1482,8 @@ impl<'a> Parser<'a> {
         loop {
             let (name, mut ty, _, name_span) =
                 self.parse_declarator_shape(false)?.finish(base.clone());
-            self.parse_local_declarator_attributes(&mut ty)?;
+            let noinline=self.parse_local_declarator_attributes(&mut ty)?;
+            if noinline {self.noinline_functions.insert(name.clone());}
             self.scopes.declare(&name,
                 if is_typedef { Binding::Typedef } else { Binding::Ordinary });
             let initializer_operator = self.peek()?.filter(|t| t.text.as_ref() == "=").map(|t| t.span);
@@ -1502,7 +1524,8 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Tag(base));
         }
         let (name, mut ty, _, name_span) = self.parse_declarator_shape(false)?.finish(base.clone());
-        self.parse_local_declarator_attributes(&mut ty)?;
+        let noinline=self.parse_local_declarator_attributes(&mut ty)?;
+        if noinline {self.noinline_functions.insert(name.clone());}
         self.scopes.declare(&name, Binding::Ordinary);
         let init = if self.peek()?.is_some_and(|t| t.text.as_ref() == "=") {
             self.take()?;
@@ -2016,7 +2039,7 @@ impl<'a> Parser<'a> {
                 let mut alignments = Vec::new();
                 while self.peek()?.is_some_and(|t|
                     matches!(t.text.as_ref(), "__attribute__" | "__attribute")) {
-                    self.parse_gnu_attributes(None, None, Some(&mut alignments))?;
+                    let _ = self.parse_gnu_attributes(None, None, Some(&mut alignments))?;
                 }
                 let tag = self.peek()?.filter(|t| matches!(t.kind,
                     TokenKind::Identifier | TokenKind::TypedefName))
@@ -2274,6 +2297,7 @@ impl Parser<'_> {
                     DiagnosticCode::SyntaxInvalidDeclaration,
                     "inline requires a function declarator"));
             }
+            let mut noinline=false;
             while self.peek()?.is_some_and(|t|
                 matches!(t.text.as_ref(), "__attribute__" | "__attribute"))
             {
@@ -2282,8 +2306,9 @@ impl Parser<'_> {
                     Type::VariadicFunction { params, .. } => Some((params.len(), true)),
                     _ => None,
                 };
-                self.parse_gnu_declarator_attributes(signature, Some(&mut ty))?;
+                noinline |= self.parse_gnu_declarator_attributes(signature, Some(&mut ty))?;
             }
+            if noinline {self.noinline_functions.insert(name.clone());}
             if asm_label.is_some() &&
                 (!matches!(ty, Type::Function { .. } | Type::VariadicFunction { .. } | Type::UnprototypedFunction { .. }) || is_typedef)
             {
@@ -2430,7 +2455,8 @@ impl Parser<'_> {
                 DiagnosticCode::SyntaxInvalidDeclaration,
                 "inline requires a function declarator"));
         }
-        // GNU permits advisory function attributes following the asm label.
+        // Preserve function optimization attributes following the asm label.
+        let mut noinline=false;
         while self.peek()?.is_some_and(|t|
             matches!(t.text.as_ref(), "__attribute__" | "__attribute"))
         {
@@ -2439,8 +2465,9 @@ impl Parser<'_> {
                 Type::VariadicFunction { params, .. } => Some((params.len(), true)),
                 _ => None,
             };
-            self.parse_gnu_declarator_attributes(signature, Some(&mut ty))?;
+            noinline |= self.parse_gnu_declarator_attributes(signature, Some(&mut ty))?;
         }
+        if noinline {self.noinline_functions.insert(name.clone());}
         if asm_label.is_some() &&
             (!matches!(ty, Type::Function { .. } | Type::VariadicFunction { .. } | Type::UnprototypedFunction { .. }) || is_typedef)
         {
@@ -2502,6 +2529,7 @@ impl Parser<'_> {
             return Ok(Some(ExternalItem::Function(Function {
                 storage,
                 is_inline,
+                noinline: noinline || self.noinline_functions.contains(&name),
                 name,
                 name_span,
                 result: *result,
@@ -3239,6 +3267,23 @@ mod tests {
                         "typedef double _Float128 T;"] {
             assert!(Parser::new(invalid).next_item().is_err(),
                 "invalid mixed floating specifiers must fail: {invalid}");
+        }
+    }
+
+    #[test]
+    fn gnu_noinline_and_noipa_survive_function_prototypes() {
+        for attribute in ["noinline", "__noinline__", "noipa", "__noipa__"] {
+            let source=format!("static int f(int) __attribute__(({attribute})); static int f(int x){{return x;}}");
+            let mut parser=Parser::new(&source);
+            assert!(matches!(parser.next_item(),Ok(Some(ExternalItem::Declaration(_)))));
+            let Some(ExternalItem::Function(function))=parser.next_item().unwrap() else {
+                panic!("expected function definition for {attribute}");
+            };
+            assert!(function.noinline,"lost {attribute} from prototype");
+        }
+        for invalid in ["int object __attribute__((noipa));",
+            "int f(void) __attribute__((noipa(1)));"] {
+            assert!(Parser::new(invalid).next_item().is_err(),"{invalid}");
         }
     }
 

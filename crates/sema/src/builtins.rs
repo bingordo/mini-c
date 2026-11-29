@@ -11,6 +11,7 @@ pub enum BitCountKind { LeadingZero, TrailingZero, Population }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinId {
     Ctz32,
+    Abort,
     BitCount(BitCountKind, crate::IntRank),
     ByteSwap(u8),
     Nan(u8),
@@ -34,6 +35,7 @@ pub enum BuiltinId {
 pub enum LoweringClass {
     /// Checked and implemented in the existing expression/backend path.
     IntegerCtz,
+    AbortCall,
     IntegerBitCount,
     IntegerByteSwap,
     FloatNan,
@@ -68,11 +70,16 @@ const fn atomic(id: BuiltinId, name: &'static str, count: usize, order: usize,
 
 /// Fixed scalar-value spellings and signatures. By-address GNU spellings
 /// share the same canonical operation IDs in ADDRESS_REGISTRY below.
-pub const REGISTRY: [BuiltinSpec; 30] = [
+pub const REGISTRY: [BuiltinSpec; 31] = [
     BuiltinSpec {
         id: BuiltinId::Ctz32, name: "__builtin_ctz", argument_count: 1,
         memory_order_argument: None, failure_order_argument: None,
         weak_argument: None, lowering: LoweringClass::IntegerCtz,
+    },
+    BuiltinSpec {
+        id:BuiltinId::Abort,name:"__builtin_abort",argument_count:0,
+        memory_order_argument:None,failure_order_argument:None,weak_argument:None,
+        lowering:LoweringClass::AbortCall,
     },
     BuiltinSpec {
         id: BuiltinId::ByteSwap(16), name: "__builtin_bswap16", argument_count: 1,
@@ -151,7 +158,7 @@ pub const REGISTRY: [BuiltinSpec; 30] = [
 pub fn valid_atomic_orders(id: BuiltinId, success: u8, failure: Option<u8>) -> bool {
     if success > 5 { return false; }
     match id {
-        BuiltinId::Ctz32 | BuiltinId::ByteSwap(_) | BuiltinId::BitCount(..) | BuiltinId::Nan(_) | BuiltinId::IsNan | BuiltinId::IsInfSign | BuiltinId::AtomicIsLockFree => false,
+        BuiltinId::Ctz32 | BuiltinId::Abort | BuiltinId::ByteSwap(_) | BuiltinId::BitCount(..) | BuiltinId::Nan(_) | BuiltinId::IsNan | BuiltinId::IsInfSign | BuiltinId::AtomicIsLockFree => false,
         BuiltinId::AtomicLoadN => failure.is_none() && matches!(success, 0|1|2|5),
         BuiltinId::AtomicStoreN => failure.is_none() && matches!(success, 0|3|5),
         BuiltinId::AtomicCompareExchangeN => {

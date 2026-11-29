@@ -48,6 +48,8 @@ pub enum Item {
 pub struct Function {
     pub storage: StorageClass,
     pub is_inline: bool,
+    /// noinline/noipa prevents the native source inliner from erasing an ABI boundary.
+    pub noinline: bool,
     pub name: Ident,
     /// Name token range in opt-in location-aware parser mode.
     pub name_span: Option<Span>,

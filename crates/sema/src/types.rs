@@ -440,7 +440,7 @@ pub fn layout_struct_with_bits(
         if let Some(width) = bit_width {
             let unit_bits = match ty.unqualified() {
                 CType::Integer { rank: IntRank::Bool | IntRank::Char
-                    | IntRank::Short | IntRank::Int | IntRank::Long, .. } =>
+                    | IntRank::Short | IntRank::Int | IntRank::Long | IntRank::LongLong, .. } =>
                     u64::from(target.bits(match ty.unqualified() {
                         CType::Integer { rank, .. } => *rank,
                         _ => unreachable!(),
