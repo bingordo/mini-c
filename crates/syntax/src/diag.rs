@@ -155,6 +155,12 @@ impl WarningPolicy {
             "-Wno-all" => self.wall = false,
             "-Wextra" => self.wextra = true,
             "-Wno-extra" => self.wextra = false,
+            // Clang-style opt-in superset: enable every warning producer this
+            // frontend actually implements. This is not full Clang compatibility.
+            "-Weverything" => self.overrides.extend(
+                Self::GROUPS.iter().map(|group| ((*group).to_owned(), true))),
+            "-Wno-everything" => self.overrides.extend(
+                Self::GROUPS.iter().map(|group| ((*group).to_owned(), false))),
             "-Werror" => self.warnings_as_errors = true,
             "-Wno-error" => self.warnings_as_errors = false,
             _ if flag.starts_with("-Werror=") => {
