@@ -19,7 +19,7 @@ mod asm_names_tests;
 #[cfg(test)]
 mod asm_gp_mov_tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::cell::{Cell, RefCell};
 use mini_c_syntax::ast::{BinOp, Decl, Designator, Expr, FloatRank, Function, Span, Stmt, StorageClass, TagKind, Type, UnOp};
 use mini_c_syntax::diag::{Diagnostic, DiagnosticCode, ReportedDiagnostic, WarningPolicy};
@@ -279,7 +279,7 @@ pub enum CheckedStmt {
     Switch { control: CheckedExpr, body: Box<CheckedStmt> },
     /// The case value has been constant-evaluated and converted to the
     /// promoted controlling integer type, so duplicate detection is exact.
-    Case { value: i128, body: Box<CheckedStmt> },
+    Case { value: i128, high: i128, body: Box<CheckedStmt> },
     Default(Box<CheckedStmt>),
     DoWhile { body: Box<CheckedStmt>, cond: CheckedExpr },
     For(Box<CheckedFor>),
@@ -459,7 +459,7 @@ struct TagEntry {
 #[derive(Clone)]
 struct SwitchContext {
     control_type: CType,
-    seen_cases: HashSet<i128>,
+    seen_cases: BTreeMap<i128,i128>,
     seen_default: bool,
     vm_region: usize,
 }
@@ -2040,6 +2040,54 @@ impl Checker {
         Ok(checked)
     }
 
+    /// Keep endpoint evaluation in a separate stack frame from recursive
+    /// statement checking (notably large macro-expanded musl expressions).
+    #[inline(never)]
+    fn check_case_endpoint(&mut self,expr:&Expr,promoted:&CType,span:Span)
+        ->Result<i128,Diagnostic>
+    {
+        let span=expr.location().unwrap_or(span);
+        let value=self.check_expr(expr,span)?.rvalue();
+        if !value.ty.is_integer() {
+            return Err(type_error(span,"case label requires an integer constant expression"));
+        }
+        const_eval::evaluate(&self.convert(value,promoted),self.target)
+            .map_err(|why|type_error(span,format!(
+                "case label requires an integer constant expression: {why}")))
+    }
+
+    /// Validate a case interval separately from recursive statement checking.
+    #[inline(never)]
+    fn check_case_range(&mut self, value: &Expr, high: Option<&Expr>, span: Span)
+        -> Result<(i128, i128), Diagnostic>
+    {
+        let case_span = value.location().unwrap_or(span);
+        let context = self.switches.last().ok_or_else(||
+            type_error(case_span, "case label outside switch"))?;
+        if context.vm_region != self.vm_scopes.current() {
+            return Err(type_error(case_span, "case label enters the scope of a variably modified identifier"));
+        }
+        let promoted = context.control_type.clone();
+        let value=self.check_case_endpoint(value,&promoted,case_span)?;
+        let high=match high {
+            Some(expr)=>self.check_case_endpoint(expr,&promoted,case_span)?,
+            None=>value,
+        };
+        if high<value {
+            return Err(type_error(case_span,"reversed case range in switch"));
+        }
+        // Nonoverlapping intervals ordered by their converted lower
+        // endpoint: only the predecessor and successor can overlap.
+        let seen=&mut self.switches.last_mut().expect("active switch").seen_cases;
+        if seen.range(..=value).next_back().is_some_and(|(_,end)|*end>=value)
+            || seen.range(value..).next().is_some_and(|(start,_)|*start<=high) {
+            return Err(type_error(case_span,format!(
+                "duplicate case or overlapping case range {value} ... {high} in switch")));
+        }
+        seen.insert(value,high);
+        Ok((value, high))
+    }
+
     fn check_stmt(&mut self, stmt: &Stmt, span: Span) -> Result<CheckedStmt, Diagnostic> {
         Ok(match stmt {
             Stmt::Block(stmts) => {
@@ -2540,7 +2588,7 @@ impl Checker {
                 let control = self.convert(control, &promoted);
                 self.switches.push(SwitchContext {
                     control_type: promoted,
-                    seen_cases: HashSet::new(),
+                    seen_cases: BTreeMap::new(),
                     seen_default: false,
                     vm_region: self.vm_scopes.current(),
                 });
@@ -2549,29 +2597,9 @@ impl Checker {
                 self.switches.pop();
                 CheckedStmt::Switch { control, body: Box::new(checked?) }
             }
-            Stmt::Case { value, body } => {
-                let case_span = value.location().unwrap_or(span);
-                let context = self.switches.last().ok_or_else(||
-                    type_error(case_span, "case label outside switch"))?;
-                if context.vm_region != self.vm_scopes.current() {
-                    return Err(type_error(case_span, "case label enters the scope of a variably modified identifier"));
-                }
-                let promoted = context.control_type.clone();
-                let value = self.check_expr(value, case_span)?.rvalue();
-                if !value.ty.is_integer() {
-                    return Err(type_error(case_span,
-                        "case label requires an integer constant expression"));
-                }
-                // The case's integer constant expression is converted to the
-                // promoted switch type before duplicate detection (C99 6.8.4.2).
-                let value = const_eval::evaluate(&self.convert(value, &promoted), self.target)
-                    .map_err(|why| type_error(case_span,
-                        format!("case label requires an integer constant expression: {why}")))?;
-                if !self.switches.last_mut().expect("active switch").seen_cases.insert(value) {
-                    return Err(type_error(case_span, format!(
-                        "duplicate case value {value} in switch")));
-                }
-                CheckedStmt::Case { value, body: Box::new(self.check_stmt(body, span)?) }
+            Stmt::Case { value, high, body } => {
+                let (value, high) = self.check_case_range(value, high.as_deref(), span)?;
+                CheckedStmt::Case { value, high, body: Box::new(self.check_stmt(body, span)?) }
             }
             Stmt::Default(body) => {
                 let context = self.switches.last_mut().ok_or_else(||
@@ -3712,32 +3740,50 @@ impl Checker {
         checked
     }
 
-    fn check_expr(&mut self, expr: &Expr, span: Span) -> Result<CheckedExpr, Diagnostic> {
-        match expr {
-            Expr::Located(inner, located_span) => {
-                self.check_expr(inner, *located_span).map(|mut checked| {
-                    // Only an actual parser-owned Expr::Located may create
-                    // source provenance. The checked result is not re-parsed.
-                    checked.source_span=Some(*located_span);
-                    checked
-                }).map_err(|mut error| {
-                    // A field lookup has a distinct source token at the end
-                    // of the member expression. Prefer that exact token over
-                    // the complete base-and-member expression.
-                    if error.code == DiagnosticCode::SemanticUnknownMember
-                        && error.span == *located_span
-                    {
-                        if let Expr::Member(_, field, _) = inner.as_ref() {
-                            error.span = Span {
-                                lo: located_span.hi.saturating_sub(field.len()),
-                                hi: located_span.hi,
-                            };
-                        }
+    fn check_expr(&mut self, mut expr: &Expr, mut span: Span) -> Result<CheckedExpr, Diagnostic> {
+        // Transparent location/bound wrappers must not consume a full
+        // expression-checking stack frame. Track the outermost provenance
+        // for success and the innermost applicable member token for errors.
+        let mut outer_span = None;
+        let mut member_span = None;
+        loop {
+            match expr {
+                Expr::Located(inner, located_span) => {
+                    outer_span.get_or_insert(*located_span);
+                    span = *located_span;
+                    if let Expr::Member(_, field, _) = inner.as_ref() {
+                        member_span = Some((*located_span, field.len()));
                     }
-                    error
-                })
-            },
-            Expr::IsoArrayBound(bound) => self.check_expr(bound, span),
+                    expr = inner;
+                }
+                Expr::IsoArrayBound(bound) => expr = bound,
+                _ => break,
+            }
+        }
+        self.check_expr_inner(expr, span).map(|mut checked| {
+            if let Some(span) = outer_span {
+                checked.source_span = Some(span);
+            }
+            checked
+        }).map_err(|mut error| {
+            if let Some((located_span, field_len)) = member_span {
+                if error.code == DiagnosticCode::SemanticUnknownMember
+                    && error.span == located_span
+                {
+                    error.span = Span {
+                        lo: located_span.hi.saturating_sub(field_len),
+                        hi: located_span.hi,
+                    };
+                }
+            }
+            error
+        })
+    }
+
+    #[inline(never)]
+    fn check_expr_inner(&mut self, expr: &Expr, span: Span) -> Result<CheckedExpr, Diagnostic> {
+        match expr {
+            Expr::Located(..) | Expr::IsoArrayBound(_) => unreachable!("transparent wrappers peeled"),
             Expr::StatementExpression(statements) => self.check_statement_expression(statements, span),
             Expr::Initializer(_) | Expr::Designated { .. } => Err(type_error(span,
                 "brace initializer is only valid in an object declaration")),

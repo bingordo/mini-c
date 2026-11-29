@@ -1669,6 +1669,22 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parse the case endpoints without retaining expression temporaries in
+    /// every recursive statement frame.
+    #[inline(never)]
+    fn parse_case_label(&mut self) -> Result<(Expr, Option<Box<Expr>>), Diagnostic> {
+        self.take()?;
+        let value = self.parse_conditional()?;
+        let high = if self.peek()?.is_some_and(|token| token.text.as_ref() == "...") {
+            self.take()?;
+            Some(Box::new(self.parse_conditional()?))
+        } else {
+            None
+        };
+        self.expect(":")?;
+        Ok((value, high))
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, Diagnostic> {
         let token = self.peek()?.ok_or_else(|| Diagnostic::new(self.eof_span(), "expected statement"))?;
         match token.text.as_ref() {
@@ -1735,10 +1751,8 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::Switch { control, body })
             }
             "case" => {
-                self.take()?;
-                let value = self.parse_conditional()?;
-                self.expect(":")?;
-                Ok(Stmt::Case { value, body: Box::new(self.parse_stmt()?) })
+                let (value, high) = self.parse_case_label()?;
+                Ok(Stmt::Case { value, high, body: Box::new(self.parse_stmt()?) })
             }
             "default" => {
                 self.take()?;
