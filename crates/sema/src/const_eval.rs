@@ -82,6 +82,39 @@ pub fn static_address(expr: &CheckedExpr, target: Target) -> Option<(&CheckedExp
     }
 }
 
+/// Decompose an integer static initializer that preserves a pointer-sized
+/// symbolic address. This is deliberately separate from integer constant
+/// evaluation: a relocation is not a numerical constant or an array bound.
+/// Only full-width conversions and addition/subtraction of integer constants
+/// are representable by the existing symbol-plus-addend data relocation.
+pub fn static_integer_address(expr: &CheckedExpr, target: Target) -> Option<(&CheckedExpr, i64)> {
+    let CType::Integer { rank, .. } = expr.ty.unqualified() else { return None; };
+    if *rank == IntRank::Bool || target.bits(*rank) != target.pointer_bits { return None; }
+    match &expr.kind {
+        CheckedExprKind::Convert(inner) => {
+            if matches!(inner.ty.unqualified(), CType::Pointer(_)) {
+                static_address(inner, target)
+            } else {
+                static_integer_address(inner, target)
+            }
+        }
+        CheckedExprKind::Binary(op @ (BinOp::Add | BinOp::Sub), lhs, rhs) => {
+            if let Some((root, addend)) = static_integer_address(lhs, target) {
+                let constant = evaluate(rhs, target).ok()?;
+                let delta = if *op == BinOp::Sub { constant.checked_neg()? } else { constant };
+                return Some((root, i64::try_from(i128::from(addend).checked_add(delta)?).ok()?));
+            }
+            if *op == BinOp::Add {
+                let (root, addend) = static_integer_address(rhs, target)?;
+                let delta = evaluate(lhs, target).ok()?;
+                return Some((root, i64::try_from(i128::from(addend).checked_add(delta)?).ok()?));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 pub fn evaluate(expr: &CheckedExpr, target: Target) -> Result<i128, &'static str> {
     match &expr.kind {
         CheckedExprKind::Literal(value) => Ok(i128::from(*value)),

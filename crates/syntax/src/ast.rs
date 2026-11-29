@@ -255,6 +255,8 @@ pub enum Expr {
     AlignofType(Type),
     /// ISO C99 sizeof unary-expression: type-check but never evaluate operand.
     SizeofExpr(Box<Expr>),
+    /// Array bound parsed in strict ISO mode; zero is not permitted.
+    IsoArrayBound(Box<Expr>),
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),

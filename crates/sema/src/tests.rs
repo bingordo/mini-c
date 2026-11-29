@@ -2,7 +2,11 @@ use super::*;
 use mini_c_syntax::parser::Parser;
 
 fn check(src: &str) -> Result<Vec<CheckedItem>, Diagnostic> {
-    let mut parser = Parser::new(src);
+    check_mode(src, mini_c_syntax::parser::GnuExtensions::Enabled)
+}
+
+fn check_mode(src: &str, mode: mini_c_syntax::parser::GnuExtensions) -> Result<Vec<CheckedItem>, Diagnostic> {
+    let mut parser = Parser::new(src).with_gnu_extensions(mode);
     let mut checker = Checker::new(Target::default()).unwrap();
     let mut items = Vec::new();
     check_stream(&mut parser, &mut checker, |item| { items.push(item); Ok(()) })?;
@@ -819,7 +823,8 @@ fn array_types_and_parameter_adjustments() {
 
 #[test]
 fn invalid_array_types_and_assignments() {
-    reject("int a[0];", "positive");
+    assert!(check_mode("int a[0];", mini_c_syntax::parser::GnuExtensions::Disabled)
+        .unwrap_err().message.contains("zero-length array"));
     reject("int a[-1];", "positive");
     reject("int a[1 / 0];", "array bound requires");
     reject("int n; int a[n];", "integer constant expression");
@@ -4830,9 +4835,11 @@ fn c99_runtime_sizeof_array_type_names() {
         "unsigned long f(int n){return sizeof(char[2][n][3]);}",
         "typedef int Row[4]; unsigned long f(int n){return sizeof(Row[n]);}",
     ] { check(source).unwrap_or_else(|e| panic!("{source}: {e:?}")); }
+    check("int f(void){return sizeof(int[0]);}").unwrap();
+    assert!(check_mode("int f(void){return sizeof(int[0]);}",
+        mini_c_syntax::parser::GnuExtensions::Disabled).unwrap_err().message.contains("zero-length array"));
     for (source, message) in [
         ("int f(double n){return sizeof(int[n]);}", "integer expression"),
-        ("int f(void){return sizeof(int[0]);}", "positive"),
         ("int f(void){return sizeof(int[-1]);}", "positive"),
         ("int f(void){return sizeof(int[1/0]);}", "array bound requires"),
         ("int f(int n){return sizeof(void[n]);}", "complete object type"),
@@ -5391,4 +5398,67 @@ fn aggregate_alignment_uses_shared_tag_and_typename_layout() {
     ] {
         assert!(check(invalid).is_err(), "unsupported alignment accepted: {invalid}");
     }
+}
+
+#[test]
+fn constant_array_bound_diagnostics_are_consistent() {
+    for (bound, diagnostic) in [("0", "zero-length array"), ("3-3", "zero-length array"),
+        ("-1", "negative array bound"), ("1-3", "negative array bound")] {
+        for source in [
+            format!("int a[{bound}];"),
+            format!("int f(void) {{ int a[{bound}]; return 0; }}"),
+            format!("int f(void) {{ return sizeof(int[{bound}]); }}"),
+            format!("int f(void) {{ return _Alignof(int[{bound}]); }}"),
+        ] {
+            let strict = check_mode(&source, mini_c_syntax::parser::GnuExtensions::Disabled);
+            assert!(strict.unwrap_err().message.contains(diagnostic), "{source}");
+            if diagnostic == "zero-length array" {
+                check(&source).unwrap();
+            } else {
+                reject(&source, diagnostic);
+            }
+        }
+    }
+}
+
+#[test]
+fn gnu_zero_length_arrays_preserve_exact_size_alignment_and_padding() {
+    for (kind, fields, size, align) in [
+        ("struct", "char a; long z[0]; char b;", 16, 8),
+        ("struct", "char a; long z[0];", 8, 8),
+        ("struct", "long z[0];", 0, 8),
+        ("union", "char a; long z[0];", 8, 8),
+        ("union", "long z[0];", 0, 8),
+    ] {
+        let source = format!("{kind} R {{ {fields} }}; typedef char check_size[(sizeof({kind} R)=={size})?1:-1]; typedef char check_align[(_Alignof({kind} R)=={align})?1:-1]; typedef char check_array[(sizeof({kind} R[3])==3*{size})?1:-1];");
+        check(&source).unwrap();
+        assert!(check_mode(&source, mini_c_syntax::parser::GnuExtensions::Disabled).is_err());
+    }
+    check("struct Z { long z[0]; }; struct N { char a; struct Z z; char b; }; typedef char size_check[(sizeof(struct N)==16)?1:-1]; typedef char align_check[(_Alignof(struct N)==8)?1:-1];").unwrap();
+    check_mode("__extension__ typedef long Z[0]; typedef char size_check[(sizeof(Z)==0)?1:-1];",
+        mini_c_syntax::parser::GnuExtensions::Disabled).unwrap();
+    reject("int a[-1];", "negative array bound");
+}
+
+#[test]
+fn symbolic_pointer_width_integer_static_initializers_are_not_integer_constants() {
+    for expression in [
+        "(unsigned long)&object", "(unsigned long)&object+3",
+        "3+(unsigned long)&object", "(unsigned long)&object-2",
+        "(unsigned long)(long)&object", "(unsigned long)\"abc\"",
+        "(unsigned long)&array[2]", "(unsigned long)&function",
+    ] {
+        let source = format!("int object; int array[4]; int function(void); unsigned long address={expression};");
+        let items = check(&source).unwrap_or_else(|e| panic!("{source}: {e:?}"));
+        let CheckedItem::Declaration(decl) = items.last().unwrap() else { panic!("declaration"); };
+        let initializer = decl.initializer.as_ref().unwrap();
+        assert!(const_eval::evaluate(initializer, Target::default()).is_err());
+        assert!(const_eval::static_integer_address(initializer, Target::default()).is_some());
+    }
+    for expression in ["(unsigned int)&object", "(unsigned long)(unsigned int)&object",
+        "(unsigned long)&object*2", "(unsigned long)&object+(unsigned long)&object"] {
+        reject(&format!("int object; unsigned long address={expression};"), "initializer");
+    }
+    reject("int f(void){int x; static unsigned long address=(unsigned long)&x;return 0;}", "initializer");
+    reject("int x; typedef char A[(unsigned long)&x];", "constant expression");
 }

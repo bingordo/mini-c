@@ -971,9 +971,7 @@ impl Checker {
                     }
                     match const_eval::evaluate(&typed, self.target) {
                         Ok(value) => {
-                            if value <= 0 { return Err(type_error(span, "array bound must be positive")); }
-                            let count = u64::try_from(value).map_err(|_|
-                                type_error(span, "array bound exceeds the supported range"))?;
+                            let count = self.checked_constant_array_bound(value, expr, span)?;
                             CType::Array(Box::new(element), Some(count))
                         }
                         Err("not an integer constant expression") if self.capturing_vla_bounds.is_some() => {
@@ -2655,8 +2653,13 @@ impl Checker {
             return Err(type_error(span, "array initializer requires aggregate initialization support"));
         }
         if ty.is_integer() {
-            const_eval::evaluate(expression, self.target).map_err(|why|
-                type_error(span, format!("initializer is not a valid integer constant expression: {why}")))?;
+            if let Err(why) = const_eval::evaluate(expression, self.target) {
+                if !const_eval::static_integer_address(expression, self.target)
+                    .is_some_and(|(root, _)| self.static_address_root(root)) {
+                    return Err(type_error(span,
+                        format!("initializer is not a valid integer constant expression: {why}")));
+                }
+            }
         } else if matches!(ty, CType::Pointer(_)) {
             // A checked C null pointer initializer is commonly represented
             // as a conversion from an integer constant expression (including
@@ -3240,6 +3243,19 @@ impl Checker {
     /// References to existing tags are read-only, but an *explicit* inline
     /// struct/union definition introduces its tag in the current C scope.
     /// Enumerator definitions remain handled by declaration processing.
+    /// Validate a folded constant bound consistently for declarations and
+    /// type-name queries. Distinguish an extension from an invalid negative
+    /// bound (including failed compile-time layout assertions).
+    fn checked_constant_array_bound(&self, value: i128, bound: &Expr, span: Span) -> Result<u64, Diagnostic> {
+        if value == 0 && matches!(bound.without_location(), Expr::IsoArrayBound(_)) {
+            return Err(type_error(span, "array bound must be positive: zero-length array"));
+        }
+        if value < 0 {
+            return Err(type_error(span, "array bound must be positive: negative array bound"));
+        }
+        u64::try_from(value).map_err(|_| type_error(span, "array bound exceeds the supported range"))
+    }
+
     fn sizeof_type_expression(&mut self, ty: &Type, span: Span) -> Result<CheckedExpr, Diagnostic> {
         self.sizeof_type_expression_impl(ty, span, false)
     }
@@ -3259,9 +3275,7 @@ impl Checker {
             }
             let count = match const_eval::evaluate(&count, self.target) {
                 Ok(n) => {
-                    if n <= 0 { return Err(type_error(span, "array bound must be positive")); }
-                    let n = u64::try_from(n).map_err(|_|
-                        type_error(span, "array bound exceeds the supported range"))?;
+                    let n = self.checked_constant_array_bound(n, bound, span)?;
                     CheckedExpr::value(size_ty.clone(), CheckedExprKind::Literal(n))
                 }
                 Err("not an integer constant expression") => {
@@ -3374,11 +3388,7 @@ impl Checker {
                     let value = const_eval::evaluate(&typed, self.target)
                         .map_err(|why| type_error(span, format!(
                             "array bound requires an integer constant expression: {why}")))?;
-                    if value <= 0 {
-                        return Err(type_error(span, "array bound must be positive"));
-                    }
-                    u64::try_from(value)
-                        .map_err(|_| type_error(span, "array bound exceeds the supported range"))
+                    self.checked_constant_array_bound(value, expr, span)
                 }).transpose()?;
                 CType::Array(Box::new(element), count)
             }
@@ -3726,6 +3736,7 @@ impl Checker {
                     error
                 })
             },
+            Expr::IsoArrayBound(bound) => self.check_expr(bound, span),
             Expr::StatementExpression(statements) => self.check_statement_expression(statements, span),
             Expr::Initializer(_) | Expr::Designated { .. } => Err(type_error(span,
                 "brace initializer is only valid in an object declaration")),
