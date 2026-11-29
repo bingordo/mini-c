@@ -426,6 +426,9 @@ pub struct Symbol {
     pub kind: SymbolKind,
     pub linkage: Linkage,
     pub defined: bool,
+    /// Linkage registry entries declared only inside a block are not visible
+    /// in ordinary file-scope lookup, but remain available to backend ABI lookup.
+    file_scope_visible: bool,
     pub asm_label: Option<String>,
     pub enum_value: Option<i64>,
     /// C register object: the address of this object cannot be computed.
@@ -575,7 +578,7 @@ impl Checker {
 
     fn lookup(&self, name: &str) -> Option<&Symbol> {
         self.locals.iter().rev().find_map(|scope| scope.get(name))
-            .or_else(|| self.globals.get(name))
+            .or_else(|| self.globals.get(name).filter(|s| s.file_scope_visible))
     }
 
     fn pop_tag_scope(&self) {
@@ -1041,7 +1044,7 @@ impl Checker {
         // Only a genuinely outer binding counts: the current scope is
         // checked above, and sibling scopes are not visible.
         let shadows = self.locals.iter().rev().skip(1).any(|s| s.contains_key(name))
-            || self.globals.contains_key(name);
+            || self.globals.get(name).is_some_and(|s| s.file_scope_visible);
         if shadows && self.warning_policy.enabled("shadow") {
             self.emitted_warnings.push(ReportedDiagnostic::warning(
                 Diagnostic::semantic(span, format!("declaration of '{name}' shadows a previous declaration")),
@@ -1052,7 +1055,7 @@ impl Checker {
         // atomic stores are observable; only linked aliases are exempt.
         let warning_exempt = linkage != Linkage::None;
         self.locals.last_mut().expect("local scope").insert(name.to_owned(), Symbol {
-            ty, kind, linkage, defined: true, asm_label: None, enum_value: None, is_register, is_thread_local: false, local_name: None, old_style_signature: None, non_inline_or_extern: false, inline_declaration: None,
+            ty, kind, linkage, defined: true, file_scope_visible: false, asm_label: None, enum_value: None, is_register, is_thread_local: false, local_name: None, old_style_signature: None, non_inline_or_extern: false, inline_declaration: None,
         });
         if kind == SymbolKind::Object {
             // Extern aliases are not automatic locals for unused diagnostics.
@@ -1066,6 +1069,7 @@ impl Checker {
         &mut self, name: &str, ty: CType, kind: SymbolKind,
         defining: bool, storage: StorageClass, span: Span
     ) -> Result<(), Diagnostic> {
+        let file_scope_visible = self.locals.is_empty();
         let is_thread_local = storage.is_thread_local();
         if is_thread_local && kind != SymbolKind::Object {
             return Err(type_error(span, "thread storage requires an object declaration"));
@@ -1114,9 +1118,10 @@ impl Checker {
             }
             prior.ty = composite;
             prior.defined |= defining;
+            prior.file_scope_visible |= file_scope_visible;
         } else {
             self.globals.insert(name.to_owned(), Symbol {
-                ty, kind, linkage: requested, defined: defining, asm_label: None, enum_value: None, is_register: false, is_thread_local, local_name: None, old_style_signature: None, non_inline_or_extern: false, inline_declaration: None,
+                ty, kind, linkage: requested, defined: defining, file_scope_visible, asm_label: None, enum_value: None, is_register: false, is_thread_local, local_name: None, old_style_signature: None, non_inline_or_extern: false, inline_declaration: None,
             });
         }
         Ok(())
@@ -1843,7 +1848,7 @@ impl Checker {
                 }
                 if !param.name.is_empty() {
                     let prior=self.locals.last_mut().expect("parameter scope").insert(param.name.clone(),Symbol {
-                        ty:ty.clone(),kind:SymbolKind::Object,linkage:Linkage::None,defined:true,
+                        ty:ty.clone(),kind:SymbolKind::Object,linkage:Linkage::None,defined:true,file_scope_visible:false,
                         asm_label:None,enum_value:None,is_register:param.storage==StorageClass::Register,
                         is_thread_local:false,local_name:None,old_style_signature:None,non_inline_or_extern:false,inline_declaration:None,
                     });
@@ -1945,7 +1950,7 @@ impl Checker {
                 .with_const()), Some(name_size));
         self.locals.last_mut().expect("function scope").insert("__func__".into(), Symbol {
             ty: name_type, kind: SymbolKind::Object, linkage: Linkage::None,
-            defined: true, asm_label: Some(implicit_function_name_symbol(&func.name)),
+            defined: true, file_scope_visible: false, asm_label: Some(implicit_function_name_symbol(&func.name)),
             enum_value: None, is_register: false, is_thread_local: false, local_name: None, old_style_signature: None, non_inline_or_extern: false, inline_declaration: None,
         });
         for (parsed_param, param) in func.params.iter().zip(&params) {
@@ -2108,6 +2113,41 @@ impl Checker {
                     if ty.is_variable_array() && decl.init.is_some() {
                         return Err(type_error(decl.span, "variable length array cannot have an initializer"));
                     }
+                }
+                if matches!(ty.unqualified(), CType::Function { .. } | CType::VariadicFunction { .. } |
+                    CType::UnprototypedFunction { .. }) {
+                    if !matches!(decl.storage, StorageClass::Default | StorageClass::Extern)
+                        || decl.init.is_some() {
+                        return Err(type_error(decl.span,
+                            "block-scope function declaration requires extern linkage and no initializer"));
+                    }
+                    let at = decl.name_span.unwrap_or(decl.span);
+                    // A function declaration creates a lexical alias, never
+                    // an automatic object or a runtime storage operation.
+                    let visible_linkage = self.lookup(&decl.name)
+                        .filter(|s| s.kind == SymbolKind::Function)
+                        .map(|s| s.linkage);
+                    if visible_linkage != Some(Linkage::Internal)
+                        && self.globals.get(&decl.name).is_some_and(|s| s.linkage == Linkage::Internal) {
+                        return Err(type_error(at, "block-scope function declaration conflicts with hidden internal linkage"));
+                    }
+                    self.declare_global(&decl.name, ty.clone(), SymbolKind::Function, false,
+                        StorageClass::Extern, at)?;
+                    let linked = self.global(&decl.name).expect("registered function").clone();
+                    let current = self.locals.last_mut().expect("block scope");
+                    if let Some(prior) = current.get_mut(&decl.name) {
+                        if prior.kind != SymbolKind::Function || prior.linkage != linked.linkage {
+                            return Err(type_error(at, "conflicting block-scope function declaration"));
+                        }
+                        prior.ty = prior.ty.composite(&ty).ok_or_else(||
+                            type_error(at, "conflicting block-scope function prototype"))?;
+                    } else {
+                        let mut local = linked;
+                        local.ty = ty;
+                        local.file_scope_visible = false;
+                        current.insert(decl.name.clone(), local);
+                    }
+                    return Ok(CheckedStmt::Tag);
                 }
                 if decl.storage != StorageClass::Extern && ty.size_bytes(self.target).is_none() && !ty.is_variable_array() {
                     return Err(type_error(decl.span, "incomplete local object type"));
