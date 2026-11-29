@@ -2040,6 +2040,22 @@ impl Checker {
         Ok(checked)
     }
 
+    /// Keep endpoint evaluation in a separate stack frame from recursive
+    /// statement checking (notably large macro-expanded musl expressions).
+    #[inline(never)]
+    fn check_case_endpoint(&mut self,expr:&Expr,promoted:&CType,span:Span)
+        ->Result<i128,Diagnostic>
+    {
+        let span=expr.location().unwrap_or(span);
+        let value=self.check_expr(expr,span)?.rvalue();
+        if !value.ty.is_integer() {
+            return Err(type_error(span,"case label requires an integer constant expression"));
+        }
+        const_eval::evaluate(&self.convert(value,promoted),self.target)
+            .map_err(|why|type_error(span,format!(
+                "case label requires an integer constant expression: {why}")))
+    }
+
     fn check_stmt(&mut self, stmt: &Stmt, span: Span) -> Result<CheckedStmt, Diagnostic> {
         Ok(match stmt {
             Stmt::Block(stmts) => {
@@ -2557,18 +2573,11 @@ impl Checker {
                     return Err(type_error(case_span, "case label enters the scope of a variably modified identifier"));
                 }
                 let promoted = context.control_type.clone();
-                let mut endpoint=|expr:&Expr| -> Result<i128,Diagnostic> {
-                    let span=expr.location().unwrap_or(case_span);
-                    let value=self.check_expr(expr,span)?.rvalue();
-                    if !value.ty.is_integer() {
-                        return Err(type_error(span,"case label requires an integer constant expression"));
-                    }
-                    const_eval::evaluate(&self.convert(value,&promoted),self.target)
-                        .map_err(|why|type_error(span,format!(
-                            "case label requires an integer constant expression: {why}")))
+                let value=self.check_case_endpoint(value,&promoted,case_span)?;
+                let high=match high {
+                    Some(expr)=>self.check_case_endpoint(expr,&promoted,case_span)?,
+                    None=>value,
                 };
-                let value=endpoint(value)?;
-                let high=match high {Some(expr)=>endpoint(expr)?,None=>value};
                 if high<value {
                     return Err(type_error(case_span,"reversed case range in switch"));
                 }

@@ -2669,7 +2669,7 @@ impl Lower<'_> {
             } else {
                 // Modular subtraction maps the inclusive source interval to
                 // [0, high-low], including signed ranges crossing zero.
-                let offset=b.ins().iadd_imm(control_value,immediate.wrapping_neg());
+                let offset=b.ins().iadd_imm_s(control_value,immediate.wrapping_neg());
                 let span=if control_type==types::I64 {
                     (high-value) as i64
                 } else {(high-value) as i32 as i64};
