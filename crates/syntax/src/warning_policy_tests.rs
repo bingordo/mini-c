@@ -143,3 +143,32 @@ fn any_enabled_reflects_effective_groups_not_raw_flags() {
     policy.apply_flag("-Wconversion").unwrap();
     assert!(policy.any_enabled());
 }
+
+#[test]
+fn everything_level_enables_all_implemented_groups_and_respects_order() {
+    let mut policy = WarningPolicy::default();
+    assert!(!policy.any_enabled());
+    policy.apply_flag("-Weverything").unwrap();
+    for group in WarningPolicy::GROUPS {
+        assert!(policy.enabled(group), "{group}");
+    }
+    policy.apply_flag("-Wno-shadow").unwrap();
+    assert!(!policy.enabled("shadow"));
+    assert!(policy.enabled("conversion"));
+    policy.apply_flag("-Wno-everything").unwrap();
+    assert!(!policy.any_enabled());
+    policy.apply_flag("-Wall").unwrap();
+    // Explicit -Wno-everything is a later per-group override.
+    assert!(!policy.any_enabled());
+    policy.apply_flag("-Wunused-variable").unwrap();
+    assert!(policy.enabled("unused-variable"));
+    policy.apply_flag("-Weverything").unwrap();
+    assert!(policy.any_enabled());
+    policy.apply_flag("-w").unwrap();
+    assert!(!policy.any_enabled());
+}
+
+#[test]
+fn unimplemented_pedantic_level_is_not_silently_accepted() {
+    assert!(WarningPolicy::default().apply_flag("-Wpedantic").is_err());
+}
