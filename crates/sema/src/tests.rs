@@ -5462,3 +5462,27 @@ fn symbolic_pointer_width_integer_static_initializers_are_not_integer_constants(
     reject("int f(void){int x; static unsigned long address=(unsigned long)&x;return 0;}", "initializer");
     reject("int x; typedef char A[(unsigned long)&x];", "constant expression");
 }
+
+#[test]
+fn block_function_prototypes_are_lexical_linkage_declarations() {
+    for storage in ["", "extern "] {
+        for prototype in ["int target(int)", "int target(int, ...)"] {
+            let source = format!("int f(void){{ {storage}{prototype}; {storage}{prototype}; return target(7); }}");
+            check(&source).unwrap_or_else(|e| panic!("{source}: {e:?}"));
+        }
+        check(&format!("static int target(int x){{return x;}} int f(void){{ {storage}int target(int); return target(7); }}")).unwrap();
+    }
+    check("int f(void){extern int target(int); return target(7);} int target(int x){return x;} int g(void){return target(2);}").unwrap();
+    check("int f(void){extern int target(int); int (*p)(int)=target; return p(7);}").unwrap();
+    reject("int f(void){extern int target(int); return target(7);} int g(void){return target(2);}", "undeclared identifier");
+    reject("int f(void){{int target(int); target(7);}return target(2);}", "undeclared identifier");
+    reject("int f(void){static int target(int);return 0;}", "block-scope function");
+    reject("int f(void){register int target(int);return 0;}", "block-scope function");
+    reject("int f(void){int target(int); int target(long);return 0;}", "conflicting declaration");
+    reject("int f(void){int target; int target(int);return 0;}", "conflicting block-scope");
+    reject("int f(void){extern int x;return x;} int g(void){return x;}", "undeclared identifier");
+    let items = check("int f(void){int target(int);return target(7);}").unwrap();
+    let CheckedItem::Function(f) = &items[0] else {panic!("function");};
+    let CheckedStmt::Block(stmts) = &f.body else {panic!("body");};
+    assert!(matches!(stmts[0], CheckedStmt::Tag));
+}
