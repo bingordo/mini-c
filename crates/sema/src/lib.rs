@@ -3740,32 +3740,50 @@ impl Checker {
         checked
     }
 
-    fn check_expr(&mut self, expr: &Expr, span: Span) -> Result<CheckedExpr, Diagnostic> {
-        match expr {
-            Expr::Located(inner, located_span) => {
-                self.check_expr(inner, *located_span).map(|mut checked| {
-                    // Only an actual parser-owned Expr::Located may create
-                    // source provenance. The checked result is not re-parsed.
-                    checked.source_span=Some(*located_span);
-                    checked
-                }).map_err(|mut error| {
-                    // A field lookup has a distinct source token at the end
-                    // of the member expression. Prefer that exact token over
-                    // the complete base-and-member expression.
-                    if error.code == DiagnosticCode::SemanticUnknownMember
-                        && error.span == *located_span
-                    {
-                        if let Expr::Member(_, field, _) = inner.as_ref() {
-                            error.span = Span {
-                                lo: located_span.hi.saturating_sub(field.len()),
-                                hi: located_span.hi,
-                            };
-                        }
+    fn check_expr(&mut self, mut expr: &Expr, mut span: Span) -> Result<CheckedExpr, Diagnostic> {
+        // Transparent location/bound wrappers must not consume a full
+        // expression-checking stack frame. Track the outermost provenance
+        // for success and the innermost applicable member token for errors.
+        let mut outer_span = None;
+        let mut member_span = None;
+        loop {
+            match expr {
+                Expr::Located(inner, located_span) => {
+                    outer_span.get_or_insert(*located_span);
+                    span = *located_span;
+                    if let Expr::Member(_, field, _) = inner.as_ref() {
+                        member_span = Some((*located_span, field.len()));
                     }
-                    error
-                })
-            },
-            Expr::IsoArrayBound(bound) => self.check_expr(bound, span),
+                    expr = inner;
+                }
+                Expr::IsoArrayBound(bound) => expr = bound,
+                _ => break,
+            }
+        }
+        self.check_expr_inner(expr, span).map(|mut checked| {
+            if let Some(span) = outer_span {
+                checked.source_span = Some(span);
+            }
+            checked
+        }).map_err(|mut error| {
+            if let Some((located_span, field_len)) = member_span {
+                if error.code == DiagnosticCode::SemanticUnknownMember
+                    && error.span == located_span
+                {
+                    error.span = Span {
+                        lo: located_span.hi.saturating_sub(field_len),
+                        hi: located_span.hi,
+                    };
+                }
+            }
+            error
+        })
+    }
+
+    #[inline(never)]
+    fn check_expr_inner(&mut self, expr: &Expr, span: Span) -> Result<CheckedExpr, Diagnostic> {
+        match expr {
+            Expr::Located(..) | Expr::IsoArrayBound(_) => unreachable!("transparent wrappers peeled"),
             Expr::StatementExpression(statements) => self.check_statement_expression(statements, span),
             Expr::Initializer(_) | Expr::Designated { .. } => Err(type_error(span,
                 "brace initializer is only valid in an object declaration")),
