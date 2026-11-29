@@ -55,10 +55,15 @@ pub fn preprocess(session: &mut Session, root: FileId) -> Vec<PpToken> {
 /// channel is opt-in for consumers with a separate semantic warning policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiagnosticPragmaEvent {
+    /// Save the current diagnostic state.
     Push,
+    /// Restore the previous diagnostic state.
     Pop,
+    /// Disable the named warning option.
     Ignored(String),
+    /// Enable the named warning at warning severity.
     Warning(String),
+    /// Enable the named warning at error severity.
     Error(String),
 }
 
