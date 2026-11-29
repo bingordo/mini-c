@@ -1125,7 +1125,7 @@ impl<'a> Parser<'a> {
                 "empty GNU attribute list is unsupported"));
         }
         self.expect(")")?;
-        Ok(())
+        Ok(noinline)
     }
 
     /// Parse C declarator binding order independently of the base type.
