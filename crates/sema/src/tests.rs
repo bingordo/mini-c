@@ -5439,3 +5439,26 @@ fn gnu_zero_length_arrays_preserve_exact_size_alignment_and_padding() {
         mini_c_syntax::parser::GnuExtensions::Disabled).unwrap();
     reject("int a[-1];", "negative array bound");
 }
+
+#[test]
+fn symbolic_pointer_width_integer_static_initializers_are_not_integer_constants() {
+    for expression in [
+        "(unsigned long)&object", "(unsigned long)&object+3",
+        "3+(unsigned long)&object", "(unsigned long)&object-2",
+        "(unsigned long)(long)&object", "(unsigned long)\"abc\"",
+        "(unsigned long)&array[2]", "(unsigned long)&function",
+    ] {
+        let source = format!("int object; int array[4]; int function(void); unsigned long address={expression};");
+        let items = check(&source).unwrap_or_else(|e| panic!("{source}: {e:?}"));
+        let CheckedItem::Declaration(decl) = items.last().unwrap() else { panic!("declaration"); };
+        let initializer = decl.initializer.as_ref().unwrap();
+        assert!(const_eval::evaluate(initializer, Target::default()).is_err());
+        assert!(const_eval::static_integer_address(initializer, Target::default()).is_some());
+    }
+    for expression in ["(unsigned int)&object", "(unsigned long)(unsigned int)&object",
+        "(unsigned long)&object*2", "(unsigned long)&object+(unsigned long)&object"] {
+        reject(&format!("int object; unsigned long address={expression};"), "initializer");
+    }
+    reject("int f(void){int x; static unsigned long address=(unsigned long)&x;return 0;}", "initializer");
+    reject("int x; typedef char A[(unsigned long)&x];", "constant expression");
+}
