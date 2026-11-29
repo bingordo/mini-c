@@ -4835,9 +4835,11 @@ fn c99_runtime_sizeof_array_type_names() {
         "unsigned long f(int n){return sizeof(char[2][n][3]);}",
         "typedef int Row[4]; unsigned long f(int n){return sizeof(Row[n]);}",
     ] { check(source).unwrap_or_else(|e| panic!("{source}: {e:?}")); }
+    check("int f(void){return sizeof(int[0]);}").unwrap();
+    assert!(check_mode("int f(void){return sizeof(int[0]);}",
+        mini_c_syntax::parser::GnuExtensions::Disabled).unwrap_err().message.contains("zero-length array"));
     for (source, message) in [
         ("int f(double n){return sizeof(int[n]);}", "integer expression"),
-        ("int f(void){return sizeof(int[0]);}", "positive"),
         ("int f(void){return sizeof(int[-1]);}", "positive"),
         ("int f(void){return sizeof(int[1/0]);}", "array bound requires"),
         ("int f(int n){return sizeof(void[n]);}", "complete object type"),
