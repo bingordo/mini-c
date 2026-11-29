@@ -5,6 +5,7 @@ pub mod types;
 pub mod const_eval;
 pub mod float_literal;
 pub mod builtins;
+mod overflow_builtin;
 mod warnings;
 mod vm_scope;
 #[allow(dead_code)] // generated target ISA tables remain test oracles, not source admission
@@ -4451,6 +4452,9 @@ impl Checker {
                 // lowering admission. Never turn an unimplemented GNU atomic
                 // into a plain external call, regardless of a visible symbol.
                 if let Expr::Name(name) = callee.without_location() {
+                    if let Some((op, fixed)) = builtins::overflow_builtin(name) {
+                        return self.check_overflow_builtin(op, fixed, args, span);
+                    }
                     if let Some(spec) = builtins::lookup(name) {
                         if matches!(spec.lowering, builtins::LoweringClass::AtomicIrRequired
                             | builtins::LoweringClass::AtomicCapabilityQuery
