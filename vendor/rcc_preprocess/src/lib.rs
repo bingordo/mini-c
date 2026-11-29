@@ -51,6 +51,22 @@ pub fn preprocess(session: &mut Session, root: FileId) -> Vec<PpToken> {
     Preprocessor::new(session).run(root)
 }
 
+/// An active diagnostic pragma, in expanded token-stream order. This side
+/// channel is opt-in for consumers with a separate semantic warning policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiagnosticPragmaEvent {
+    /// Save the current diagnostic state.
+    Push,
+    /// Restore the previous diagnostic state.
+    Pop,
+    /// Disable the named warning option.
+    Ignored(String),
+    /// Enable the named warning at warning severity.
+    Warning(String),
+    /// Enable the named warning at error severity.
+    Error(String),
+}
+
 /// Stateful preprocessor. One per compilation unit.
 pub struct Preprocessor<'a> {
     /// Compilation session (source map, diagnostics, options).
@@ -122,6 +138,8 @@ pub struct Preprocessor<'a> {
     pub diagnostic_warning_config: WarningConfig,
     /// Stack used by `#pragma GCC diagnostic push` / `pop`.
     pub diagnostic_warning_stack: Vec<WarningConfig>,
+    track_diagnostic_events: bool,
+    diagnostic_events: Vec<(usize, DiagnosticPragmaEvent)>,
     /// Expansion state for the `__COUNTER__` predefined extension.
     pub counter: Cell<u32>,
     /// Cumulative preprocessing token-visits, shared across nested macro
@@ -195,6 +213,8 @@ impl<'a> Preprocessor<'a> {
             pragma_pack_stack: Vec::new(),
             diagnostic_warning_config,
             diagnostic_warning_stack: Vec::new(),
+            track_diagnostic_events: false,
+            diagnostic_events: Vec::new(),
             counter: Cell::new(0),
             expansion_steps: Cell::new(0),
             expansion_step_limit: 1_000_000,
@@ -329,6 +349,17 @@ impl<'a> Preprocessor<'a> {
     {
         let mut emitted_tokens = 0usize;
         self.run_with_sink_budget(root, &mut emitted_tokens, sink);
+    }
+
+    /// Request diagnostic events in subsequent context-sink callbacks.
+    pub fn enable_diagnostic_events(&mut self) {
+        self.track_diagnostic_events = true;
+    }
+
+    /// Events before the indexed token in the current output chunk; an
+    /// index equal to chunk length denotes events after its final token.
+    pub fn diagnostic_events(&self) -> &[(usize, DiagnosticPragmaEvent)] {
+        &self.diagnostic_events
     }
 
     /// Internal include-recursive variant. The same cumulative budget follows
@@ -689,9 +720,10 @@ impl<'a> Preprocessor<'a> {
             return;
         }
         *emitted_tokens += additional.len();
-        if !additional.is_empty() {
+        if !additional.is_empty() || !self.diagnostic_events.is_empty() {
             sink(self, additional);
         }
+        self.diagnostic_events.clear();
     }
 
     /// Entry point for expanding a single pre-tokenised token into its
@@ -761,7 +793,11 @@ impl<'a> Preprocessor<'a> {
 
             match self.parse_pragma_operator(&tokens, i) {
                 Ok((body, span, next)) => {
+                    let first_event = self.diagnostic_events.len();
                     self.dispatch_pragma_operator_body(span, &body);
+                    for (index, _) in &mut self.diagnostic_events[first_event..] {
+                        *index = out.len();
+                    }
                     i = next;
                 }
                 Err((diag, next)) => {
@@ -1384,7 +1420,19 @@ impl<'a> Preprocessor<'a> {
     }
 
     fn dispatch_gcc_diagnostic_pragma(&mut self, span: Span, tokens: &[PpToken], src: &str) {
-        match parse_gcc_diagnostic_pragma(tokens, src) {
+        let parsed = parse_gcc_diagnostic_pragma(tokens, src);
+        if self.track_diagnostic_events {
+            let event = match parsed {
+                Some(DiagnosticPragma::Push) => Some(DiagnosticPragmaEvent::Push),
+                Some(DiagnosticPragma::Pop) => Some(DiagnosticPragmaEvent::Pop),
+                Some(DiagnosticPragma::Ignored(name)) => Some(DiagnosticPragmaEvent::Ignored(name.to_owned())),
+                Some(DiagnosticPragma::Warning(name)) => Some(DiagnosticPragmaEvent::Warning(name.to_owned())),
+                Some(DiagnosticPragma::Error(name)) => Some(DiagnosticPragmaEvent::Error(name.to_owned())),
+                None => None,
+            };
+            if let Some(event) = event { self.diagnostic_events.push((0, event)); }
+        }
+        match parsed {
             Some(DiagnosticPragma::Push) => {
                 self.diagnostic_warning_stack.push(self.diagnostic_warning_config.clone());
             }
@@ -1475,7 +1523,14 @@ impl<'a> Preprocessor<'a> {
         let packed_attr = self.packed_attribute_tokens();
         let mut out = Vec::with_capacity(tokens.len() + packed_attr.len());
         let mut expanded_traces = Vec::new();
+        let input_len = tokens.len();
+        let mut event_index = 0;
         for (index, token) in tokens.into_iter().enumerate() {
+            while let Some((position, _)) = self.diagnostic_events.get_mut(event_index) {
+                if *position != index { break; }
+                *position = out.len();
+                event_index += 1;
+            }
             let inject = if token.kind == PpTokenKind::Ident {
                 let text = self.token_text(&token);
                 matches!(text.as_str(), "struct" | "union")
@@ -1488,6 +1543,11 @@ impl<'a> Preprocessor<'a> {
                 out.extend_from_slice(&packed_attr);
                 if !traces.is_empty() { expanded_traces.extend((0..packed_attr.len()).map(|_| None)); }
             }
+        }
+        // Any remaining events follow the last original token.
+        for (position, _) in &mut self.diagnostic_events[event_index..] {
+            debug_assert_eq!(*position, input_len);
+            *position = out.len();
         }
         *traces = expanded_traces;
         out

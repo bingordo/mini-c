@@ -1,7 +1,7 @@
 use mini_c_preprocess::{self as preprocess, source_map::SourceMap};
 use mini_c_sema::{Checker, Target};
 use mini_c_syntax::parser::{Parser,GnuExtensions};
-use mini_c_syntax::diag::{DiagnosticSeverity, WarningPolicy};
+use mini_c_syntax::diag::{DiagnosticSeverity, SourceWarningPolicy, WarningPolicy};
 use mini_c_syntax::source::SourceFile;
 use mini_c_syntax::stream::ItemSource;
 use std::env;
@@ -29,7 +29,7 @@ fn check_with_policy(
 fn check_with_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&WarningPolicy,mode:GnuExtensions)->Result<(),String>{
     if let Some(config) = cpp {
         if config.executable == std::ffi::OsStr::new("internal-stream") {
-            if warnings.wall || warnings.wextra || warnings.overrides.iter().any(|(_, enabled)| *enabled) {
+            if warnings.any_enabled() {
                 return Err("warnings are not yet supported with --cpp=internal-stream".into());
             }
             #[cfg(feature = "internal-cpp")]
@@ -38,16 +38,20 @@ fn check_with_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&WarningPo
             return Err("internal-stream requires --features internal-cpp".into());
         }
     }
-    let (source, origins) = match cpp {
-        Some(config) => preprocess::file_with_origins(Path::new(path), config)
+    let (source, origins, source_warnings) = match cpp {
+        Some(config) => preprocess::file_with_warning_policy(Path::new(path), config)
             .map_err(|e| format!("{path}: {e}"))?,
-        None => (fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?, Default::default()),
+        None => {
+            let source = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let policy = SourceWarningPolicy::from_preprocessed(&source);
+            (source, Default::default(), policy)
+        },
     };
     let file = SourceFile::new(path, &source);
     let map = cpp.map(|_| SourceMap::from_preprocessed(&source, path));
     let mut parser = Parser::new_with_spans(&source).with_gnu_extensions(mode);
     let mut checker = Checker::new(Target::default()).expect("valid default target");
-    checker.set_warning_policy(warnings.clone());
+    checker.set_warning_policy(source_warnings.producer_policy(warnings));
     let mut warning_failed = false;
     loop {
         // The checker only retains symbol/type state, not completed function ASTs.
@@ -57,7 +61,7 @@ fn check_with_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&WarningPo
         match checked {
             Ok(Some(_)) => {
                 for warning in checker.take_warnings() {
-                    if let Some(severity) = warnings.resolve(&warning) {
+                    if let Some(severity) = source_warnings.resolve(warnings, &warning) {
                         let level = match severity {
                             DiagnosticSeverity::Error => {
                                 warning_failed = true;
@@ -123,7 +127,7 @@ fn usage() {
         "usage: mini-c check [--cpp=internal|--cpp=internal-stream|--cpp=cc|--cpp=none|--cpp=clang|--cpp=<path>] \
          [-I<dir>|-I <dir>] [-D<name>[=<value>]|-D <name>[=<value>]] \
          [-U<name>|-U <name>] [--cpp-arg=<arg>] \
-         [-std=c11|-std=gnu11] [--max-errors=<positive integer>] [-Wall|-Wextra|-Werror|-Wno-*] [--] <file.c> [file.c ...]"
+         [-std=c11|-std=gnu11] [--max-errors=<positive integer>] [-w|-Wall|-Wextra|-Werror|-Wno-*] [--] <file.c> [file.c ...]"
     );
 }
 
@@ -162,7 +166,7 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, Stri
                 Ok(n) if n > 0 => max_errors = Some(n),
                 _ => return Err("--max-errors requires a positive integer".into()),
             }
-        } else if arg.starts_with("-W") {
+        } else if arg == "-w" || arg.starts_with("-W") {
             warnings.apply_flag(&arg)?;
         } else if cpp.consume(&arg, &mut args)? {
             // Recognized preprocessor option, with any split argument consumed.
@@ -196,8 +200,7 @@ fn main() -> ExitCode {
     for path in options.paths {
         let result = match options.max_errors {
             Some(limit) => {
-                if options.warnings.wall || options.warnings.wextra
-                    || options.warnings.overrides.iter().any(|(_, enabled)| *enabled)
+                if options.warnings.any_enabled()
                 {
                     Err("warning analyses are not supported with --max-errors yet".into())
                 } else {

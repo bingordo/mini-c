@@ -111,3 +111,35 @@ fn float_conversion_is_implied_by_conversion_but_overridable() {
         "float-conversion");
     assert_eq!(policy.resolve(&report), Some(DiagnosticSeverity::Error));
 }
+
+#[test]
+fn global_warning_suppression_overrides_groups_and_promotion() {
+    for flags in [
+        ["-w", "-Wall", "-Werror=shadow"],
+        ["-Wall", "-Werror=shadow", "-w"],
+    ] {
+        let mut policy = WarningPolicy::default();
+        for flag in flags { policy.apply_flag(flag).unwrap(); }
+        assert!(!policy.any_enabled());
+        let diagnostic = Diagnostic::semantic(Span { lo: 0, hi: 1 }, "example");
+        for group in WarningPolicy::GROUPS {
+            assert!(!policy.enabled(group), "{group}");
+            assert_eq!(policy.resolve(&ReportedDiagnostic::warning(diagnostic.clone(), group)), None);
+        }
+        assert_eq!(policy.resolve(&ReportedDiagnostic::error(diagnostic)), Some(DiagnosticSeverity::Error));
+    }
+}
+
+#[test]
+fn any_enabled_reflects_effective_groups_not_raw_flags() {
+    let mut policy = WarningPolicy::default();
+    assert!(!policy.any_enabled());
+    policy.apply_flag("-Wall").unwrap();
+    assert!(policy.any_enabled());
+    for flag in ["-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Wno-sign-compare"] {
+        policy.apply_flag(flag).unwrap();
+    }
+    assert!(!policy.any_enabled());
+    policy.apply_flag("-Wconversion").unwrap();
+    assert!(policy.any_enabled());
+}

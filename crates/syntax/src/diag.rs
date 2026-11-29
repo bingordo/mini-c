@@ -1,6 +1,9 @@
 //! Structured source diagnostics, independent of CLI presentation.
 use crate::ast::Span;
 
+mod source_policy;
+pub use source_policy::{SourceWarningPolicy, SourceWarningSetting};
+
 /// Stable diagnostic codes. General categories are retained for compatibility;
 /// new kinds identify actionable errors independently of English messages.
 /// Codes are never derived by matching diagnostic text.
@@ -134,6 +137,8 @@ pub struct WarningPolicy {
     pub wall: bool,
     pub wextra: bool,
     pub warnings_as_errors: bool,
+    /// Global -w suppression takes precedence over every warning group.
+    pub suppress_all: bool,
     /// Ordered per-group overrides. The last matching flag wins.
     pub overrides: Vec<(String, bool)>,
     /// Per-warning overrides for severity promotion, last occurrence wins.
@@ -145,6 +150,7 @@ impl WarningPolicy {
     /// rather than silently claiming that a warning is implemented.
     pub fn apply_flag(&mut self, flag: &str) -> Result<(), String> {
         match flag {
+            "-w" => self.suppress_all = true,
             "-Wall" => self.wall = true,
             "-Wno-all" => self.wall = false,
             "-Wextra" => self.wextra = true,
@@ -187,15 +193,25 @@ impl WarningPolicy {
         Ok(())
     }
 
+    const GROUPS: &[&str] = &["shadow", "unused-variable", "unused-parameter",
+        "unused-but-set-variable", "conversion", "sign-conversion", "sign-compare",
+        "float-conversion"];
+
+    /// Whether any implemented warning producer is enabled by this policy.
+    pub fn any_enabled(&self) -> bool {
+        Self::GROUPS.iter().any(|group| self.enabled(group))
+    }
+
     pub fn known_group(group: &str) -> bool {
         // Only claim groups with working diagnostic producers. Other
         // groups must not silently turn into no-op compatibility flags.
-        matches!(group, "shadow" | "unused-variable" | "unused-parameter" | "unused-but-set-variable" | "conversion" | "sign-conversion" | "sign-compare" | "float-conversion")
+        Self::GROUPS.contains(&group)
     }
 
     /// Default enablement is conservative until Mini-C has a tested
     /// implementation of each analysis.
     pub fn enabled(&self, group: &str) -> bool {
+        if self.suppress_all { return false; }
         // GCC keeps -Wshadow opt-in. Local-variable and parameter warnings
         // follow -Wall and -Wextra respectively.
         let default = match group {

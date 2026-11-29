@@ -201,16 +201,43 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options
 }
 
 use crate::token_origins::{MacroOrigin, SourceSite, TokenOrigin, TokenOrigins};
+use mini_c_syntax::diag::{SourceWarningPolicy, SourceWarningSetting};
+use rcc_preprocess::DiagnosticPragmaEvent;
 
 pub fn file(path: &Path, args: &[std::ffi::OsString]) -> Result<String, String> {
-    run_file(path, args, false).map(|(text, _)| text)
+    run_file(path, args, false, false).map(|(text, _, _)| text)
 }
 
 pub fn file_with_origins(path: &Path, args: &[std::ffi::OsString]) -> Result<(String, TokenOrigins), String> {
-    run_file(path, args, true)
+    run_file(path, args, true, false).map(|(text, origins, _)| (text, origins))
 }
 
-fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool) -> Result<(String, TokenOrigins), String> {
+/// Collect active diagnostic pragmas with materialized-output offsets.
+pub fn file_with_warning_policy(path: &Path, args: &[std::ffi::OsString])
+    -> Result<(String, TokenOrigins, SourceWarningPolicy), String>
+{
+    run_file(path, args, true, true)
+}
+
+/// Translate preprocessing events without importing the preprocessor's own
+/// warning registry into the semantic checker. Unknown frontend groups are
+/// currently left to the preprocessor; conversion has one implemented child.
+fn apply_diagnostic_event(policy: &mut SourceWarningPolicy, offset: usize, event: &DiagnosticPragmaEvent)
+    -> Result<(), &'static str>
+{
+    let (name, setting) = match event {
+        DiagnosticPragmaEvent::Push => return policy.push(offset),
+        DiagnosticPragmaEvent::Pop => return policy.pop_or_reset(offset),
+        DiagnosticPragmaEvent::Ignored(name) => (name, SourceWarningSetting::Ignored),
+        DiagnosticPragmaEvent::Warning(name) => (name, SourceWarningSetting::Warning),
+        DiagnosticPragmaEvent::Error(name) => (name, SourceWarningSetting::Error),
+    };
+    policy.set_option(offset, name, setting)
+}
+
+fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy: bool)
+    -> Result<(String, TokenOrigins, SourceWarningPolicy), String>
+{
     let opts = options_from_args(args)?;
     let (mut session, captured) = Session::for_test();
     session.opts = opts;
@@ -235,12 +262,14 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool) -> Result<(St
         .add_file(path.to_path_buf(), Arc::from(source));
     let mut preprocessor = rcc_preprocess::Preprocessor::new(&mut session);
     if track { preprocessor.enable_expansion_traces(); }
+    if track_policy { preprocessor.enable_diagnostic_events(); }
     // Consume each expanded token chunk immediately, instead of retaining
     // a complete pp-token Vec while building a second full output String.
     // The callback receives current #line metadata from the preprocessor.
     // Nothing is committed: a late error discards all buffered text.
     let mut output = String::new();
     let mut origins = TokenOrigins::default();
+    let mut warning_policy = SourceWarningPolicy::default();
     let mut names = std::collections::HashMap::<u32, Arc<str>>::new();
     let mut last_origin: Option<(u32, u32)> = None;
     let mut adapter_error: Option<String> = None;
@@ -258,7 +287,15 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool) -> Result<(St
         // Cache conversions only for this chunk, so raw Arc addresses cannot
         // be reused after the preprocessor releases its frames.
         let mut frame_cache = std::collections::HashMap::new();
+        let mut events = context.diagnostic_events().iter().peekable();
         for (index, token) in chunk.into_iter().enumerate() {
+            while events.peek().is_some_and(|(position, _)| *position == index) {
+                let (_, event) = events.next().expect("peeked event");
+                if let Err(error) = apply_diagnostic_event(&mut warning_policy, output.len(), event) {
+                    adapter_error = Some(error.into());
+                    return;
+                }
+            }
             match token.kind {
                 PpTokenKind::Whitespace | PpTokenKind::Eof => continue,
                 PpTokenKind::Newline => {
@@ -315,6 +352,12 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool) -> Result<(St
                 return;
             }
         }
+        for (_, event) in events {
+            if let Err(error) = apply_diagnostic_event(&mut warning_policy, output.len(), event) {
+                adapter_error = Some(error.into());
+                return;
+            }
+        }
     });
 
     // The narrow rcc_preprocess patch preserves the invocation site of
@@ -352,7 +395,7 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool) -> Result<(St
         return Err(error);
     }
     output.push('\n');
-    Ok((output, origins))
+    Ok((output, origins, warning_policy))
 }
 
 fn c_identifier(name: &str) -> bool {

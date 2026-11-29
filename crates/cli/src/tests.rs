@@ -380,3 +380,132 @@
         assert!(error.contains("#define OUTER INNER"), "{error}");
         assert!(error.contains("int x = OUTER;"), "{error}");
     }
+
+#[test]
+fn global_warning_suppression_is_parsed_and_does_not_hide_errors() {
+    let opts = parse_options(["check", "--cpp=none", "-w", "-Wall", "-Werror=unused-variable", "a.c"]
+        .into_iter().map(str::to_owned)).unwrap();
+    assert!(!opts.warnings.any_enabled());
+    let path = std::env::temp_dir().join(format!("mini-c-suppress-all-{}.c", std::process::id()));
+    std::fs::write(&path, "int f(void) { int unused = 0; return 1; }").unwrap();
+    let result = check_with_policy(path.to_str().unwrap(), None, &opts.warnings);
+    assert!(result.is_ok(), "{result:?}");
+    std::fs::write(&path, "int f(void) { return missing; }").unwrap();
+    let result = check_with_policy(path.to_str().unwrap(), None, &opts.warnings);
+    std::fs::remove_file(&path).unwrap();
+    assert!(result.is_err(), "{result:?}");
+}
+
+#[cfg(feature = "internal-cpp")]
+#[test]
+fn internal_diagnostic_pragmas_override_command_line_at_declaration_location() {
+    let path = std::env::temp_dir().join(format!("mini-c-source-warning-{}.c", std::process::id()));
+    let config = preprocess::Config { executable: "internal".into(), args: vec!["-E".into(), "-nostdinc".into()] };
+    let mut policy = WarningPolicy::default();
+    policy.apply_flag("-Werror=unused-variable").unwrap();
+    std::fs::write(&path, r#"
+#define IGNORE _Pragma("GCC diagnostic ignored \"-Wunused-variable\"")
+int f(void) {
+#pragma GCC diagnostic push
+IGNORE int ignored = 0;
+#pragma GCC diagnostic pop
+return 1;
+}
+"#).unwrap();
+    let result = check_with_policy(path.to_str().unwrap(), Some(&config), &policy);
+    assert!(result.is_ok(), "{result:?}");
+    std::fs::write(&path, r#"
+int f(void) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+int ignored = 0;
+#pragma GCC diagnostic pop
+int not_ignored = 0;
+return 1;
+}
+"#).unwrap();
+    let result = check_with_policy(path.to_str().unwrap(), Some(&config), &policy);
+    assert!(result.unwrap_err().contains("warnings treated as errors"));
+    std::fs::write(&path, r#"
+#if 0
+#pragma GCC diagnostic error "-Wunused-variable"
+#endif
+int f(void) { int unused = 0; return 1; }
+"#).unwrap();
+    let result = check_with_policy(path.to_str().unwrap(), Some(&config), &WarningPolicy::default());
+    assert!(result.is_ok(), "{result:?}");
+    std::fs::write(&path, r#"
+#pragma GCC diagnostic error "-Wunused-variable"
+int f(void) { int unused = 0; return 1; }
+"#).unwrap();
+    let result = check_with_policy(path.to_str().unwrap(), Some(&config), &WarningPolicy::default());
+    std::fs::remove_file(path).unwrap();
+    assert!(result.unwrap_err().contains("warnings treated as errors"));
+}
+
+#[cfg(feature = "internal-cpp")]
+#[test]
+fn pragma_events_preserve_order_within_expansion_and_across_repeated_includes() {
+    use mini_c_syntax::{ast::Span, diag::{Diagnostic, ReportedDiagnostic}};
+    let dir = std::env::temp_dir().join(format!("mini-c-pragma-order-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.join("main.c");
+    std::fs::write(dir.join("set.h"), "#pragma GCC diagnostic ignored \"-Wunused-variable\"\n").unwrap();
+    std::fs::write(&root, r#"
+#pragma GCC diagnostic error "-Wunused-variable"
+#pragma pack(1)
+#define CHANGES struct first {int x;}; _Pragma("GCC diagnostic ignored \"-Wunused-variable\"") int middle; _Pragma("GCC diagnostic error \"-Wunused-variable\"") int last;
+CHANGES
+#include "set.h"
+int header_first;
+#pragma GCC diagnostic error "-Wunused-variable"
+int between;
+#include "set.h"
+int header_second;
+"#).unwrap();
+    let config = preprocess::Config { executable: "internal".into(), args: vec!["-E".into(), "-nostdinc".into()] };
+    let (source, _, policy) = preprocess::file_with_warning_policy(&root, &config).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    for (name, severity) in [
+        ("first", Some(DiagnosticSeverity::Error)), ("middle", None),
+        ("last", Some(DiagnosticSeverity::Error)), ("header_first", None),
+        ("between", Some(DiagnosticSeverity::Error)), ("header_second", None),
+    ] {
+        // Search token spelling, not #line filenames or substrings of other identifiers.
+        let offset = source.match_indices(name).find(|(i, _)| {
+            source[..*i].chars().next_back().is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+                && source[*i + name.len()..].chars().next().is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+        }).expect(name).0;
+        let report = ReportedDiagnostic::warning(Diagnostic::semantic(Span { lo: offset, hi: offset + name.len() }, name), "unused-variable");
+        assert_eq!(policy.resolve(&WarningPolicy::default(), &report), severity, "{name}: {source}");
+    }
+}
+
+#[test]
+fn preserved_pragmas_work_in_preprocessed_and_external_cpp_modes() {
+    let path = std::env::temp_dir().join(format!("mini-c-external-warning-{}.c", std::process::id()));
+    let source = r#"
+#pragma GCC diagnostic error "-Wunused-variable"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+int f(void) { int ignored = 0; return 1; }
+#pragma GCC diagnostic pop
+int g(void) { int diagnosed = 0; return 1; }
+"#;
+    std::fs::write(&path, source).unwrap();
+    let base = WarningPolicy::default();
+    let result = check_with_policy(path.to_str().unwrap(), None, &base);
+    assert!(result.unwrap_err().contains("warnings treated as errors"));
+    let config = preprocess::Config::default();
+    // Host preprocessor is optional in standalone Rust test environments.
+    if std::process::Command::new(&config.executable).arg("--version").output().is_ok() {
+        let result = check_with_policy(path.to_str().unwrap(), Some(&config), &base);
+        assert!(result.unwrap_err().contains("warnings treated as errors"));
+        std::fs::write(&path, source.replace("int diagnosed = 0;", "")).unwrap();
+        assert!(check_with_policy(path.to_str().unwrap(), Some(&config), &base).is_ok());
+    }
+    std::fs::write(&path, source.replace("int diagnosed = 0;", "")).unwrap();
+    let result = check_with_policy(path.to_str().unwrap(), None, &base);
+    std::fs::remove_file(path).unwrap();
+    assert!(result.is_ok(), "{result:?}");
+}
