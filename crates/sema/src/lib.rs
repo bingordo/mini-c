@@ -2056,6 +2056,38 @@ impl Checker {
                 "case label requires an integer constant expression: {why}")))
     }
 
+    /// Validate a case interval separately from recursive statement checking.
+    #[inline(never)]
+    fn check_case_range(&mut self, value: &Expr, high: Option<&Expr>, span: Span)
+        -> Result<(i128, i128), Diagnostic>
+    {
+        let case_span = value.location().unwrap_or(span);
+        let context = self.switches.last().ok_or_else(||
+            type_error(case_span, "case label outside switch"))?;
+        if context.vm_region != self.vm_scopes.current() {
+            return Err(type_error(case_span, "case label enters the scope of a variably modified identifier"));
+        }
+        let promoted = context.control_type.clone();
+        let value=self.check_case_endpoint(value,&promoted,case_span)?;
+        let high=match high {
+            Some(expr)=>self.check_case_endpoint(expr,&promoted,case_span)?,
+            None=>value,
+        };
+        if high<value {
+            return Err(type_error(case_span,"reversed case range in switch"));
+        }
+        // Nonoverlapping intervals ordered by their converted lower
+        // endpoint: only the predecessor and successor can overlap.
+        let seen=&mut self.switches.last_mut().expect("active switch").seen_cases;
+        if seen.range(..=value).next_back().is_some_and(|(_,end)|*end>=value)
+            || seen.range(value..).next().is_some_and(|(start,_)|*start<=high) {
+            return Err(type_error(case_span,format!(
+                "duplicate case or overlapping case range {value} ... {high} in switch")));
+        }
+        seen.insert(value,high);
+        Ok((value, high))
+    }
+
     fn check_stmt(&mut self, stmt: &Stmt, span: Span) -> Result<CheckedStmt, Diagnostic> {
         Ok(match stmt {
             Stmt::Block(stmts) => {
@@ -2566,30 +2598,7 @@ impl Checker {
                 CheckedStmt::Switch { control, body: Box::new(checked?) }
             }
             Stmt::Case { value, high, body } => {
-                let case_span = value.location().unwrap_or(span);
-                let context = self.switches.last().ok_or_else(||
-                    type_error(case_span, "case label outside switch"))?;
-                if context.vm_region != self.vm_scopes.current() {
-                    return Err(type_error(case_span, "case label enters the scope of a variably modified identifier"));
-                }
-                let promoted = context.control_type.clone();
-                let value=self.check_case_endpoint(value,&promoted,case_span)?;
-                let high=match high {
-                    Some(expr)=>self.check_case_endpoint(expr,&promoted,case_span)?,
-                    None=>value,
-                };
-                if high<value {
-                    return Err(type_error(case_span,"reversed case range in switch"));
-                }
-                // Nonoverlapping intervals ordered by their converted lower
-                // endpoint: only the predecessor and successor can overlap.
-                let seen=&mut self.switches.last_mut().expect("active switch").seen_cases;
-                if seen.range(..=value).next_back().is_some_and(|(_,end)|*end>=value)
-                    || seen.range(value..).next().is_some_and(|(start,_)|*start<=high) {
-                    return Err(type_error(case_span,format!(
-                        "duplicate case or overlapping case range {value} ... {high} in switch")));
-                }
-                seen.insert(value,high);
+                let (value, high) = self.check_case_range(value, high.as_deref(), span)?;
                 CheckedStmt::Case { value, high, body: Box::new(self.check_stmt(body, span)?) }
             }
             Stmt::Default(body) => {
