@@ -4070,7 +4070,9 @@ impl Checker {
                     && self.operator_warnings_enabled()
                     && matches!((op, const_eval::evaluate(&left, self.target)),
                         (BinOp::And, Ok(0)) | (BinOp::Or, Ok(1..)) | (BinOp::Or, Ok(..=-1)));
-                let right = self.check_operator_warning_operand(rhs, span, skip_right)?.rvalue();
+                let right = if skip_right {
+                    self.check_operator_warning_operand(rhs, span, true)?
+                } else { self.check_expr(rhs, span)? }.rvalue();
                 let logical = matches!(op, BinOp::And | BinOp::Or);
                 let bitwise = matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
                 let relation = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
@@ -4205,8 +4207,12 @@ impl Checker {
                 let known = if self.operator_warnings_enabled() {
                     const_eval::evaluate(&condition, self.target).ok()
                 } else { None };
-                let yes = self.check_operator_warning_operand(yes, span, known == Some(0))?.rvalue();
-                let no = self.check_operator_warning_operand(no, span, known.is_some_and(|v| v != 0))?.rvalue();
+                let yes = if known == Some(0) {
+                    self.check_operator_warning_operand(yes, span, true)?
+                } else { self.check_expr(yes, span)? }.rvalue();
+                let no = if known.is_some_and(|v| v != 0) {
+                    self.check_operator_warning_operand(no, span, true)?
+                } else { self.check_expr(no, span)? }.rvalue();
                 let ty = if let Some(arithmetic) =
                     self.target.common_arithmetic(
                         &yes.integer_promotion_type(self.target),
