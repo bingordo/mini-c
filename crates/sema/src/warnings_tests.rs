@@ -661,3 +661,27 @@ fn floating_arithmetic_warnings_remain_disabled_under_wall() {
         "float f(float x, int y) { return x + y; }", &["-Wall"]);
     assert!(reports.is_empty(), "{reports:?}");
 }
+
+#[test]
+fn constant_operator_warning_groups_and_promoted_widths() {
+    let source = "int f(int x, unsigned char c) { x <<= 32; x >>= -1; return (c << 31) + (x << (16+16)) + (x / (2-2)) + (x % 0); }";
+    let reports = warning_names(source, &["-Wshift-count-negative", "-Wshift-count-overflow", "-Wdiv-by-zero"]);
+    assert_eq!(reports.iter().map(|(_, group)| *group).collect::<Vec<_>>(),
+        vec!["shift-count-overflow", "shift-count-negative", "shift-count-overflow", "div-by-zero", "div-by-zero"]);
+    assert!(warning_names(source, &["-Wshift-count-negative", "-Wno-shift-count-negative"]).is_empty());
+}
+
+#[test]
+fn constant_operator_warnings_skip_unselected_and_unevaluated_operands() {
+    let source = "int f(int x) { return sizeof(x/0) + (0 && x/0) + (1 || x<<-1) + (1 ? x : x/0) + (0 ? x<<-1 : x); }";
+    assert!(warning_names(source, &["-Wdiv-by-zero", "-Wshift-count-negative"]).is_empty());
+    let source = "int f(int x, int n) { return (n ? x/0 : x) + (x << n) + (x / n); }";
+    assert_eq!(warning_names(source, &["-Wdiv-by-zero", "-Wshift-count-overflow"]).len(), 1);
+}
+
+#[test]
+fn constant_operator_warnings_compound_division_and_unsigned_shift() {
+    let source = "int f(int x) { x /= 0; x %= 0; x <<= (unsigned)-1; return x; }";
+    assert_eq!(warning_names(source, &["-Wdiv-by-zero", "-Wshift-count-overflow", "-Wshift-count-negative"])
+        .iter().map(|(_, group)| *group).collect::<Vec<_>>(), vec!["div-by-zero", "div-by-zero", "shift-count-overflow"]);
+}
