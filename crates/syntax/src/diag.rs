@@ -201,7 +201,7 @@ impl WarningPolicy {
 
     const GROUPS: &[&str] = &["shadow", "unused-variable", "unused-parameter",
         "unused-but-set-variable", "conversion", "sign-conversion", "sign-compare",
-        "float-conversion"];
+        "float-conversion", "shift-count-negative", "shift-count-overflow", "div-by-zero"];
 
     /// Whether any implemented warning producer is enabled by this policy.
     pub fn any_enabled(&self) -> bool {
