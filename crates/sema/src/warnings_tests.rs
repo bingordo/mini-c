@@ -685,3 +685,29 @@ fn constant_operator_warnings_compound_division_and_unsigned_shift() {
     assert_eq!(warning_names(source, &["-Wdiv-by-zero", "-Wshift-count-overflow", "-Wshift-count-negative"])
         .iter().map(|(_, group)| *group).collect::<Vec<_>>(), vec!["div-by-zero", "div-by-zero", "shift-count-overflow"]);
 }
+
+#[test]
+fn literal_signed_arithmetic_overflow_warns_without_diagnosing_unsigned_wrap() {
+    let source = "int f(void) { return (2147483647+1) + (-2147483647-2) + (65536*65536); }";
+    assert_eq!(warning_names(source, &["-Woverflow"]).len(), 3);
+    let safe = "unsigned f(void) { return (4294967295U+1U) + (2147483647+0) + (1L<<32); }";
+    assert!(warning_names(safe, &["-Woverflow"]).is_empty());
+    assert!(warning_names(source, &["-Woverflow", "-Wno-overflow"]).is_empty());
+}
+
+#[test]
+fn literal_signed_minimum_division_remainder_and_negation_warn() {
+    let source = "int f(void) { return ((int)0x80000000U / -1) + ((int)0x80000000U % -1) + (-(int)0x80000000U); }";
+    assert_eq!(warning_names(source, &["-Woverflow"]).len(), 3);
+    let source = "int f(int x) { return (0 && 2147483647+1) + (1 ? x : 65536*65536) + sizeof(2147483647+1); }";
+    assert!(warning_names(source, &["-Woverflow"]).is_empty());
+}
+
+#[test]
+fn floating_equality_is_opt_in_and_includes_mixed_arithmetic() {
+    let source = "int f(double x, float y, int n) { return (x == y) + (y != n) + (x < y) + (n == 0); }";
+    assert!(warning_names(source, &[]).is_empty());
+    let reports = warning_names(source, &["-Wfloat-equal"]);
+    assert_eq!(reports.len(), 2);
+    assert!(reports.iter().all(|(_, group)| *group == "float-equal"));
+}
