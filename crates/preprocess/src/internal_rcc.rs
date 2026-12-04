@@ -4,7 +4,7 @@
 //! expanded preprocessing tokens of rcc_preprocess and converts them back to
 //! token-separated C text for Mini-C's unchanged, standalone parser.
 //! The adapter is feature gated pending GCC/Clang differential validation.
-use std::{collections::BTreeMap, io::Read, path::{Path, PathBuf}, sync::Arc};
+use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc};
 
 use rcc_errors::Level;
 use rcc_lexer::PpTokenKind;
@@ -61,12 +61,6 @@ macro_rules! capture_expansion {
 
 #[path = "internal_rcc_stream.rs"]
 pub mod stream;
-
-/// Maximum generated text in an experimental translation unit.
-const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
-/// Bound the root source before it is added to the session source map.
-/// Included headers use the same total-size budget inside rcc_preprocess.
-const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
 /// C99 preprocessing with a source-location-preserving text adapter.
 ///
@@ -241,20 +235,11 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
     let opts = options_from_args(args)?;
     let (mut session, captured) = Session::for_test();
     session.opts = opts;
-    // Do not call Session::load_source_file here: its unbounded disk read
-    // happens before the internal preprocessor's budget can be checked.
-    let mut root_bytes = Vec::new();
-    std::fs::File::open(path)
-        .map_err(|e| format!("cannot read C source {}: {e}", path.display()))?
-        .take((MAX_SOURCE_BYTES + 1) as u64)
-        .read_to_end(&mut root_bytes)
+    // Source size is not a language restriction. Read the complete root;
+    // the preprocessor's lexical/token work limits still bound pathological
+    // macro expansion.
+    let root_bytes = std::fs::read(path)
         .map_err(|e| format!("cannot read C source {}: {e}", path.display()))?;
-    if root_bytes.len() > MAX_SOURCE_BYTES {
-        return Err(format!(
-            "preprocessing source byte limit exceeded ({} bytes) for {}",
-            MAX_SOURCE_BYTES, path.display()
-        ));
-    }
     let source = String::from_utf8(root_bytes)
         .map_err(|e| format!("cannot decode C source {}: {e}", path.display()))?;
     let root = session.source_map.write()
@@ -347,10 +332,6 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
                 });
             }
             output.push_str(spelling);
-            if output.len() > MAX_OUTPUT_BYTES {
-                adapter_error = Some("internal preprocessor output exceeded 16 MiB limit".into());
-                return;
-            }
         }
         for (_, event) in events {
             if let Err(error) = apply_diagnostic_event(&mut warning_policy, output.len(), event) {
@@ -476,23 +457,6 @@ mod tests {
         assert!(output.contains("item_1999 = 1999"), "last declaration missing");
         assert_eq!(output.matches("int item_").count(), 2_000);
     }
-
-    #[test]
-    fn rejects_oversize_disk_root_without_unbounded_read() {
-        let dir = std::env::temp_dir().join(format!(
-            "mini-c-rcc-root-budget-{}-{}", std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("too-large.c");
-        // Sparse file: no large allocation required in the test runner.
-        let file = std::fs::File::create(&source).unwrap();
-        file.set_len((MAX_SOURCE_BYTES + 1) as u64).unwrap();
-        let error = super::file(&source, &[OsString::from("-E")]).unwrap_err();
-        assert!(error.contains("source byte limit exceeded"), "{error}");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
 
     #[test]
     fn separated_gcc_cpp_options_match_attached_forms_in_both_adapters() {

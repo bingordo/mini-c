@@ -75,6 +75,9 @@ pub struct Preprocessor<'a> {
     pub macros: MacroTable,
     /// Include-guard cache: file -> guard symbol.
     pub include_guards: FxHashMap<FileId, Symbol>,
+    /// Headers whose guard shape was already observed during preprocessing.
+    /// This avoids a second full tokenization for unguarded headers.
+    guard_scanned: FxHashMap<FileId, ()>,
     /// Files that should be processed at most once (`#pragma once`).
     pub pragma_once: FxHashMap<FileId, ()>,
     /// Files currently being expanded through recursive `#include`.
@@ -90,14 +93,6 @@ pub struct Preprocessor<'a> {
     /// reports each recursive edge once instead of flooding stderr during fuzz
     /// runs.
     pub diagnosed_include_cycles: FxHashMap<(FileId, FileId), ()>,
-    /// Number of include bodies expanded during this preprocessing run.
-    ///
-    /// This is a final guard against macro-controlled include graphs that are
-    /// technically finite under the active-depth rule but still large enough to
-    /// behave as denial-of-service inputs.
-    include_expansions: usize,
-    /// Latch for the include-expansion budget diagnostic.
-    include_expansion_limit_reported: bool,
     /// Monotonic revision for source-level macro table mutations.
     macro_revision: u64,
     /// Current include expansion stack, mirrored by
@@ -197,11 +192,10 @@ impl<'a> Preprocessor<'a> {
             session,
             macros: MacroTable::default(),
             include_guards: FxHashMap::default(),
+            guard_scanned: FxHashMap::default(),
             pragma_once: FxHashMap::default(),
             active_includes: FxHashMap::default(),
             diagnosed_include_cycles: FxHashMap::default(),
-            include_expansions: 0,
-            include_expansion_limit_reported: false,
             macro_revision: 0,
             include_stack: Vec::new(),
             self_include_revision_stack: Vec::new(),
@@ -217,14 +211,14 @@ impl<'a> Preprocessor<'a> {
             diagnostic_events: Vec::new(),
             counter: Cell::new(0),
             expansion_steps: Cell::new(0),
-            expansion_step_limit: 1_000_000,
+            expansion_step_limit: 64_000_000,
             synthetic_bytes: Cell::new(0),
-            synthetic_byte_limit: 16 * 1024 * 1024,
+            synthetic_byte_limit: 128 * 1024 * 1024,
             input_tokens_seen: 0,
-            input_token_limit: 1_000_000,
+            input_token_limit: 32_000_000,
             source_bytes_seen: 0,
-            source_byte_limit: 16 * 1024 * 1024,
-            output_token_limit: 1_000_000,
+            source_byte_limit: usize::MAX,
+            output_token_limit: 32_000_000,
             output_limit_reported: false,
             predefined_installed: false,
             halted: false,
@@ -418,10 +412,12 @@ impl<'a> Preprocessor<'a> {
         let mut ls = line_stream::LineStream::new(tokens);
         let mut accounted = 0usize;
         let mut cond = cond_stack::CondStack::new();
+        let mut guard_probe = crate::guard::GuardProbe::default();
         while let Some(line) = ls.next_line() {
             if self.cancelled.get() {
                 break;
             }
+            guard_probe.push(&line, &src);
             // Charge actual scanner work before dispatching a directive, so
             // nested includes share the same cumulative token budget.
             if !self.account_stream_scan(scanned.get(), &mut accounted, last_span.get()) {
@@ -492,6 +488,21 @@ impl<'a> Preprocessor<'a> {
             }
         }
 
+        if !self.halted && !self.cancelled.get() && self.include_depth > 0 {
+            self.guard_scanned.insert(root, ());
+            if !self.include_guards.contains_key(&root) {
+                if let Some(guard) = guard_probe.finish(&mut self.session.interner) {
+                    self.include_guards.insert(root, guard);
+                    self.macros.define(MacroDef {
+                        name: guard,
+                        kind: MacroKind::ObjectLike,
+                        body: Vec::new(),
+                        def_span: Span::new(root, BytePos(0), BytePos(0)),
+                        is_predefined: false,
+                    });
+                }
+            }
+        }
         self.self_include_revision_stack.pop();
         self.local_macro_revision_stack.pop();
         self.include_stack.pop();
@@ -2769,7 +2780,7 @@ mod run_tests {
     }
 
     #[test]
-    fn input_token_limit_also_covers_post_include_guard_fingerprinting() {
+    fn input_token_limit_does_not_double_charge_guard_probing() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let dir = std::env::temp_dir().join(format!(
             "mini-c-guard-token-budget-{}-{}", std::process::id(),
@@ -2791,15 +2802,13 @@ mod run_tests {
         let root_tokens = rcc_lexer::tokenize(id, source).count();
         let header_tokens = rcc_lexer::tokenize(id, header_source).count();
         let mut pp = Preprocessor::new(&mut sess);
-        // The root and first processing of the header fit. Only the
-        // post-include fingerprint scan should exhaust this budget.
+        // Guard probing observes the same token stream as preprocessing, so
+        // the header is charged exactly once.
         pp.input_token_limit = root_tokens + header_tokens + 1;
         pp.run(id);
-        assert!(pp.halted, "header fingerprinting must also be budgeted");
-        let matching: Vec<_> = cap.diagnostics().into_iter()
-            .filter(|d| d.message.contains("preprocessing input token limit exceeded"))
-            .collect();
-        assert_eq!(matching.len(), 1);
+        assert!(!pp.halted, "guard probing must not double-charge header tokens");
+        assert!(!cap.diagnostics().iter().any(|d|
+            d.message.contains("preprocessing input token limit exceeded")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -24,6 +24,14 @@ fn extension_permissions_are_lexically_scoped(){
 }
 
 #[test]
+fn gnu_case_ranges_require_gnu_mode() {
+    use GnuExtensions::*;
+    let source = "int f(int x){switch(x){case 1 ... 3:return 1;}return 0;}";
+    assert!(parse(source, Disabled).is_err());
+    assert!(parse(source, Enabled).is_ok());
+}
+
+#[test]
 fn statement_expression_permissions_and_scope() {
     use GnuExtensions::*;
     let raw = "int f(void){return ({ __auto_type x=1; x+2; });}";

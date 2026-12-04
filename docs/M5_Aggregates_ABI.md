@@ -34,8 +34,8 @@ This is not a claim of full ISO C or complete SysV aggregate ABI coverage.
 - SysV x86-64 scalar integer/pointer, `float`/`double` calls and returns
   are interoperable with GCC. By-value struct/union passing and returns
   support INTEGER/SSE register classes up to two eightbytes; MEMORY-class
-  arguments and hidden `sret` returns are also supported within the
-  4,096-byte copy limit. Register exhaustion moves the whole aggregate
+  arguments and hidden `sret` returns are also supported without a fixed
+  object-size ceiling. Register exhaustion moves the whole aggregate
   onto the stack, not a partially split ABI value. Direct scalar variadic
   callers set AL to the occupied SSE register count (0–8). GCC mixed-object
   executable tests verify these behaviors in both directions.
@@ -71,8 +71,8 @@ Extended ABI implementation validation:
 
 The following are not silently accepted as correct C behavior:
 
-- Aggregate arguments through a variadic ellipsis, indirect variadic calls,
-  and aggregates over 4,096 bytes that need generic memcpy lowering.
+- Aggregate arguments through a variadic ellipsis and indirect variadic
+  calls.
 - Extended/x87 floating-point types, hexadecimal FP literals, static
   FP constant initializers and less common aggregate ABI edge cases.
 - Packed/aligned attributes, flexible array members, anonymous aggregate
@@ -98,8 +98,7 @@ frameworks rather than adding per-syntax backend special cases.
 ## Constraints
 
 The current reference target is native x86-64 Linux, LP64, ordinary natural
-alignment. Data and aggregate initialization emission has an intentional
-1 MiB size guard to keep differential/fuzz CI bounded. The new by-value
-aggregate **call/return** path has a smaller 4,096-byte inline-copy limit;
-supported MEMORY-class operations are GCC-execution-tested and only
-out-of-range/unsupported ABI features are rejected.
+alignment. Large data and aggregate initialization emission uses libc
+`memset`/`memcpy`, so object size does not expand into an unbounded inline
+instruction stream. Supported MEMORY-class operations are GCC-execution-tested
+and only unsupported ABI features are rejected.

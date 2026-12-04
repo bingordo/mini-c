@@ -17,6 +17,17 @@ fn gcc_builtin_va_list_is_not_an_ordinary_typedef_name() {
 }
 
 #[test]
+fn builtin_va_list_is_a_type_start_in_blocks_and_sizeof() {
+    let source = "int f(void) { __builtin_va_list ap; return sizeof(__builtin_va_list); }";
+    let mut parser = Parser::new(source);
+    let Some(ExternalItem::Function(function)) = parser.next_item().unwrap() else {
+        panic!("expected function");
+    };
+    assert_eq!(function.params.len(), 0);
+    assert!(parser.next_item().unwrap().is_none());
+}
+
+#[test]
 fn gcc_va_list_prototype_is_parsed_without_header_stripping() {
     let mut parser = Parser::new(
         "typedef __builtin_va_list __gnuc_va_list; "

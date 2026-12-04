@@ -133,9 +133,8 @@ Syntax and semantic crates do not depend on Cranelift.
 `float`/`double`, GP/SSE register-class aggregates, SysV MEMORY-class
 stack arguments and hidden `sret` results, and direct scalar variadic
 calls (including `%al` SSE-register counts) are GCC-executable-tested.
-MEMORY aggregates above 4,096 bytes, aggregate ellipsis arguments,
-indirect variadic calls, extended FP and some constant initializer forms
-remain explicitly unsupported. See [Cranelift backend](Cranelift.md) and
+Aggregate ellipsis arguments, indirect variadic calls, extended FP and some
+constant initializer forms remain explicitly unsupported. See [Cranelift backend](Cranelift.md) and
 [M5 aggregate/ABI validation](M5_Aggregates_ABI.md).
 
 The original M2.5 exit gate was met by

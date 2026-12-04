@@ -40,6 +40,10 @@ fn visit(ty: &CType, offset: u64, slots: &mut [Option<EightbyteClass>]) -> Resul
         CType::Array(element, Some(count)) => {
             let stride = element.size_bytes(Target::default())
                 .ok_or("incomplete array element in aggregate")?;
+            // Zero-sized elements occupy no eightbytes. Iterating their
+            // declared count would make ABI classification unbounded even
+            // though the aggregate itself is tiny.
+            if stride == 0 { return Ok(false); }
             for i in 0..*count {
                 if visit(element, offset.checked_add(i.checked_mul(stride)
                     .ok_or("aggregate offset overflow")?)

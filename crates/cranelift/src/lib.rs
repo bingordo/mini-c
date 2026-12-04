@@ -56,8 +56,8 @@ fn aggregate_class(ty: &CType) -> Result<sysv_aggregate::AggregateAbi> {
 fn stack_aggregate_size(ty: &CType) -> Result<u32> {
     let size = ty.size_bytes(Target::default())
         .ok_or("incomplete stack-passed aggregate")?;
-    if size == 0 || size > 4096 {
-        return Err(format!("unsupported SysV aggregate-by-value ABI: stack object of {size} bytes (max 4096)"));
+    if size == 0 {
+        return Err("unsupported SysV aggregate-by-value ABI: zero-sized stack object".into());
     }
     let aligned = size.checked_add(7).ok_or("stack aggregate size overflow")? / 8 * 8;
     u32::try_from(aligned).map_err(|_| "stack aggregate size exceeds u32".into())
@@ -239,9 +239,6 @@ fn char_array_initializer_bytes(
         return Err("string initializer requires an array of character type".into());
     }
     let count = usize::try_from(*bound).map_err(|_| "character array exceeds host size")?;
-    if count > 1_048_576 {
-        return Err("character-array initializer exceeds 1 MiB codegen limit".into());
-    }
     if count < source.len().saturating_sub(1) {
         return Err("string initializer exceeds character array bound".into());
     }
@@ -314,7 +311,6 @@ fn static_initializer_bytes(
     { return Ok(None); }
     let size = ty.size_bytes(Target::default()).ok_or("incomplete aggregate initializer")?;
     let size = usize::try_from(size).map_err(|_| "oversized aggregate initializer")?;
-    if size > 1_048_576 { return Err("aggregate initializer exceeds 1 MiB codegen limit".into()); }
     let mut bytes = vec![0u8; size];
     let mut relocations = Vec::new();
 
@@ -485,6 +481,8 @@ pub struct Compiler {
     vararg_thunks: Vec<SysvVarargThunk>,
     data: HashMap<String, KnownData>,
     strings: HashMap<Vec<u8>, DataId>,
+    memcpy: Option<FuncId>,
+    memset: Option<FuncId>,
 }
 
 impl Compiler {
@@ -508,6 +506,7 @@ impl Compiler {
             inline_candidates: Vec::new(),
             vararg_thunks: Vec::new(),
             data: HashMap::new(), strings: HashMap::new(),
+            memcpy: None, memset: None,
         })
     }
 
@@ -1037,6 +1036,8 @@ impl Compiler {
                     _ => return Err("function signature expected".into()),
                 },
                 sret_address: None,
+                memcpy: &mut self.memcpy,
+                memset: &mut self.memset,
             };
             let entry = builder.create_block();
             builder.append_block_params_for_function_params(entry);
@@ -1067,7 +1068,7 @@ impl Compiler {
                             .ok_or("missing stack-passed struct argument")?;
                         let size = param.ty.size_bytes(Target::default())
                             .ok_or("incomplete stack-passed struct parameter")?;
-                        Lower::copy_bytes(&mut builder, address, source, size)?;
+                        lower.copy_bytes(&mut builder, address, source, size)?;
                         next += 1;
                     } else {
                         let count = aggregate_abi_types(&param.ty)?.len();
@@ -1350,6 +1351,9 @@ struct Lower<'a> {
     result_ty: CType,
     /// The caller-owned return object for a MEMORY-class aggregate.
     sret_address: Option<Value>,
+    /// Lazily declared libc helpers for copies larger than the inline path.
+    memcpy: &'a mut Option<FuncId>,
+    memset: &'a mut Option<FuncId>,
 }
 
 impl Lower<'_> {
@@ -1486,7 +1490,7 @@ impl Lower<'_> {
     /// its CLIF pointer. Never expose padding beyond the source C object's
     /// allocated bounds: make a padded temporary where necessary.
     fn outgoing_stack_aggregate(
-        b: &mut FunctionBuilder<'_>, source: Value, ty: &CType,
+        &mut self, b: &mut FunctionBuilder<'_>, source: Value, ty: &CType,
     ) -> Result<Value> {
         let actual = ty.size_bytes(Target::default())
             .ok_or("incomplete outgoing stack aggregate")?;
@@ -1496,7 +1500,7 @@ impl Lower<'_> {
             ir::StackSlotKind::ExplicitSlot, rounded, Self::alignment(ty).max(3),
         ));
         let address = b.ins().stack_addr(types::I64, slot, 0);
-        Self::copy_bytes(b, address, source, actual)?;
+        self.copy_bytes(b, address, source, actual)?;
         let zero = b.ins().iconst(types::I8, 0);
         for i in actual..u64::from(rounded) {
             b.ins().store(ir::MemFlagsData::new(), zero, address,
@@ -1511,9 +1515,13 @@ impl Lower<'_> {
     /// including padding, keeps nested aggregates and pointer fields intact.
     /// Source and destination are evaluated once and are independently
     /// addressable. No aggregate ABI lowering is implied.
+    /// Copy a C object. Small copies stay inline; large copies call libc so
+    /// source object size never expands into an unbounded instruction stream.
     fn copy_bytes(
-        b: &mut FunctionBuilder<'_>, dst: Value, src: Value, size: u64,
+        &mut self, b: &mut FunctionBuilder<'_>, dst: Value, src: Value, size: u64,
     ) -> Result<()> {
+        if size == 0 || src == dst { return Ok(()); }
+        if size > 256 { return self.libc_memcpy(b, dst, src, size); }
         let size = usize::try_from(size).map_err(|_| "struct copy too large")?;
         let mut offset = 0usize;
         while offset < size {
@@ -1528,6 +1536,67 @@ impl Lower<'_> {
             offset += width;
         }
         Ok(())
+    }
+
+    /// Zero a C object with the same small-inline/large-libc split.
+    fn zero_bytes(&mut self, b: &mut FunctionBuilder<'_>, dst: Value, size: u64)
+        -> Result<()>
+    {
+        if size == 0 { return Ok(()); }
+        if size > 256 { return self.libc_memset(b, dst, size); }
+        let size = usize::try_from(size).map_err(|_| "struct zero too large")?;
+        let mut offset = 0usize;
+        while offset < size {
+            let remaining = size - offset;
+            let (width, ty) = if remaining >= 8 { (8, types::I64) }
+                else if remaining >= 4 { (4, types::I32) }
+                else if remaining >= 2 { (2, types::I16) }
+                else { (1, types::I8) };
+            let value = b.ins().iconst(ty, 0);
+            let disp = i32::try_from(offset).map_err(|_| "struct zero offset too large")?;
+            b.ins().store(ir::MemFlagsData::new(), value, dst, disp);
+            offset += width;
+        }
+        Ok(())
+    }
+
+    fn libc_memcpy(
+        &mut self, b: &mut FunctionBuilder<'_>, dst: Value, src: Value, size: u64,
+    ) -> Result<()> {
+        let id = self.libc_helper("memcpy")?;
+        let fref = self.module.declare_func_in_func(id, b.func);
+        let size = b.ins().iconst(types::I64, size as i64);
+        b.ins().call(fref, &[dst, src, size]);
+        Ok(())
+    }
+
+    fn libc_memset(&mut self, b: &mut FunctionBuilder<'_>, dst: Value, size: u64)
+        -> Result<()>
+    {
+        let id = self.libc_helper("memset")?;
+        let fref = self.module.declare_func_in_func(id, b.func);
+        let zero = b.ins().iconst(types::I32, 0);
+        let size = b.ins().iconst(types::I64, size as i64);
+        b.ins().call(fref, &[dst, zero, size]);
+        Ok(())
+    }
+
+    fn libc_helper(&mut self, name: &str) -> Result<FuncId> {
+        let slot: &mut Option<FuncId> = match name {
+            "memcpy" => &mut *self.memcpy,
+            "memset" => &mut *self.memset,
+            _ => return Err(format!("unknown libc helper {name}")),
+        };
+        if let Some(id) = *slot { return Ok(id); }
+        let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(if name == "memset" { types::I32 } else { types::I64 }));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let id = self.module.declare_function(name, ClLinkage::Import, &sig)
+            .map_err(|e| format!("declaring libc {name}: {e}"))?;
+        *slot = Some(id);
+        Ok(id)
     }
 
     /// Initialize a checked subobject. A bit-field leaf is a masked write
@@ -1564,13 +1633,9 @@ impl Lower<'_> {
             return Self::store_array_bytes(b, address, &bytes);
         }
         if let CheckedExprKind::DeepInitializer(entries) = &initializer.kind {
-            let size = usize::try_from(ty.size_bytes(Target::default())
-                .ok_or("incomplete deep aggregate initializer")?)
-                .map_err(|_| "oversized deep aggregate initializer")?;
-            if size > 1_048_576 {
-                return Err("aggregate initializer exceeds 1 MiB codegen limit".into());
-            }
-            Self::store_array_bytes(b, address, &vec![0u8; size])?;
+            let size = ty.size_bytes(Target::default())
+                .ok_or("incomplete deep aggregate initializer")?;
+            self.zero_bytes(b, address, size)?;
             for (path, value) in entries {
                 let (element, offset, bits) = initializer_subobject(ty, path)?;
                 let offset = i64::try_from(offset)
@@ -1581,13 +1646,9 @@ impl Lower<'_> {
             return Ok(());
         }
         if let CheckedExprKind::SparseInitializer(entries) = &initializer.kind {
-            let size = usize::try_from(ty.size_bytes(Target::default())
-                .ok_or("incomplete sparse aggregate initializer")?)
-                .map_err(|_| "oversized sparse aggregate initializer")?;
-            if size > 1_048_576 {
-                return Err("aggregate initializer exceeds 1 MiB codegen limit".into());
-            }
-            Self::store_array_bytes(b, address, &vec![0u8; size])?;
+            let size = ty.size_bytes(Target::default())
+                .ok_or("incomplete sparse aggregate initializer")?;
+            self.zero_bytes(b, address, size)?;
             match ty.unqualified() {
                 CType::Struct { members, .. } | CType::Union { members, .. } => {
                     for (index, value) in entries {
@@ -1616,13 +1677,9 @@ impl Lower<'_> {
             return Ok(());
         }
         if let CheckedExprKind::Initializer(values) = &initializer.kind {
-            let size = usize::try_from(ty.size_bytes(Target::default())
-                .ok_or("incomplete aggregate initializer")?)
-                .map_err(|_| "oversized aggregate initializer")?;
-            if size > 1_048_576 {
-                return Err("aggregate initializer exceeds 1 MiB codegen limit".into());
-            }
-            Self::store_array_bytes(b, address, &vec![0u8; size])?;
+            let size = ty.size_bytes(Target::default())
+                .ok_or("incomplete aggregate initializer")?;
+            self.zero_bytes(b, address, size)?;
             match ty.unqualified() {
                 CType::Struct { members, .. } | CType::Union { members, .. } => {
                     for (value, member) in values.iter().zip(members) {
@@ -1652,7 +1709,7 @@ impl Lower<'_> {
         if matches!(ty.unqualified(), CType::Struct { .. } | CType::Union { .. }) {
             let size = ty.size_bytes(Target::default())
                 .ok_or("incomplete struct initializer")?;
-            Self::copy_bytes(b, address, value, size)
+            self.copy_bytes(b, address, value, size)
         } else {
             b.ins().store(ir::MemFlagsData::new(), value, address, 0);
             Ok(())
@@ -1778,9 +1835,6 @@ impl Lower<'_> {
                     .ok_or("compound literal requires complete object type")?;
                 let size = u32::try_from(size)
                     .map_err(|_| "compound literal stack object exceeds 4GiB")?;
-                if size > 1_048_576 {
-                    return Err("compound literal exceeds 1 MiB codegen limit".into());
-                }
                 let slot = b.create_sized_stack_slot(ir::StackSlotData::new(
                     ir::StackSlotKind::ExplicitSlot, size, Self::alignment(&expr.ty),
                 ));
@@ -1790,10 +1844,12 @@ impl Lower<'_> {
             }
             CheckedExprKind::Member(base, offset) |
             CheckedExprKind::BitFieldMember(base, offset, ..) => {
-                // Aggregate calls already materialize their ABI result in
-                // a private stack object; read the selected member there.
+                // Every aggregate value is represented by the address of its
+                // temporary/result object. Calls were only the first such
+                // producer; conditionals, commas and assignments use the same
+                // representation and must select members the same way.
                 let address = if is_aggregate(&base.ty)
-                    && matches!(&base.kind, CheckedExprKind::Call(..)) {
+                    && base.category != Category::LValue {
                     self.expression(b, base)?
                 } else {
                     self.place(b, base)?
@@ -2199,7 +2255,7 @@ impl Lower<'_> {
                 if matches!(&lhs.ty, CType::Struct { .. } | CType::Union { .. }) {
                     let size = lhs.ty.size_bytes(Target::default())
                         .ok_or("incomplete struct assignment")?;
-                    Self::copy_bytes(b, address, rhs_value, size)?;
+                    self.copy_bytes(b, address, rhs_value, size)?;
                     Ok(address)
                 } else if let Some((shift, width, signed, unit_bits)) = Self::bit_field_details(lhs) {
                     Ok(Self::store_bit_field(b, address, rhs_value, shift, width, signed, unit_bits))
@@ -2435,9 +2491,6 @@ impl Lower<'_> {
                     let size = u32::try_from(result_ty.size_bytes(Target::default())
                         .ok_or("incomplete SysV MEMORY return aggregate")?)
                         .map_err(|_| "oversized SysV MEMORY call result")?;
-                    if size > 4096 {
-                        return Err("unsupported SysV MEMORY return object larger than 4096 bytes".into());
-                    }
                     let slot = b.create_sized_stack_slot(ir::StackSlotData::new(
                         ir::StackSlotKind::ExplicitSlot, size, Self::alignment(result_ty),
                     ));
@@ -2458,7 +2511,7 @@ impl Lower<'_> {
                         {
                             // StructArgument's CLIF value is a source address;
                             // Cranelift copies the bytes to the outgoing stack.
-                            let source = Self::outgoing_stack_aggregate(b, value, &arg.ty)?;
+                            let source = self.outgoing_stack_aggregate(b, value, &arg.ty)?;
                             values.push(source);
                             abi_index += 1;
                         } else {
@@ -2899,7 +2952,7 @@ impl Lower<'_> {
                     if let Some(destination) = self.sret_address {
                         let size = self.result_ty.size_bytes(Target::default())
                             .ok_or("incomplete SysV MEMORY return aggregate")?;
-                        Self::copy_bytes(b, destination, v, size)?;
+                        self.copy_bytes(b, destination, v, size)?;
                         b.ins().return_(&[]);
                     } else if is_aggregate(&self.result_ty) {
                         let values = Self::load_aggregate_registers(b, v, &self.result_ty)?;
@@ -3404,8 +3457,8 @@ mod tests {
         );
         assert!(compile_source(src).is_ok());
 
-        // Small MEMORY-class aggregate imports are now supported via
-        // hidden return slots, but very large stack objects are bounded.
+        // MEMORY-class aggregate imports use hidden return slots regardless
+        // of object size; no arbitrary 4 KiB ABI ceiling remains.
         let src = concat!(
             "struct Large { long first; long second; long third; }; ",
             "extern struct Large large_open(void); ",
@@ -3417,7 +3470,7 @@ mod tests {
             "extern struct Huge huge_open(void); ",
             "int main(void) { huge_open(); return 0; }"
         );
-        assert!(compile_source(src).is_err());
+        assert!(compile_source(src).is_ok());
 
         // Declarations must still agree semantically even if Cranelift
         // cannot materialize their signatures.

@@ -62,11 +62,11 @@ The reference backend now supports these native ABI slices:
   20-byte stack objects, scalar floating-point operations, and direct
   variadic calls into GCC functions using `va_arg(double)`.
 
-**Bounded implementation:** The current MEMORY-class path copies
-aggregates of at most **4,096 bytes** with straightforward inline copy
-code. Larger by-value aggregates fail explicitly until shared memcpy
-lowering is implemented. This is an implementation limit, not a C or
-SysV ABI limit.
+**Aggregate copying:** Small aggregate copies use inline eightbyte
+loads/stores; larger copies lower through libc `memcpy`, and zero-fill
+initializers use libc `memset`. MEMORY-class arguments and hidden returns
+therefore have no fixed C-object-size ceiling. The generated object
+requires the normal hosted C library for those helpers.
 
 **Still unsupported, fail-closed:** indirect variadic function calls,
 aggregate types passed through `...`, extended/x87 floating-point types

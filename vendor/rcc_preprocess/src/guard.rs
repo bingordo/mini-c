@@ -40,6 +40,49 @@ pub fn detect_guard(tokens: &[PpToken], src: &str, interner: &mut Interner) -> O
     detect_guard_iter(tokens.iter().cloned(), src, interner)
 }
 
+/// Incremental form of [`detect_guard_iter`] for callers that already walk
+/// logical lines during preprocessing. Keeps only the first two nonblank
+/// lines and whether the final nonblank line was `#endif`.
+#[derive(Default)]
+pub(crate) struct GuardProbe {
+    nonblank: usize,
+    guard_text: Option<String>,
+    define_matches: bool,
+    final_endif: bool,
+}
+
+impl GuardProbe {
+    pub(crate) fn push(&mut self, line: &[PpToken], src: &str) {
+        if line.is_empty() { return; }
+        self.nonblank = self.nonblank.saturating_add(1);
+        if self.nonblank == 1 {
+            if line.len() == 3
+                && is_hash(&line[0])
+                && ident_is(&line[1], src, "ifndef")
+                && line[2].kind == PpTokenKind::Ident
+            {
+                self.guard_text = Some(token_text(&line[2], src).to_owned());
+            }
+        } else if self.nonblank == 2 {
+            if let Some(guard) = self.guard_text.as_deref() {
+                self.define_matches = line.len() >= 3
+                    && is_hash(&line[0])
+                    && ident_is(&line[1], src, "define")
+                    && line[2].kind == PpTokenKind::Ident
+                    && token_text(&line[2], src) == guard;
+            }
+        }
+        self.final_endif = line.len() == 2
+            && is_hash(&line[0])
+            && ident_is(&line[1], src, "endif");
+    }
+
+    pub(crate) fn finish(&self, interner: &mut Interner) -> Option<Symbol> {
+        (self.nonblank >= 3 && self.define_matches && self.final_endif)
+            .then(|| interner.intern(self.guard_text.as_deref().expect("verified guard name")))
+    }
+}
+
 /// Detect the same canonical guard shape directly from a token iterator.
 ///
 /// Unlike the legacy slice API this keeps only the active logical line and

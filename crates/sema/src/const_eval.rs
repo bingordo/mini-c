@@ -2,7 +2,7 @@
 //! This is for initializer constraints, not runtime evaluation or optimization.
 use crate::types::{CType, IntRank, Target};
 use crate::{CheckedExpr, CheckedExprKind};
-use mini_c_syntax::ast::{BinOp, UnOp};
+use mini_c_syntax::ast::{BinOp, FloatRank, UnOp};
 
 fn normalize(value: i128, ty: &CType, target: Target) -> Result<i128, &'static str> {
     let CType::Integer { rank, unsigned } = ty else {
@@ -115,6 +115,44 @@ pub fn static_integer_address(expr: &CheckedExpr, target: Target) -> Option<(&Ch
     }
 }
 
+/// C99/C11 6.6p6 permits a floating constant as the immediate operand of a
+/// cast in an integer constant expression. Evaluate exactly that shape; a
+/// general floating expression is still not an integer constant expression.
+fn immediate_float_cast(inner: &CheckedExpr, dest: &CType, target: Target)
+    -> Result<Option<i128>, &'static str>
+{
+    let CheckedExprKind::FloatLiteral(text) = &inner.kind else { return Ok(None); };
+    let CType::Integer { rank, unsigned } = dest.unqualified() else { return Ok(None); };
+    let value = match inner.ty.unqualified() {
+        CType::Floating(FloatRank::Float) => f64::from(f32::from_bits(
+            crate::float_literal::binary32_bits(text)
+                .map_err(|_| "invalid binary32 floating constant")?)),
+        CType::Floating(FloatRank::Double) => f64::from_bits(
+            crate::float_literal::binary64_bits(text)
+                .map_err(|_| "invalid binary64 floating constant")?),
+        _ => return Err("extended floating constant in integer constant expression is unsupported"),
+    };
+    if !value.is_finite() {
+        return Err("non-finite floating constant in integer constant expression");
+    }
+    if *rank == IntRank::Bool { return Ok(Some(i128::from(value != 0.0))); }
+    let truncated = value.trunc();
+    let bits = target.bits(*rank);
+    if *unsigned {
+        let limit = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+        if truncated < 0.0 || truncated > limit as f64 {
+            return Err("floating constant outside destination unsigned range");
+        }
+        Ok(Some(truncated as u128 as i128))
+    } else {
+        let bound = 1i128 << (bits - 1);
+        if truncated < -(bound as f64) || truncated > (bound - 1) as f64 {
+            return Err("floating constant outside destination signed range");
+        }
+        Ok(Some(truncated as i128))
+    }
+}
+
 pub fn evaluate(expr: &CheckedExpr, target: Target) -> Result<i128, &'static str> {
     match &expr.kind {
         CheckedExprKind::Literal(value) => Ok(i128::from(*value)),
@@ -143,7 +181,13 @@ pub fn evaluate(expr: &CheckedExpr, target: Target) -> Result<i128, &'static str
                 _=>return Err("invalid checked byte-swap width"),
             })
         }
-        CheckedExprKind::Convert(inner) => normalize(evaluate(inner, target)?, &expr.ty, target),
+        CheckedExprKind::Convert(inner) => {
+            let value = match immediate_float_cast(inner, &expr.ty, target)? {
+                Some(value) => value,
+                None => evaluate(inner, target)?,
+            };
+            normalize(value, &expr.ty, target)
+        }
         CheckedExprKind::Unary(op, inner) => {
             let value = evaluate(inner, target)?;
             match op {

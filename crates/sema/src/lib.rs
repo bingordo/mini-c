@@ -23,6 +23,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::cell::{Cell, RefCell};
 use mini_c_syntax::ast::{BinOp, Decl, Designator, Expr, FloatRank, Function, Span, Stmt, StorageClass, TagKind, Type, UnOp};
 use mini_c_syntax::diag::{Diagnostic, DiagnosticCode, ReportedDiagnostic, WarningPolicy};
+
+/// Bound semantic recursion independently of parser nesting. A long
+/// left-associative expression is parsed iteratively but checked recursively.
+const MAX_RECURSION_DEPTH: usize = 512;
 use mini_c_syntax::stream::{ExternalItem, ItemSource};
 
 pub use types::{CType, IntRank, Target};
@@ -489,6 +493,8 @@ pub struct Checker {
     /// prevents a musttail return from merely checking its result type.
     current_signature: Option<CType>,
     loop_depth: usize,
+    expr_depth: usize,
+    stmt_depth: usize,
     switches: Vec<SwitchContext>,
     /// Function-scope label namespace, separate from ordinary identifiers/tags.
     function_labels: HashMap<String, Span>,
@@ -511,7 +517,7 @@ pub struct Checker {
 
 impl Checker {
     pub fn new(target: Target) -> Result<Self, Diagnostic> {
-        Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), globals: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, statement_undo: Vec::new(),
+        Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), globals: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, expr_depth: 0, stmt_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, statement_undo: Vec::new(),
             recovery_errors: None, recovery_limit: 0,
             warning_policy: WarningPolicy::default(), suppress_operator_warnings: false, emitted_warnings: Vec::new(),
             conversion_warnings: RefCell::new(Vec::new()),
@@ -595,7 +601,7 @@ impl Checker {
     }
 
     fn lookup_tag(&self, kind: TagKind, name: &str, span: Span)
-        -> Result<Option<TagEntry>, Diagnostic>
+        -> Result<Option<u64>, Diagnostic>
     {
         let tags = self.tags.borrow();
         for scope in tags.iter().rev() {
@@ -603,7 +609,9 @@ impl Checker {
                 if entry.kind != kind {
                     return Err(type_error(span, format!("conflicting tag kind for '{name}'")));
                 }
-                return Ok(Some(entry.clone()));
+                // Only the stable identity is needed here. Never clone the
+                // complete aggregate layout on every tag reference.
+                return Ok(Some(entry.identity));
             }
         }
         Ok(None)
@@ -612,17 +620,17 @@ impl Checker {
     fn reference_tag(&self, kind: TagKind, name: &str, span: Span)
         -> Result<CType, Diagnostic>
     {
-        let entry = if let Some(entry) = self.lookup_tag(kind, name, span)? {
-            entry
+        let identity = if let Some(identity) = self.lookup_tag(kind, name, span)? {
+            identity
         } else {
             let entry = TagEntry {
                 kind, identity: self.new_tag_identity(), complete: None,
             };
             self.tags.borrow_mut().last_mut().expect("tag scope")
                 .insert(name.to_owned(), entry.clone());
-            entry
+            entry.identity
         };
-        Ok(CType::TagRef { kind, name: name.to_owned(), identity: entry.identity })
+        Ok(CType::TagRef { kind, name: name.to_owned(), identity })
     }
 
     fn declare_tag_only(&mut self, ty: &Type, span: Span) -> Result<(), Diagnostic> {
@@ -1283,9 +1291,6 @@ impl Checker {
                     .ok_or_else(|| type_error(span, "array designator index overflow"))?;
                 bound = bound.max(next);
             }
-            if bound > 1_048_576 {
-                return Err(type_error(span, "array initializer exceeds 1 MiB element guard"));
-            }
             return Ok(CType::Array(element.clone(), Some(bound)));
         }
         Ok(ty)
@@ -1301,11 +1306,11 @@ impl Checker {
         }
         let value = const_eval::evaluate(&typed, self.target)
             .map_err(|_| type_error(span, "array designator requires integer constant expression"))?;
-        if !(0..=1_048_576).contains(&value) {
-            return Err(type_error(span, "array designator index out of supported range"));
+        if value < 0 {
+            return Err(type_error(span, "array designator index must be non-negative"));
         }
         u64::try_from(value)
-            .map_err(|_| type_error(span, "array designator index out of supported range"))
+            .map_err(|_| type_error(span, "array designator index exceeds the supported range"))
     }
 
     /// Resolve one C99 designator path through the current aggregate, with
@@ -2091,6 +2096,17 @@ impl Checker {
     }
 
     fn check_stmt(&mut self, stmt: &Stmt, span: Span) -> Result<CheckedStmt, Diagnostic> {
+        if self.stmt_depth >= MAX_RECURSION_DEPTH {
+            return Err(type_error(span,
+                "statement nesting exceeds the supported compiler recursion limit"));
+        }
+        self.stmt_depth += 1;
+        let result = self.check_stmt_inner(stmt, span);
+        self.stmt_depth -= 1;
+        result
+    }
+
+    fn check_stmt_inner(&mut self, stmt: &Stmt, span: Span) -> Result<CheckedStmt, Diagnostic> {
         Ok(match stmt {
             Stmt::Block(stmts) => {
                 let vm_region = self.vm_scopes.current();
@@ -2792,6 +2808,10 @@ impl Checker {
     fn warn_implicit_sign_conversion(
         &self, expr: &CheckedExpr, value_ty: &CType, span: Span,
     ) {
+        // Do not walk a potentially large constant expression when the
+        // diagnostic group is disabled. The type-level check repeats this
+        // policy guard for callers that already know the value.
+        if !self.warning_policy.enabled("sign-conversion") { return; }
         self.warn_implicit_sign_conversion_type(
             &expr.ty, value_ty, const_eval::evaluate(expr, self.target).ok(), span);
     }
@@ -3356,11 +3376,11 @@ impl Checker {
                 // Keep incomplete references intact for legal
                 // sizeof(struct Forward *), while rejecting the incomplete
                 // object itself in the existing size_bytes check.
-                let entry = self.lookup_tag(*kind, name, span)?.ok_or_else(|| {
+                let identity = self.lookup_tag(*kind, name, span)?.ok_or_else(|| {
                     type_error(span, format!("unknown aggregate tag '{name}' in sizeof"))
                 })?;
                 self.try_complete_tag_type(CType::TagRef {
-                    kind: *kind, name: name.clone(), identity: entry.identity,
+                    kind: *kind, name: name.clone(), identity,
                 })?
             }
             Type::Alias(name) => {
@@ -3742,7 +3762,18 @@ impl Checker {
         checked
     }
 
-    fn check_expr(&mut self, mut expr: &Expr, mut span: Span) -> Result<CheckedExpr, Diagnostic> {
+    fn check_expr(&mut self, expr: &Expr, span: Span) -> Result<CheckedExpr, Diagnostic> {
+        if self.expr_depth >= MAX_RECURSION_DEPTH {
+            return Err(type_error(span,
+                "expression nesting exceeds the supported compiler recursion limit"));
+        }
+        self.expr_depth += 1;
+        let result = self.check_expr_transparent(expr, span);
+        self.expr_depth -= 1;
+        result
+    }
+
+    fn check_expr_transparent(&mut self, mut expr: &Expr, mut span: Span) -> Result<CheckedExpr, Diagnostic> {
         // Transparent location/bound wrappers must not consume a full
         // expression-checking stack frame. Track the outermost provenance
         // for success and the innermost applicable member token for errors.
@@ -3918,11 +3949,14 @@ impl Checker {
                         source_span:None,
                     }
                 } else {
-                    // Aggregate calls own a temporary result object. Permit
-                    // read-only member selection without creating a C lvalue.
+                    // Any aggregate value can own a temporary result object
+                    // (a call, conditional, comma or assignment). Member
+                    // selection on a non-lvalue is valid C; it is the
+                    // selected member that is not an lvalue.
                     if base.category != Category::LValue
-                        && !matches!(&base.kind, CheckedExprKind::Call(..)) {
-                        return Err(Diagnostic::coded(span, DiagnosticCode::SemanticInvalidMemberAccess, "dot operator requires an addressable struct or aggregate call"));
+                        && !matches!(base.ty.unqualified(),
+                            CType::Struct { .. } | CType::Union { .. }) {
+                        return Err(Diagnostic::coded(span, DiagnosticCode::SemanticInvalidMemberAccess, "dot operator requires a struct or union"));
                     }
                     base
                 };
@@ -3945,8 +3979,8 @@ impl Checker {
                 if object.ty.is_const() { field_ty = field_ty.with_const(); }
                 if object.ty.is_volatile() { field_ty = field_ty.with_volatile(); }
                 let temporary = object.category != Category::LValue;
-                if temporary && (!field_ty.is_scalar() || field.bit_field.is_some()) {
-                    return Err(type_error(span, "temporary aggregate member requires a non-bitfield scalar"));
+                if temporary && field.bit_field.is_some() {
+                    return Err(type_error(span, "temporary aggregate member cannot be a bit-field"));
                 }
                 let offset = field.offset;
                 let kind = match field.bit_field {
@@ -4258,6 +4292,9 @@ impl Checker {
                     } else { unified };
                     let unified = if a.is_volatile() || b.is_volatile() {
                         unified.with_volatile()
+                    } else { unified };
+                    let unified = if a.is_atomic() || b.is_atomic() {
+                        unified.with_atomic()
                     } else { unified };
                     CType::Pointer(Box::new(unified))
                 } else {

@@ -6,6 +6,11 @@ use crate::lexer::{BorrowedParserTokenSource, ParserToken, ParserTokenSource, Sc
 use crate::stream::{ExternalItem, ItemSource};
 use crate::scopes::{Binding, Scopes};
 
+/// Bound syntactic recursion before it can exhaust the compiler stack. This
+/// is well above ISO C's required translation limits but far below the depth
+/// that can overflow ordinary thread stacks.
+const MAX_RECURSION_DEPTH: usize = 256;
+
 /// Accept an unadorned GNU attribute identifier or its exactly double-
 /// underscored spelling; arbitrary single/triple underscores are not aliases.
 fn gnu_attribute_spelling(name: &str) -> &str {
@@ -106,6 +111,7 @@ pub struct Parser<'a> {
     second_lookahead: Option<Option<ParserToken<'a>>>,
     scopes: Scopes,
     brace_depth: usize,
+    recursion_depth: usize,
     pending_file_binding: Option<(String, Option<Binding>)>,
     // Incremental external comma declarators. Keep only their common base
     // and storage class; each next_item parses/delivers one declaration,
@@ -152,6 +158,7 @@ impl<'a> Parser<'a> {
             second_lookahead: None,
             scopes: Scopes::new(),
             brace_depth: 0,
+            recursion_depth: 0,
             pending_file_binding: None,
             pending_file_group: None,
         }
@@ -178,6 +185,39 @@ impl<'a> Parser<'a> {
         if self.gnu_extensions==GnuExtensions::Enabled || self.extension_scope {return Ok(());}
         Err(Diagnostic::coded(span,DiagnosticCode::SyntaxInvalidDeclaration,
             format!("GNU extension '{spelling}' requires -std=gnu11 or __extension__")))
+    }
+
+    /// Enter one recursive syntax production and report a bounded diagnostic
+    /// instead of exhausting the compiler stack on hostile nesting.
+    fn enter_recursion(&mut self, what:&str)->Result<(),Diagnostic> {
+        if self.recursion_depth >= MAX_RECURSION_DEPTH {
+            let span=self.peek().ok().flatten().map_or(self.eof_span(),|token|token.span);
+            return Err(Diagnostic::coded(span,DiagnosticCode::SyntaxInvalidDeclaration,
+                format!("{what} nesting exceeds the supported compiler recursion limit")));
+        }
+        self.recursion_depth += 1;
+        Ok(())
+    }
+    fn leave_recursion(&mut self) {
+        self.recursion_depth = self.recursion_depth.saturating_sub(1);
+    }
+
+    /// One source of truth for tokens which can begin a type name. Casts,
+    /// sizeof, typeof, parameter lists and declaration detection must agree;
+    /// duplicated keyword lists previously omitted GNU builtins.
+    fn is_type_start(&self, token:&ParserToken<'_>)->bool {
+        token.kind == TokenKind::TypedefName || matches!(token.text.as_ref(),
+            "void" | "_Bool" | "char" | "short" | "int" | "long" | "_Float128"
+            | "float" | "double" | "signed" | "unsigned" | "const" | "volatile"
+            | "restrict" | "__restrict" | "__restrict__" | "_Atomic" | "struct"
+            | "union" | "enum" | "typeof" | "__typeof" | "__typeof__"
+            | "__builtin_va_list")
+    }
+
+    /// A declaration may also begin with a storage class or GNU auto type.
+    fn is_declaration_start(&self, token:&ParserToken<'_>)->bool {
+        self.is_type_start(token) || matches!(token.text.as_ref(),
+            "typedef" | "static" | "extern" | "register" | "__auto_type")
     }
 
     /// Restore permission on every exit, including syntax recovery.
@@ -377,6 +417,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, Diagnostic> {
+        self.enter_recursion("expression")?;
+        let result = self.parse_expr_inner();
+        self.leave_recursion();
+        result
+    }
+
+    fn parse_expr_inner(&mut self) -> Result<Expr, Diagnostic> {
         // The comma operator has the lowest precedence and associates to
         // the left. Assignment-expression contexts (e.g. function arguments
         // and initializer elements) call parse_assign directly.
@@ -507,6 +554,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, Diagnostic> {
+        self.enter_recursion("expression")?;
+        let result = self.parse_unary_inner();
+        self.leave_recursion();
+        result
+    }
+
+    fn parse_unary_inner(&mut self) -> Result<Expr, Diagnostic> {
         if self.peek()?.is_some_and(|t|t.text.as_ref()=="__extension__") {
             let marker=self.take()?.expect("peeked extension");
             let inner=self.in_extension(|p|p.parse_unary())?;
@@ -544,13 +598,7 @@ impl<'a> Parser<'a> {
                 }
                 // A typedef-aware type-name lookahead is essential:
                 // sizeof(T) and sizeof(variable) have different AST forms.
-                let type_name = self.peek()?.is_some_and(|next| {
-                    matches!(next.text.as_ref(), "int" | "_Bool" | "char" | "short" | "long" | "_Float128" | "typeof" | "__typeof" | "__typeof__" |
-                        "float" | "double" | "void" | "signed" | "unsigned" |
-                        "struct" | "union" | "enum" | "const" | "volatile" | "_Atomic" | "restrict" |
-                        "__restrict" | "__restrict__")
-                        || next.kind == TokenKind::TypedefName
-                });
+                let type_name = self.peek()?.is_some_and(|next| self.is_type_start(&next));
                 if type_name {
                     let (base, _) = self.parse_type()?.expect("type-name lookahead");
                     let (name, ty, nested, _) = self.parse_declarator_shape(true)?.finish(base);
@@ -664,12 +712,7 @@ impl<'a> Parser<'a> {
                 // (x) without rewinding the incremental lexer. Parse the
                 // full *abstract declarator* after the base type so a cast
                 // like (void*)0 is not mistaken for (void) followed by *.
-                let cast_type = self.peek()?.is_some_and(|next| {
-                    matches!(next.text.as_ref(), "int" | "_Bool" | "char" | "short" | "long" | "_Float128" | "typeof" | "__typeof" | "__typeof__" | "float" | "double" | "void" |
-                        "signed" | "unsigned" | "struct" | "union" | "enum" |
-                        "const" | "volatile" | "_Atomic" | "restrict" | "__restrict" | "__restrict__")
-                        || next.kind == TokenKind::TypedefName
-                });
+                let cast_type = self.peek()?.is_some_and(|next| self.is_type_start(&next));
                 if self.peek()?.is_some_and(|next| next.text.as_ref() == "{") {
                     self.parse_gnu_statement_expression(t.span)?
                 } else if cast_type {
@@ -1116,6 +1159,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_declarator_shape_impl(&mut self, allow_abstract: bool, allow_old_style: bool) -> Result<Declarator, Diagnostic> {
+        self.enter_recursion("declarator")?;
+        let result = self.parse_declarator_shape_inner(allow_abstract, allow_old_style);
+        self.leave_recursion();
+        result
+    }
+
+    fn parse_declarator_shape_inner(&mut self, allow_abstract: bool, allow_old_style: bool) -> Result<Declarator, Diagnostic> {
         let mut stars = Vec::new();
         while self.peek()?.is_some_and(|token| token.text.as_ref() == "*") {
             self.take()?;
@@ -1128,13 +1178,8 @@ impl<'a> Parser<'a> {
             // A typedef name in this ambiguous parameter context denotes
             // a type (C99 6.7.5.3). '*' or '[' still starts grouping.
             let parameter_list = allow_abstract && self.peek()?.is_some_and(|token|
-                token.kind == TokenKind::TypedefName
-                || matches!(token.text.as_ref(),
-                    ")" | "void" | "_Bool" | "char" | "short" | "int" | "long"
-                    | "signed" | "unsigned" | "float" | "double" | "_Float128" | "typeof" | "__typeof" | "__typeof__"
-                    | "const" | "volatile" | "restrict" | "__restrict" | "__restrict__"
-                    | "_Atomic" | "struct" | "union" | "enum" | "register"
-                    | "__builtin_va_list"));
+                self.is_type_start(&token)
+                || matches!(token.text.as_ref(), ")" | "register"));
             if parameter_list {
                 let unprototyped = self.peek()?.is_some_and(|t| t.text.as_ref() == ")");
                 let (params, variadic) = self.parse_parameter_list()?;
@@ -1238,10 +1283,10 @@ impl<'a> Parser<'a> {
             bytes.extend_from_slice(&decoded[..decoded.len()-1]);
             fragments += 1;
         }
-        if fragments == 0 || bytes.is_empty() || bytes.len() > 4096 {
+        if fragments == 0 || bytes.is_empty() {
             return Err(Diagnostic::coded(keyword.span,
                 DiagnosticCode::SyntaxInvalidDeclaration,
-                "GNU asm linker label requires a nonempty bounded string literal"));
+                "GNU asm linker label requires a nonempty string literal"));
         }
         self.expect(")")?;
         let name = String::from_utf8(bytes).map_err(|_| Diagnostic::coded(
@@ -1340,6 +1385,13 @@ impl<'a> Parser<'a> {
     /// Parse C braced initializers recursively without enabling comma
     /// expressions in the ordinary expression grammar.
     fn parse_initializer(&mut self) -> Result<Expr, Diagnostic> {
+        self.enter_recursion("initializer")?;
+        let result = self.parse_initializer_inner();
+        self.leave_recursion();
+        result
+    }
+
+    fn parse_initializer_inner(&mut self) -> Result<Expr, Diagnostic> {
         if !self.peek()?.is_some_and(|t| t.text.as_ref() == "{") {
             return self.parse_assign();
         }
@@ -1676,7 +1728,8 @@ impl<'a> Parser<'a> {
         self.take()?;
         let value = self.parse_conditional()?;
         let high = if self.peek()?.is_some_and(|token| token.text.as_ref() == "...") {
-            self.take()?;
+            let dots = self.take()?.expect("peeked case range");
+            self.require_gnu(dots.span, "case range")?;
             Some(Box::new(self.parse_conditional()?))
         } else {
             None
@@ -1686,6 +1739,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        self.enter_recursion("statement")?;
+        let result = self.parse_stmt_inner();
+        self.leave_recursion();
+        result
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, Diagnostic> {
         let token = self.peek()?.ok_or_else(|| Diagnostic::new(self.eof_span(), "expected statement"))?;
         match token.text.as_ref() {
             "{" => Ok(self.parse_block()?.0),
@@ -1838,14 +1898,8 @@ impl<'a> Parser<'a> {
                 self.expect(":")?;
                 // ISO C99 permits labels on statements, not declarations.
                 let next = self.peek()?;
-                let is_decl_keyword = next.as_ref().is_some_and(|token| matches!(token.text.as_ref(),
-                    "typedef" | "static" | "extern" | "register" | "struct" | "union" | "enum" |
-                    "int" | "_Bool" | "char" | "short" | "long" | "_Float128" | "typeof" | "__typeof" | "__typeof__" |
-                    "float" | "double" | "void" | "unsigned" | "signed" |
-                    "const" | "volatile" | "restrict" | "__restrict" | "__restrict__"));
-                let is_typedef_decl = next.is_some_and(|token| token.kind == TokenKind::TypedefName)
-                    && !self.followed_by_colon()?;
-                if is_decl_keyword || is_typedef_decl {
+                if next.is_some_and(|token| self.is_declaration_start(&token))
+                    && !self.followed_by_colon()? {
                     return Err(Diagnostic::new(name.span, "C99 label must precede a statement, not a declaration"));
                 }
                 Ok(Stmt::Label { name: name.text.to_string(), span: name.span,
@@ -1891,18 +1945,17 @@ impl<'a> Parser<'a> {
         // A declaration-list is one C block item, not a nested
         // scope. Flatten its individual checked declarations into
         // this same block so later statements can use every name.
-        let declaration = match token.text.as_ref() {
-            "typedef" => {
-                self.take()?;
-                Some(true)
-            }
-            "static" | "extern" | "register" | "__auto_type" | "typeof" | "__typeof" | "__typeof__" | "int" | "_Bool" | "char" | "short"
-            | "long" | "_Float128" | "float" | "double" | "void"
-            | "unsigned" | "signed" | "const" | "volatile" | "restrict" | "_Atomic"
-            | "__restrict" | "__restrict__" => Some(false),
-            _ if token.kind == TokenKind::TypedefName
-                && !self.followed_by_colon()? => Some(false),
-            _ => None,
+        if matches!(token.text.as_ref(), "struct" | "union" | "enum") {
+            statements.push(self.parse_tag_or_decl()?);
+            return Ok(());
+        }
+        let declaration = if token.text.as_ref() == "typedef" {
+            self.take()?;
+            Some(true)
+        } else if self.is_declaration_start(&token) && !self.followed_by_colon()? {
+            Some(false)
+        } else {
+            None
         };
         if let Some(is_typedef) = declaration {
             for decl in self.parse_decl_group(is_typedef)? {
@@ -1928,12 +1981,7 @@ impl<'a> Parser<'a> {
                 self.take()?;
                 self.require_gnu(token.span,"typeof")?;
                 self.expect("(")?;
-                let type_name=self.peek()?.is_some_and(|t|
-                    t.kind==TokenKind::TypedefName || matches!(t.text.as_ref(),
-                    "void"|"int"|"_Bool"|"char"|"short"|"long"|"signed"|"unsigned"|
-                    "float"|"double"|"_Float128"|"const"|"volatile"|"restrict"|
-                    "__restrict"|"__restrict__"|"_Atomic"|"struct"|"union"|"enum"|
-                    "__builtin_va_list"|"typeof"|"__typeof"|"__typeof__"));
+                let type_name=self.peek()?.is_some_and(|t| self.is_type_start(&t));
                 let ty=if type_name {
                     let (base,_)=self.parse_type()?.ok_or_else(||
                         Diagnostic::new(token.span,"expected typeof type name"))?;

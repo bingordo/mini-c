@@ -204,31 +204,24 @@ passed the expanded GCC/Clang source-origin differential matrix, driver
 integration, Rust Clippy and native GCC differential tests.
 
 Resource limits are under active development (#114). The internal candidate has
-an **in-engine monotonic 1,000,000 token-visit work budget** across macro rescans,
-argument prescans and included files (validated by compiler-ci #42803491387).
-This is now complemented by a separate **1,000,000 raw preprocessing-token
-input budget**, enforced via a capped lexical iterator *before* collection into
-the initial per-file token Vec. Both recursive-cycle probes and post-include guard/pragma fingerprint rescans
-charge the same translation-unit-wide budget. Tests verify oversized roots,
-cumulative header input and the second header fingerprint pass. This is validated
-by [compiler-ci #42814316308](https://github.com/bingordo/compiler-ci/actions/runs/42814316308)
-and [compiler-ci #42814806296](https://github.com/bingordo/compiler-ci/actions/runs/42814806296)
-(feature-gated Rust suites, GCC/Clang differential tests, Clippy and
-checker/Cranelift integration).
+an **in-engine monotonic 64,000,000 token-visit work budget** across macro
+rescans, argument prescans and included files, and a separate **32,000,000 raw
+preprocessing-token input budget** enforced via a capped lexical iterator
+*before* collection into the initial per-file token Vec. Guard probing observes
+the normal source walk, so headers are charged once rather than again in a
+separate fingerprint pass. Tests verify oversized roots, cumulative header
+input and guard-probe accounting.
 
-The 16 MiB **output** guard still runs after rcc returns its token vector.
-A further **16 MiB cumulative source-byte budget** is now enforced when
-reading included headers from disk (bounded reads, not check-then-read
-metadata), with a separate bounded root read in the Mini-C adapter. The
-preprocessor also accounts for client-preloaded and virtual root/header
-sources. This passed [compiler-ci #42921431587](https://github.com/bingordo/compiler-ci/actions/runs/42921431587).
+Source byte size is not an arbitrary preprocessing limit: the Mini-C adapter
+reads the complete root, and included headers share the source map without a
+fixed byte ceiling. The opt-in token-stream driver retains its separate
+bounded bootstrap budget.
 
-A further translation-unit-wide **16 MiB synthetic spelling budget** now
-limits generated source-map text for C99 `#` stringification, `##` token
-pasting and dynamic built-in macro values. Text growth is checked before
-string construction and the output is charged once registered, across nested
-macro rescans and included files; small-budget regression tests cover
-stringification and paste. This passed [compiler-ci #42921935531](https://github.com/bingordo/compiler-ci/actions/runs/42921935531).
+A translation-unit-wide **128 MiB synthetic spelling budget** limits generated
+source-map text for C99 `#` stringification, `##` token pasting and dynamic
+built-in macro values. Text growth is checked before string construction and
+the output is charged once registered, across nested macro rescans and included
+files; small-budget regression tests cover stringification and paste.
 
 The merged revisions also passed a 128-seed GCC/Clang macro differential check in [compiler-ci #42922134884](https://github.com/bingordo/compiler-ci/actions/runs/42922134884) on Mini-C commit `45af40fa2e87d9759633a2011726ce695807c8b0`.
 

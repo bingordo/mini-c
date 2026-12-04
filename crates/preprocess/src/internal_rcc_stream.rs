@@ -18,8 +18,8 @@ use std::thread::{self, JoinHandle};
 const TOKENS_PER_BATCH: usize = 128;
 const CHANNEL_BATCHES: usize = 2;
 
-// The normal batch adapter deliberately keeps its existing 16 MiB cap.
-// Only --cpp=internal-stream uses these finite bootstrap-size ceilings.
+// The normal batch adapter has no fixed source-byte cap. The opt-in
+// streaming bootstrap keeps these finite source/output ceilings.
 const MAX_STREAM_SOURCE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_STREAM_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
 
@@ -300,8 +300,8 @@ mod tests {
     fn streaming_accepts_root_larger_than_legacy_sixteen_megabytes() {
         let dir = directory();
         let root = dir.join("large.c");
-        // A large, but simple, root source proves the legacy 16 MiB cap
-        // does not accidentally apply to the streaming CPP worker.
+        // A large, but simple, root source proves the streaming worker's
+        // own bootstrap budget permits sources above the old 16 MiB cap.
         let mut source = String::from("int answer = 42;\n/*");
         source.extend(std::iter::repeat_n('x', 17 * 1024 * 1024));
         source.push_str("*/\n");

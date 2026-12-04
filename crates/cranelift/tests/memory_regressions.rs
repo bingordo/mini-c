@@ -328,11 +328,11 @@ fn by_value_aggregate_abi_accepts_register_and_memory_classes() {
     emits_elf("struct Large { long a,b,c; }; struct Large make_large(void);");
     emits_elf("struct Large { long a,b,c; }; struct Large make_large(void); int main(void) { make_large(); return 0; }");
     emits_elf("struct Large { long a,b,c; }; long consume(struct Large); int main(void) { struct Large x={1,2,3}; return consume(x); }");
-    // Until a generic memcpy lowering exists, cap giant arguments.
-    let err = compile_source(
+    // Large MEMORY-class arguments are passed by address; the ABI itself has
+    // no 4 KiB ceiling and large object copies use the libc helper.
+    emits_elf(
         "struct Huge { long v[600]; }; long consume(struct Huge); int main(void) { struct Huge x; return consume(x); }"
-    ).unwrap_err();
-    assert!(err.contains("unsupported SysV"), "{err}");
+    );
 }
 
 #[test]

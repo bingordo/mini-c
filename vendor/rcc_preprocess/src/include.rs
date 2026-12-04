@@ -28,7 +28,6 @@ use crate::macros::{MacroDef, MacroKind};
 use crate::Preprocessor;
 
 const MAX_INCLUDE_DEPTH: usize = 64;
-const MAX_INCLUDE_EXPANSIONS: usize = 512;
 // Permit bounded active self-reentry so macro-controlled self-inclusion still
 // works. LibTomMath's `tommath_class.h` needs four active copies of the same
 // file, and TinyCC's `95_bitfields.c` builds a deeper macro-controlled include
@@ -521,32 +520,28 @@ impl Preprocessor<'_> {
         self.process_resolved_include_with_sink(resolved, is_system, directive_span, current_file, emitted_tokens, sink)
     }
 
-    /// Rescan a header to fingerprint its guard/pragma shape without
-    /// allocating a Vec of all raw pp-tokens. Preserve the same cumulative
-    /// token-work accounting as tokenize_source_bounded(), including the
-    /// over-budget sentinel token and fail-closed diagnostic.
+    /// Rescan a header to fingerprint its canonical include-guard shape.
+    /// `#pragma once` is deliberately not probed here: directives inside a
+    /// skipped conditional group are inactive, so raw-token detection would
+    /// incorrectly make a later inclusion a no-op. The normal directive
+    /// dispatcher records active `#pragma once` occurrences.
     fn scan_header_fingerprint_bounded(
         &mut self,
         file: FileId,
         src: &str,
-        need_pragma: bool,
         need_guard: bool,
-    ) -> Option<(bool, Option<rcc_span::Symbol>)> {
+    ) -> Option<Option<rcc_span::Symbol>> {
         if self.halted {
             return None;
         }
         let remaining = self.input_token_limit.saturating_sub(self.input_tokens_seen);
         let mut seen = 0usize;
         let mut last_span = None;
-        let mut pragma = PragmaOnceProbe::default();
         let tokens = rcc_lexer::tokenize(file, src)
             .take(remaining.saturating_add(1))
             .inspect(|token| {
                 seen += 1;
                 last_span = Some(token.span);
-                if need_pragma {
-                    pragma.push(token, src);
-                }
             });
 
         let guard = if need_guard {
@@ -560,7 +555,7 @@ impl Preprocessor<'_> {
             return None;
         }
         self.input_tokens_seen += seen;
-        Some((pragma.found, guard))
+        Some(guard)
     }
 
     fn process_resolved_include_with_sink<F>(
@@ -636,13 +631,15 @@ impl Preprocessor<'_> {
                 // guard cache is set. If the file does have a guard and
                 // the guard symbol is already defined, the second
                 // inclusion would expand to nothing — silent skip.
-                if !self.include_guards.contains_key(&new_file) {
+                if !self.include_guards.contains_key(&new_file)
+                    && !self.guard_scanned.contains_key(&new_file) {
                     let src = self.session.source_map.read().unwrap().file(new_file).src.clone();
-                    let Some((_, guard)) = self.scan_header_fingerprint_bounded(
-                        new_file, &src, false, true,
+                    let Some(guard) = self.scan_header_fingerprint_bounded(
+                        new_file, &src, true,
                     ) else {
                         return;
                     };
+                    self.guard_scanned.insert(new_file, ());
                     if let Some(guard) = guard {
                         self.include_guards.insert(new_file, guard);
                     }
@@ -661,18 +658,6 @@ impl Preprocessor<'_> {
             }
         }
 
-        if self.include_expansions >= MAX_INCLUDE_EXPANSIONS {
-            if !self.include_expansion_limit_reported {
-                self.session.handler.emit(&include_expansion_limit_exceeded(
-                    directive_span,
-                    &resolved,
-                    MAX_INCLUDE_EXPANSIONS,
-                ));
-                self.include_expansion_limit_reported = true;
-            }
-            return;
-        }
-
         if self.include_depth >= MAX_INCLUDE_DEPTH {
             self.session.handler.emit(&include_depth_exceeded(
                 directive_span,
@@ -682,7 +667,6 @@ impl Preprocessor<'_> {
             return;
         }
 
-        self.include_expansions += 1;
         *self.active_includes.entry(new_file).or_insert(0) += 1;
         self.include_depth += 1;
         self.run_with_sink_budget(new_file, emitted_tokens, sink);
@@ -708,22 +692,19 @@ impl Preprocessor<'_> {
         // no longer contains `#pragma` / `#ifndef` punctuator shapes.
         // The detectors inspect directive shape, so they must see the
         // pre-expansion token stream.
-        let need_pragma_scan = !self.pragma_once.contains_key(&new_file);
-        let need_guard_scan = !self.include_guards.contains_key(&new_file);
-        if need_pragma_scan || need_guard_scan {
+        let need_guard_scan = !self.include_guards.contains_key(&new_file)
+            && !self.guard_scanned.contains_key(&new_file);
+        if need_guard_scan {
             let src = self.session.source_map.read().unwrap().file(new_file).src.clone();
             // Fingerprinting runs AFTER run(new_file) and must inspect
             // the raw source rather than macro-expanded tokens. The
             // incremental scanner charges the exact lexical work but
-            // retains only one logical line and a two-token pragma window.
-            let Some((has_pragma_once, guard)) = self.scan_header_fingerprint_bounded(
-                new_file, &src, need_pragma_scan, need_guard_scan,
+            // retains only one logical line.
+            let Some(guard) = self.scan_header_fingerprint_bounded(
+                new_file, &src, need_guard_scan,
             ) else {
                 return;
             };
-            if need_pragma_scan && has_pragma_once {
-                self.pragma_once.insert(new_file, ());
-            }
             if need_guard_scan {
                 if let Some(guard) = guard {
                     self.include_guards.insert(new_file, guard);
@@ -819,25 +800,6 @@ fn include_depth_exceeded(span: Span, path: &Path, limit: usize) -> Diagnostic {
                 .into(),
         ],
         help: vec!["break the include cycle or add a guard around the recursive include".into()],
-    }
-}
-
-fn include_expansion_limit_exceeded(span: Span, path: &Path, limit: usize) -> Diagnostic {
-    Diagnostic {
-        level: Level::Error,
-        code: Some(E0021),
-        message: format!("include expansion limit exceeded while loading `{}`", path.display()),
-        labels: vec![Label {
-            span,
-            message: format!("preprocessing stopped after {limit} expanded includes"),
-            primary: true,
-        }],
-        notes: vec![
-            "the preprocessor stopped expanding includes so malformed include graphs do not run \
-             indefinitely"
-                .into(),
-        ],
-        help: vec!["add include guards or simplify macro-controlled recursive includes".into()],
     }
 }
 
@@ -1849,6 +1811,27 @@ int ltm_terminal_marker;
             "a different caller including the same `#pragma once` header must skip"
         );
         assert!(cap.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn pragma_once_inside_inactive_conditional_is_not_cached() {
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            "inactive.h",
+            "#if 0\n#pragma once\n#endif\nint inactive_marker;\n",
+        );
+        let (mut sess, main_id, _cap) = seed_session(tmp.path(), Vec::new());
+        let span = dummy_span(main_id);
+        let mut pp = Preprocessor::new(&mut sess);
+
+        let first = pp.process_include("\"inactive.h\"", false, span, main_id);
+        assert!(!first.is_empty());
+        assert!(pp.pragma_once.is_empty(),
+            "a pragma in a skipped conditional group is inactive");
+        let second = pp.process_include("\"inactive.h\"", false, span, main_id);
+        assert!(!second.is_empty(),
+            "the second inclusion must still process the header");
     }
 
     #[test]
