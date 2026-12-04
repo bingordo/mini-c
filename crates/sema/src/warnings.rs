@@ -116,6 +116,7 @@ impl Checker {
         use mini_c_syntax::ast::UnOp;
         let normalize = |value: i128, ty: &CType| {
             let CType::Integer { rank, unsigned } = ty.unqualified() else { return None; };
+            if *rank == crate::IntRank::Bool { return Some(i128::from(value != 0)); }
             let modulus = 1i128 << self.target.bits(*rank);
             let value = value.rem_euclid(modulus);
             Some(if *unsigned || value < modulus / 2 { value } else { value - modulus })
