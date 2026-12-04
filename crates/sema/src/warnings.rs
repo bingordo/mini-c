@@ -23,7 +23,8 @@ impl Checker {
     pub(super) fn operator_warnings_enabled(&self) -> bool {
         !self.suppress_operator_warnings && (self.warning_policy.enabled("div-by-zero")
             || self.warning_policy.enabled("shift-count-negative")
-            || self.warning_policy.enabled("shift-count-overflow"))
+            || self.warning_policy.enabled("shift-count-overflow")
+            || self.warning_policy.enabled("overflow"))
     }
 
     /// Type-check an operand even when its runtime operation cannot execute.
@@ -67,6 +68,88 @@ impl Checker {
         } else { return; };
         if self.warning_policy.enabled(group) {
             self.emitted_warnings.push(ReportedDiagnostic::warning(Diagnostic::semantic(span, message), group));
+        }
+    }
+
+    /// Warn for a signed arithmetic operation with two directly known integer
+    /// operands. Deliberately avoid repeated evaluation of nested binary trees:
+    /// more general constant propagation belongs in the shared evaluator/SSA
+    /// analysis, not a second recursive walk for every arithmetic node.
+    pub(super) fn warn_signed_overflow(&mut self, op: BinOp, ty: &CType, lhs: &CheckedExpr,
+        rhs: &CheckedExpr, span: Span)
+    {
+        if self.suppress_operator_warnings || !self.warning_policy.enabled("overflow")
+            || !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod) {
+            return;
+        }
+        let CType::Integer { rank, unsigned: false } = ty.unqualified() else { return; };
+        let bound = 1i128 << (self.target.bits(*rank) - 1);
+        let Some(a) = self.warning_integer_literal(lhs, ty) else { return; };
+        let Some(b) = self.warning_integer_literal(rhs, ty) else { return; };
+        // Signed quotient overflow also makes remainder undefined.
+        let overflow = match op {
+            BinOp::Add => !(-bound..bound).contains(&(a + b)),
+            BinOp::Sub => !(-bound..bound).contains(&(a - b)),
+            BinOp::Mul => !(-bound..bound).contains(&(a * b)),
+            BinOp::Div | BinOp::Mod => a == -bound && b == -1,
+            _ => return,
+        };
+        if overflow { self.emit_signed_overflow(span); }
+    }
+
+    /// Recognize signed-minimum negation after the integer promotion.
+    pub(super) fn warn_signed_negation(&mut self, ty: &CType, operand: &CheckedExpr, span: Span) {
+        if self.suppress_operator_warnings || !self.warning_policy.enabled("overflow") { return; }
+        let CType::Integer { rank, unsigned: false } = ty.unqualified() else { return; };
+        let min = -(1i128 << (self.target.bits(*rank) - 1));
+        if self.warning_integer_literal(operand, ty) == Some(min) {
+            self.emit_signed_overflow(span);
+        }
+    }
+
+    /// Constant leaf or a single literal negation/cast. This local check
+    /// does not recursively analyze arithmetic subexpressions. Normalize the
+    /// payload to the operand's type and then the computation type, respecting
+    /// unsigned literals stored in signed payloads and target truncation.
+    fn warning_integer_literal(&self, expr: &CheckedExpr, ty: &CType) -> Option<i128> {
+        use crate::CheckedExprKind::{Convert, EnumConstant, Literal, Unary};
+        use mini_c_syntax::ast::UnOp;
+        let normalize = |value: i128, ty: &CType| {
+            let CType::Integer { rank, unsigned } = ty.unqualified() else { return None; };
+            let modulus = 1i128 << self.target.bits(*rank);
+            let value = value.rem_euclid(modulus);
+            Some(if *unsigned || value < modulus / 2 { value } else { value - modulus })
+        };
+        let leaf = |e: &CheckedExpr| {
+            if !matches!(e.kind, Literal(_) | EnumConstant(_)) { return None; }
+            normalize(const_eval::evaluate(e, self.target).ok()?, &e.ty)
+        };
+        let value = match &expr.kind {
+            Literal(_) | EnumConstant(_) => leaf(expr)?,
+            Convert(inner) => normalize(leaf(inner)?, &expr.ty)?,
+            Unary(UnOp::Neg | UnOp::Plus, inner) => {
+                // The existing evaluator checks signed negation overflow.
+                leaf(inner)?;
+                normalize(const_eval::evaluate(expr, self.target).ok()?, &expr.ty)?
+            }
+            _ => return None,
+        };
+        normalize(value, ty)
+    }
+
+    /// Report the result without altering checked expression semantics.
+    fn emit_signed_overflow(&mut self, span: Span) {
+        self.emitted_warnings.push(ReportedDiagnostic::warning(
+            Diagnostic::semantic(span, "signed integer overflow in constant arithmetic"), "overflow"));
+    }
+
+    /// Optional style diagnostic for exact floating-point equality/inequality.
+    pub(super) fn warn_float_equality(&mut self, op: BinOp, common: &CType, span: Span) {
+        if matches!(op, BinOp::Eq | BinOp::Ne) && matches!(common.unqualified(), CType::Floating(_))
+            && self.warning_policy.enabled("float-equal")
+        {
+            self.emitted_warnings.push(ReportedDiagnostic::warning(
+                Diagnostic::semantic(span, "exact floating-point equality comparison"), "float-equal"));
         }
     }
 
