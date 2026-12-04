@@ -502,6 +502,8 @@ pub struct Checker {
     recovery_errors: Option<Vec<Diagnostic>>,
     recovery_limit: usize,
     warning_policy: WarningPolicy,
+    // Suppress runtime operator warnings while checking definitely unevaluated operands.
+    suppress_operator_warnings: bool,
     emitted_warnings: Vec<ReportedDiagnostic>,
     conversion_warnings: RefCell<Vec<ReportedDiagnostic>>,
     warning_scopes: RefCell<Vec<HashMap<String, UsageBinding>>>,
@@ -511,7 +513,7 @@ impl Checker {
     pub fn new(target: Target) -> Result<Self, Diagnostic> {
         Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), globals: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, statement_undo: Vec::new(),
             recovery_errors: None, recovery_limit: 0,
-            warning_policy: WarningPolicy::default(), emitted_warnings: Vec::new(),
+            warning_policy: WarningPolicy::default(), suppress_operator_warnings: false, emitted_warnings: Vec::new(),
             conversion_warnings: RefCell::new(Vec::new()),
             warning_scopes: RefCell::new(Vec::new()) })
     }
@@ -3836,7 +3838,7 @@ impl Checker {
                 // C99 6.5.3.4: the operand is *not evaluated*. In particular
                 // do not call .rvalue(), which would decay an array to pointer,
                 // or evaluate side effects from function calls and ++/--.
-                let typed = self.check_expr(operand, span)?;
+                let typed = self.check_operator_warning_operand(operand, span, true)?;
                 if matches!(typed.kind, CheckedExprKind::BitFieldMember(..)) {
                     return Err(type_error(span, "sizeof cannot be applied to a bit-field"));
                 }
@@ -4064,7 +4066,13 @@ impl Checker {
             }
             Expr::Binary(op, lhs, rhs) => {
                 let left = self.check_expr(lhs, span)?.rvalue();
-                let right = self.check_expr(rhs, span)?.rvalue();
+                let skip_right = matches!(op, BinOp::And | BinOp::Or)
+                    && self.operator_warnings_enabled()
+                    && matches!((op, const_eval::evaluate(&left, self.target)),
+                        (BinOp::And, Ok(0)) | (BinOp::Or, Ok(1..)) | (BinOp::Or, Ok(..=-1)));
+                let right = if skip_right {
+                    self.check_operator_warning_operand(rhs, span, true)?
+                } else { self.check_expr(rhs, span)? }.rvalue();
                 let logical = matches!(op, BinOp::And | BinOp::Or);
                 let bitwise = matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
                 let relation = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
@@ -4143,6 +4151,7 @@ impl Checker {
                     // retain the promoted LEFT operand's type.
                     let left_ty = left.integer_promotion_type(self.target);
                     let right_ty = right.integer_promotion_type(self.target);
+                    self.warn_constant_operator(*op, &left_ty, &right, rhs.location().unwrap_or(span));
                     return Ok(CheckedExpr::value(left_ty.clone(), CheckedExprKind::Binary(
                         *op, Box::new(self.convert(left, &left_ty)),
                         Box::new(self.convert(right, &right_ty)),
@@ -4185,6 +4194,7 @@ impl Checker {
                     self.warn_implicit_float_conversion(&right, &common,
                         rhs.location().unwrap_or(span));
                 }
+                self.warn_constant_operator(*op, &common, &right, rhs.location().unwrap_or(span));
                 let left = self.convert(left, &common);
                 let right = self.convert(right, &common);
                 let result = if relation { CType::int() } else { common };
@@ -4194,8 +4204,15 @@ impl Checker {
                 let condition = self.check_condition(condition, span)?;
                 // Type-check both alternatives, but only one will be executed.
                 // Both are value contexts, including array/function decay.
-                let yes = self.check_expr(yes, span)?.rvalue();
-                let no = self.check_expr(no, span)?.rvalue();
+                let known = if self.operator_warnings_enabled() {
+                    const_eval::evaluate(&condition, self.target).ok()
+                } else { None };
+                let yes = if known == Some(0) {
+                    self.check_operator_warning_operand(yes, span, true)?
+                } else { self.check_expr(yes, span)? }.rvalue();
+                let no = if known.is_some_and(|v| v != 0) {
+                    self.check_operator_warning_operand(no, span, true)?
+                } else { self.check_expr(no, span)? }.rvalue();
                 let ty = if let Some(arithmetic) =
                     self.target.common_arithmetic(
                         &yes.integer_promotion_type(self.target),
@@ -4418,6 +4435,7 @@ impl Checker {
                 } else {
                     computation_ty.clone()
                 };
+                self.warn_constant_operator(*op, &computation_ty, &rhs_checked, rhs_span);
                 // Compound assignment first converts the RHS for arithmetic,
                 // then converts the computed value back to the LHS type.
                 // Check both implicit conversions without counting the

@@ -3,7 +3,7 @@
 //! nearest binding rather than an unrelated declaration with the same spelling.
 //! Tracking is opt-in and never changes the checked representation or codegen.
 
-use super::{Checker, Diagnostic, ReportedDiagnostic, Span};
+use super::{Checker, Diagnostic, ReportedDiagnostic, Span, CheckedExpr, CType, Expr, BinOp, const_eval};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -19,6 +19,57 @@ pub(super) struct UsageBinding {
 }
 
 impl Checker {
+    /// Only evaluate constants for requested runtime operator warnings.
+    pub(super) fn operator_warnings_enabled(&self) -> bool {
+        !self.suppress_operator_warnings && (self.warning_policy.enabled("div-by-zero")
+            || self.warning_policy.enabled("shift-count-negative")
+            || self.warning_policy.enabled("shift-count-overflow"))
+    }
+
+    /// Type-check an operand even when its runtime operation cannot execute.
+    /// Restore warning state on both semantic success and failure.
+    pub(super) fn check_operator_warning_operand(&mut self, expr: &Expr, span: Span, unevaluated: bool)
+        -> Result<CheckedExpr, Diagnostic>
+    {
+        let saved = self.suppress_operator_warnings;
+        self.suppress_operator_warnings |= unevaluated;
+        let result = self.check_expr(expr, span);
+        self.suppress_operator_warnings = saved;
+        result
+    }
+
+    /// Diagnose provably invalid integer shift counts and zero divisors. The
+    /// computation type is the promoted left operand for shifts, or the usual
+    /// arithmetic type for division/remainder. Unknown values are not warned.
+    pub(super) fn warn_constant_operator(&mut self, op: BinOp, ty: &CType, rhs: &CheckedExpr, span: Span) {
+        if self.suppress_operator_warnings { return; }
+        let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+        if shift {
+            if !self.warning_policy.enabled("shift-count-negative")
+                && !self.warning_policy.enabled("shift-count-overflow") { return; }
+        } else if !matches!(op, BinOp::Div | BinOp::Mod) || !self.warning_policy.enabled("div-by-zero") {
+            return;
+        }
+        let CType::Integer { rank, .. } = ty.unqualified() else { return; };
+        let Ok(mut value) = const_eval::evaluate(rhs, self.target) else { return; };
+        // Literal payloads use signed storage even for full-width unsigned
+        // constants. Interpret the count in its own target integer type.
+        if let CType::Integer { rank, unsigned: true } = rhs.ty.unqualified() {
+            value = value.rem_euclid(1i128 << self.target.bits(*rank));
+        }
+        let width = self.target.bits(*rank);
+        let (group, message) = if shift && value < 0 {
+            ("shift-count-negative", "shift count is negative".to_owned())
+        } else if shift && value >= i128::from(width) {
+            ("shift-count-overflow", format!("shift count {value} >= width {width} of promoted left operand"))
+        } else if !shift && value == 0 {
+            ("div-by-zero", if op == BinOp::Mod { "remainder by zero" } else { "division by zero" }.to_owned())
+        } else { return; };
+        if self.warning_policy.enabled(group) {
+            self.emitted_warnings.push(ReportedDiagnostic::warning(Diagnostic::semantic(span, message), group));
+        }
+    }
+
     /// Add a use-tracking scope matching the semantic identifier scope.
     pub(super) fn push_warning_scope(&self) {
         if self.track_unused_warnings() {
