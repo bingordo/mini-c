@@ -4060,6 +4060,7 @@ impl Checker {
                         }
                         let ty = if floating { typed.ty.unqualified().clone() }
                             else { typed.integer_promotion_type(self.target) };
+                        if *op == UnOp::Neg { self.warn_signed_negation(&ty, &typed, span); }
                         Ok(CheckedExpr::value(ty.clone(), CheckedExprKind::Unary(*op, Box::new(self.convert(typed, &ty)))))
                     }
                 }
@@ -4181,6 +4182,7 @@ impl Checker {
                 // on the arithmetic result, preserving explicit-cast opt-out.
                 if relation {
                     self.warn_sign_comparison(&left, &right, &common, span);
+                    self.warn_float_equality(*op, &common, span);
                 } else {
                     self.warn_implicit_sign_conversion(&left, &common,
                         lhs.location().unwrap_or(span));
@@ -4195,6 +4197,7 @@ impl Checker {
                         rhs.location().unwrap_or(span));
                 }
                 self.warn_constant_operator(*op, &common, &right, rhs.location().unwrap_or(span));
+                self.warn_signed_overflow(*op, &common, &left, &right, span);
                 let left = self.convert(left, &common);
                 let right = self.convert(right, &common);
                 let result = if relation { CType::int() } else { common };
