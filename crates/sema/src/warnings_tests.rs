@@ -711,3 +711,9 @@ fn floating_equality_is_opt_in_and_includes_mixed_arithmetic() {
     assert_eq!(reports.len(), 2);
     assert!(reports.iter().all(|(_, group)| *group == "float-equal"));
 }
+
+#[test]
+fn literal_overflow_respects_boolean_conversion() {
+    assert_eq!(warning_names("int f(void) { return 2147483647 + (_Bool)256; }", &["-Woverflow"]).len(), 1);
+    assert!(warning_names("int f(void) { return 2147483647 + (_Bool)0; }", &["-Woverflow"]).is_empty());
+}
