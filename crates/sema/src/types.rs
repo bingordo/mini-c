@@ -440,7 +440,7 @@ pub fn layout_struct_with_bits(
         if let Some(width) = bit_width {
             let unit_bits = match ty.unqualified() {
                 CType::Integer { rank: IntRank::Bool | IntRank::Char
-                    | IntRank::Short | IntRank::Int | IntRank::Long, .. } =>
+                    | IntRank::Short | IntRank::Int | IntRank::Long | IntRank::LongLong, .. } =>
                     u64::from(target.bits(match ty.unqualified() {
                         CType::Integer { rank, .. } => *rank,
                         _ => unreachable!(),
@@ -537,7 +537,7 @@ pub fn layout_union_with_bits(
         if let Some(width) = bit_width {
             let supported = match ty.unqualified() {
                 CType::Integer { rank: IntRank::Bool | IntRank::Char
-                    | IntRank::Short | IntRank::Int | IntRank::Long, .. } =>
+                    | IntRank::Short | IntRank::Int | IntRank::Long | IntRank::LongLong, .. } =>
                     u16::from(width) <= match ty.unqualified() {
                         CType::Integer { rank, .. } => target.bits(*rank),
                         _ => unreachable!(),
@@ -860,5 +860,27 @@ mod flexible_array_layout_tests {
         assert!(layout_struct(None, vec![("data".into(), array.clone())], target).is_err());
         assert!(layout_struct(None, vec![("data".into(), array.clone()), ("n".into(), CType::int())], target).is_err());
         assert!(layout_union(None, vec![("n".into(), CType::int()), ("data".into(), array)], target).is_err());
+    }
+}
+
+#[cfg(test)]
+mod wide_bitfield_layout_tests {
+    use super::*;
+    #[test]
+    fn long_long_bitfield_layout_and_bounds() {
+        let target=Target::default();
+        for unsigned in [false,true] {
+            let ty=CType::Integer{rank:IntRank::LongLong,unsigned};
+            for width in [1,22,33,40,64] {
+                let fields=vec![("a".into(),ty.clone(),Some(width))];
+                for record in [layout_struct_with_bits(None,fields.clone(),target),layout_union_with_bits(None,fields,target)] {
+                    let record=record.unwrap();
+                    assert_eq!(record.size_bytes(target),Some(8));
+                    assert_eq!(record.align_bytes(target),Some(8));
+                }
+            }
+            assert!(layout_struct_with_bits(None,vec![("a".into(),ty.clone(),Some(65))],target).is_err());
+            assert!(layout_union_with_bits(None,vec![("a".into(),ty,Some(65))],target).is_err());
+        }
     }
 }
