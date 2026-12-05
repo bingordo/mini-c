@@ -3159,13 +3159,13 @@ impl Checker {
         let max_width = match ty.unqualified() {
             CType::Integer { rank: IntRank::Bool, .. } => 1i128,
             CType::Integer { rank: IntRank::Char | IntRank::Short
-                | IntRank::Int | IntRank::Long, .. } =>
+                | IntRank::Int | IntRank::Long | IntRank::LongLong, .. } =>
                 i128::from(match ty.unqualified() {
                     CType::Integer { rank, .. } => self.target.bits(*rank),
                     _ => unreachable!(),
                 }),
             _ => return Err(type_error(span,
-                "bit-field requires _Bool, char, short, int or long")),
+                "bit-field requires an integer base type")),
         };
         let typed = self.check_expr(width, span)?.rvalue();
         if !typed.ty.is_integer() {
