@@ -2027,6 +2027,11 @@ impl Checker {
             let loop_depth = self.loop_depth;
             let switches = self.switches.clone();
             let vm_scopes = self.vm_scopes.clone();
+            // A rejected statement must not publish speculative warnings or
+            // leave warning bindings for declarations that were rolled back.
+            let warning_snapshot = self.warning_scopes.borrow().clone();
+            let warning_count = self.emitted_warnings.len();
+            let conversion_count = self.conversion_warnings.borrow().len();
             self.statement_undo.push(HashMap::new());
             let result = self.check_stmt(statement, span);
             let changed = self.statement_undo.pop().expect("statement transaction");
@@ -2039,6 +2044,9 @@ impl Checker {
                     self.loop_depth = loop_depth;
                     self.switches = switches;
                     self.vm_scopes = vm_scopes;
+                    *self.warning_scopes.get_mut() = warning_snapshot;
+                    self.emitted_warnings.truncate(warning_count);
+                    self.conversion_warnings.get_mut().truncate(conversion_count);
                     self.restore_symbols(changed);
                     self.recovery_errors.as_mut().expect("diagnostic collection").push(error);
                 }

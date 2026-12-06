@@ -45,3 +45,37 @@ fn failing_item_does_not_leak_emitted_warning() {
     assert!(checker.check_item(parser.next_item().unwrap().unwrap()).is_err());
     assert!(checker.take_warnings().is_empty());
 }
+
+#[test]
+fn recovery_keeps_independent_expression_warnings_without_inventing_unused_bindings() {
+    let source = "int f(int arg) { int local = 1; missing + arg + local; return 1 / 0; }";
+    let mut parser = Parser::new_with_spans(source);
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let mut policy = WarningPolicy::default();
+    for flag in ["-Wunused-variable", "-Wunused-parameter", "-Wdiv-by-zero"] {
+        policy.apply_flag(flag).unwrap();
+    }
+    checker.set_warning_policy(policy);
+    let errors = diagnose_stream_recovering(&mut parser, &mut checker, 10);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let warnings = checker.take_warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].warning_group, Some("div-by-zero"));
+    assert!(checker.global("f").is_none());
+}
+
+#[test]
+fn recovery_does_not_keep_speculative_warnings_from_rejected_statement() {
+    let source = "int f(void) { (1 / 0) + missing; return 2 / 0; }";
+    let mut parser = Parser::new_with_spans(source);
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let mut policy = WarningPolicy::default();
+    policy.apply_flag("-Wdiv-by-zero").unwrap();
+    checker.set_warning_policy(policy);
+    let errors = diagnose_stream_recovering(&mut parser, &mut checker, 10);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let warnings = checker.take_warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].warning_group, Some("div-by-zero"));
+    assert!(warnings[0].diagnostic.span.lo > source.find("return").unwrap());
+}

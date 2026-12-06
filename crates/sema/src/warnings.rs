@@ -121,6 +121,12 @@ impl Checker {
     pub(super) fn pop_warning_scope(&mut self) {
         if !self.track_unused_warnings() { return; }
         let Some(scope) = self.warning_scopes.get_mut().pop() else { return; };
+        // A skipped or rejected statement may have used any visible binding.
+        // Negative use evidence is no longer reliable in an incomplete body.
+        // Positive expression diagnostics from successful statements survive.
+        if self.recovery_errors.as_ref().is_some_and(|errors| !errors.is_empty()) {
+            return;
+        }
         let mut bindings: Vec<_> = scope.into_iter().collect();
         bindings.sort_by(|(name_a, a), (name_b, b)| {
             a.span.lo.cmp(&b.span.lo).then_with(|| name_a.cmp(name_b))
