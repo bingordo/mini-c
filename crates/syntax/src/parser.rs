@@ -1822,23 +1822,8 @@ impl<'a> Parser<'a> {
                 self.expect(";")?;
                 Ok(Stmt::Return(value))
             }
-            "if" => {
-                self.take()?; self.expect("(")?;
-                let cond = self.parse_expr()?;
-                self.expect(")")?;
-                let then = Box::new(self.parse_stmt()?);
-                let otherwise = if self.peek()?.is_some_and(|t| t.text.as_ref() == "else") {
-                    self.take()?; Some(Box::new(self.parse_stmt()?))
-                } else { None };
-                Ok(Stmt::If { cond, then, otherwise })
-            }
-            "switch" => {
-                self.take()?; self.expect("(")?;
-                let control = self.parse_expr()?;
-                self.expect(")")?;
-                let body = Box::new(self.parse_stmt()?);
-                Ok(Stmt::Switch { control, body })
-            }
+            "if" => self.parse_if_statement(),
+            "switch" => self.parse_switch_statement(),
             "case" => {
                 let (value, high) = self.parse_case_label()?;
                 Ok(Stmt::Case { value, high, body: Box::new(self.parse_stmt()?) })
@@ -1848,79 +1833,16 @@ impl<'a> Parser<'a> {
                 self.expect(":")?;
                 Ok(Stmt::Default(Box::new(self.parse_stmt()?)))
             }
-            "while" => {
-                self.take()?; self.expect("(")?;
-                let cond = self.parse_expr()?;
-                self.expect(")")?;
-                let body = Box::new(self.parse_stmt()?);
-                Ok(Stmt::While { cond, body })
-            }
-            "for" => {
-                self.take()?;
-                self.expect("(")?;
-                // A for-initializer declaration has its own scope, including
-                // typedef classification. Restore it even on syntax errors.
-                self.scopes.enter();
-                let parsed = (|| {
-                    let init = if self.peek()?.is_some_and(|t| t.text.as_ref() == ";") {
-                        self.take()?;
-                        None
-                    } else {
-                        let token = self.peek()?.expect("for initializer token");
-                        let stmt = match token.text.as_ref() {
-                            "typedef" => {
-                                self.take()?;
-                                Stmt::Typedef(self.parse_decl(true)?)
-                            }
-                            "struct" | "union" | "enum" => self.parse_tag_or_decl()?,
-                            "static" | "extern" | "register" | "__auto_type" | "typeof" | "__typeof" | "__typeof__" | "int" | "_Bool" | "char" | "long"
-                                | "void" | "unsigned" | "signed" | "const" | "volatile" | "restrict" | "__restrict" | "__restrict__" =>
-                                Stmt::Decl(self.parse_decl(false)?),
-                            _ if token.kind == TokenKind::TypedefName =>
-                                Stmt::Decl(self.parse_decl(false)?),
-                            _ => {
-                                let expr = self.parse_expr()?;
-                                self.expect(";")?;
-                                Stmt::Expr(Some(expr))
-                            }
-                        };
-                        Some(Box::new(stmt))
-                    };
-                    let cond = if self.peek()?.is_some_and(|t| t.text.as_ref() == ";") {
-                        None
-                    } else {
-                        Some(self.parse_expr()?)
-                    };
-                    self.expect(";")?;
-                    let step = if self.peek()?.is_some_and(|t| t.text.as_ref() == ")") {
-                        None
-                    } else {
-                        Some(self.parse_expr()?)
-                    };
-                    self.expect(")")?;
-                    let body = Box::new(self.parse_stmt()?);
-                    Ok(Stmt::For { init, cond, step, body })
-                })();
-                self.scopes.leave();
-                parsed
-            }
-            "do" => {
-                self.take()?;
-                let body = Box::new(self.parse_stmt()?);
-                self.expect("while")?;
-                self.expect("(")?;
-                let cond = self.parse_expr()?;
-                self.expect(")")?;
-                self.expect(";")?;
-                Ok(Stmt::DoWhile { body, cond })
-            }
+            "while" => self.parse_while_statement(),
+            "for" => self.parse_for_statement(),
+            "do" => self.parse_do_statement(),
             "break" => { self.take()?; self.expect(";")?; Ok(Stmt::Break) }
             "continue" => { self.take()?; self.expect(";")?; Ok(Stmt::Continue) }
-            "typedef" => { self.take()?; Ok(Stmt::Typedef(self.parse_decl(true)?)) },
-            "static" | "extern" | "register" | "__auto_type" | "typeof" | "__typeof" | "__typeof__" => Ok(Stmt::Decl(self.parse_decl(false)?)),
+            "typedef" => { self.take()?; self.parse_declaration_statement(true) },
+            "static" | "extern" | "register" | "__auto_type" | "typeof" | "__typeof" | "__typeof__" => self.parse_declaration_statement(false),
             "struct" | "union" | "enum" => self.parse_tag_or_decl(),
             "int" | "_Bool" | "char" | "short" | "long" | "_Float128" | "float" | "double" | "void" | "unsigned" | "signed"
-                | "const" | "volatile" | "restrict" | "__restrict" | "__restrict__" => Ok(Stmt::Decl(self.parse_decl(false)?)),
+                | "const" | "volatile" | "restrict" | "__restrict" | "__restrict__" => self.parse_declaration_statement(false),
             _ if matches!(token.kind, TokenKind::Identifier | TokenKind::TypedefName)
                 && self.followed_by_colon()? => {
                 let name = self.take()?.expect("peeked label");
@@ -1934,9 +1856,115 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::Label { name: name.text.to_string(), span: name.span,
                     body: Box::new(self.parse_stmt()?) })
             }
-            _ if token.kind == TokenKind::TypedefName => Ok(Stmt::Decl(self.parse_decl(false)?)),
+            _ if token.kind == TokenKind::TypedefName => self.parse_declaration_statement(false),
             _ => { let expr = self.parse_expr()?; self.expect(";")?; Ok(Stmt::Expr(Some(expr))) }
         }
+    }
+
+    /// Keep the large declaration/initializer temporaries out of all other
+    /// recursive statement frames.
+    #[inline(never)]
+    fn parse_for_statement(&mut self) -> Result<Stmt, Diagnostic> {
+        self.take()?;
+        self.expect("(")?;
+        // A for-initializer declaration has its own scope, including
+        // typedef classification. Restore it even on syntax errors.
+        self.scopes.enter();
+        let parsed = (|| {
+            let init = if self.peek()?.is_some_and(|t| t.text.as_ref() == ";") {
+                self.take()?;
+                None
+            } else {
+                let token = self.peek()?.expect("for initializer token");
+                let stmt = match token.text.as_ref() {
+                    "typedef" => {
+                        self.take()?;
+                        Stmt::Typedef(self.parse_decl(true)?)
+                    }
+                    "struct" | "union" | "enum" => self.parse_tag_or_decl()?,
+                    "static" | "extern" | "register" | "__auto_type" | "typeof" | "__typeof" | "__typeof__" | "int" | "_Bool" | "char" | "long"
+                        | "void" | "unsigned" | "signed" | "const" | "volatile" | "restrict" | "__restrict" | "__restrict__" =>
+                        Stmt::Decl(self.parse_decl(false)?),
+                    _ if token.kind == TokenKind::TypedefName =>
+                        Stmt::Decl(self.parse_decl(false)?),
+                    _ => {
+                        let expr = self.parse_expr()?;
+                        self.expect(";")?;
+                        Stmt::Expr(Some(expr))
+                    }
+                };
+                Some(Box::new(stmt))
+            };
+            let cond = if self.peek()?.is_some_and(|t| t.text.as_ref() == ";") {
+                None
+            } else {
+                Some(self.parse_expr()?)
+            };
+            self.expect(";")?;
+            let step = if self.peek()?.is_some_and(|t| t.text.as_ref() == ")") {
+                None
+            } else {
+                Some(self.parse_expr()?)
+            };
+            self.expect(")")?;
+            let body = Box::new(self.parse_stmt()?);
+            Ok(Stmt::For { init, cond, step, body })
+        })();
+        self.scopes.leave();
+        parsed
+    
+    }
+
+    #[inline(never)]
+    fn parse_if_statement(&mut self) -> Result<Stmt, Diagnostic> {
+        self.take()?; self.expect("(")?;
+        let cond = self.parse_expr()?;
+        self.expect(")")?;
+        let then = Box::new(self.parse_stmt()?);
+        let otherwise = if self.peek()?.is_some_and(|t| t.text.as_ref() == "else") {
+            self.take()?; Some(Box::new(self.parse_stmt()?))
+        } else { None };
+        Ok(Stmt::If { cond, then, otherwise })
+    
+    }
+
+    #[inline(never)]
+    fn parse_switch_statement(&mut self) -> Result<Stmt, Diagnostic> {
+        self.take()?; self.expect("(")?;
+        let control = self.parse_expr()?;
+        self.expect(")")?;
+        let body = Box::new(self.parse_stmt()?);
+        Ok(Stmt::Switch { control, body })
+    
+    }
+
+    #[inline(never)]
+    fn parse_while_statement(&mut self) -> Result<Stmt, Diagnostic> {
+        self.take()?; self.expect("(")?;
+        let cond = self.parse_expr()?;
+        self.expect(")")?;
+        let body = Box::new(self.parse_stmt()?);
+        Ok(Stmt::While { cond, body })
+    
+    }
+
+    #[inline(never)]
+    fn parse_do_statement(&mut self) -> Result<Stmt, Diagnostic> {
+        self.take()?;
+        let body = Box::new(self.parse_stmt()?);
+        self.expect("while")?;
+        self.expect("(")?;
+        let cond = self.parse_expr()?;
+        self.expect(")")?;
+        self.expect(";")?;
+        Ok(Stmt::DoWhile { body, cond })
+    
+    }
+
+    #[inline(never)]
+    fn parse_declaration_statement(&mut self, typedef: bool) -> Result<Stmt, Diagnostic> {
+        let declaration = self.parse_decl(typedef)?;
+        Ok(if typedef { Stmt::Typedef(declaration) } else { Stmt::Decl(declaration) })
     }
 
     fn parse_block(&mut self) -> Result<(Stmt, usize), Diagnostic> {

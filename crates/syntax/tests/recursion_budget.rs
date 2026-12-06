@@ -42,3 +42,12 @@ fn ordinary_grouping_and_associativity_still_parse() {
         "(".repeat(20), ")".repeat(20));
     assert!(Parser::new(&source).next_item().unwrap().is_some());
 }
+
+#[test]
+fn nested_control_flow_reports_recursion_limit() {
+    for (prefix, suffix) in [("while (1) ", ""), ("for (;;) ", ""), ("{", "}"), ("do ", " while (0);")] {
+        let source = format!("int f(void) {{ {}return 0;{} }}", prefix.repeat(300), suffix.repeat(300));
+        let error = Parser::new(&source).next_item().unwrap_err();
+        assert!(error.message.contains("recursion limit"), "{error:?}");
+    }
+}
