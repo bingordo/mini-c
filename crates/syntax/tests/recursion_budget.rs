@@ -22,18 +22,30 @@ fn deeply_nested_statements_report_a_recursion_limit() {
     assert!(error.message.contains("recursion limit"), "{error:?}");
 }
 
+fn assert_expression_recursion_limit(expression: String) {
+    let source = format!("int f(void) {{ int x; return {expression}; }}");
+    let error = Parser::new(&source).next_item().unwrap_err();
+    assert!(error.message.contains("recursion limit"), "{error:?}");
+}
+
 #[test]
-fn right_associative_expression_chains_report_a_recursion_limit() {
-    for expression in [
-        format!("{}1", "x=".repeat(1000)),
-        format!("{}1", "1?1:".repeat(1000)),
-        format!("{}1", "!".repeat(1000)),
-        format!("{}1", "(int)".repeat(1000)),
-    ] {
-        let source = format!("int f(void) {{ int x; return {expression}; }}");
-        let error = Parser::new(&source).next_item().unwrap_err();
-        assert!(error.message.contains("recursion limit"), "{error:?}");
-    }
+fn long_assignment_chain_reports_recursion_limit() {
+    assert_expression_recursion_limit(format!("{}1", "x=".repeat(1000)));
+}
+
+#[test]
+fn long_conditional_chain_reports_recursion_limit() {
+    assert_expression_recursion_limit(format!("{}1", "1?1:".repeat(1000)));
+}
+
+#[test]
+fn long_unary_chain_reports_recursion_limit() {
+    assert_expression_recursion_limit(format!("{}1", "!".repeat(1000)));
+}
+
+#[test]
+fn long_cast_chain_reports_recursion_limit() {
+    assert_expression_recursion_limit(format!("{}1", "(int)".repeat(1000)));
 }
 
 #[test]

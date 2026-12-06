@@ -13,6 +13,7 @@ use crate::scopes::{Binding, Scopes};
 const MAX_RECURSION_DEPTH: usize = 128;
 // Statement productions retain larger AST temporaries than expressions.
 const STATEMENT_RECURSION_COST: usize = 4;
+const PREFIX_RECURSION_COST: usize = 4;
 
 /// Accept an unadorned GNU attribute identifier or its exactly double-
 /// underscored spelling; arbitrary single/triple underscores are not aliases.
@@ -458,26 +459,31 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_conditional_inner(&mut self) -> Result<Expr, Diagnostic> {
-        let condition = self.parse_binary(0)?;
-        if !self.peek()?.is_some_and(|token| token.text.as_ref() == "?") {
-            return Ok(condition);
-        }
-        self.take()?;
-        // ISO C: the middle operand is a full expression (commas included);
-        // the last operand is another conditional-expression, associating
-        // ternaries to the right. Assignment binds less tightly.
-        let when_true = self.parse_expr()?;
-        self.expect(":")?;
-        let when_false = self.parse_conditional()?;
-        let span = if self.expression_spans {
-            Span {
-                lo: condition.location().expect("located conditional condition").lo,
-                hi: when_false.location().expect("located conditional false arm").hi,
+        let mut pending = Vec::new();
+        let mut condition = self.parse_binary(0)?;
+        while self.peek()?.is_some_and(|token| token.text.as_ref() == "?") {
+            if self.recursion_depth + pending.len() >= MAX_RECURSION_DEPTH {
+                return Err(Diagnostic::coded(self.peek()?.expect("peeked conditional").span,
+                    DiagnosticCode::SyntaxInvalidDeclaration,
+                    "expression nesting exceeds the supported compiler recursion limit"));
             }
-        } else { Span::default() };
-        Ok(self.located(Expr::Conditional(
-            Box::new(condition), Box::new(when_true), Box::new(when_false),
-        ), span))
+            self.take()?;
+            // The middle operand is a full expression; only the false-arm
+            // chain is flattened. Preserve the right-associative grammar.
+            let when_true = self.parse_expr()?;
+            self.expect(":")?;
+            pending.push((condition, when_true));
+            condition = self.parse_binary(0)?;
+        }
+        while let Some((test, when_true)) = pending.pop() {
+            let span = if self.expression_spans {
+                Span { lo: test.location().expect("located conditional condition").lo,
+                    hi: condition.location().expect("located conditional false arm").hi }
+            } else { Span::default() };
+            condition = self.located(Expr::Conditional(
+                Box::new(test), Box::new(when_true), Box::new(condition)), span);
+        }
+        Ok(condition)
     }
 
     fn parse_assign(&mut self) -> Result<Expr, Diagnostic> {
@@ -489,8 +495,9 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_assign_inner(&mut self) -> Result<Expr, Diagnostic> {
-        let lhs = self.parse_conditional()?;
-        if let Some(op) = self.peek()?.and_then(|t| match t.text.as_ref() {
+        let mut pending = Vec::new();
+        let mut lhs = self.parse_conditional()?;
+        while let Some(op) = self.peek()?.and_then(|t| match t.text.as_ref() {
             "=" => Some(None),
             "+=" => Some(Some(BinOp::Add)),
             "-=" => Some(Some(BinOp::Sub)),
@@ -504,19 +511,25 @@ impl<'a> Parser<'a> {
             ">>=" => Some(Some(BinOp::Shr)),
             _ => None,
         }) {
+            if self.recursion_depth + pending.len() >= MAX_RECURSION_DEPTH {
+                return Err(Diagnostic::coded(self.peek()?.expect("peeked assignment").span,
+                    DiagnosticCode::SyntaxInvalidDeclaration,
+                    "expression nesting exceeds the supported compiler recursion limit"));
+            }
             self.take()?;
-            let rhs = self.parse_assign()?;
+            pending.push((lhs, op));
+            lhs = self.parse_conditional()?;
+        }
+        while let Some((left, op)) = pending.pop() {
             let span = if self.expression_spans {
-                Span {
-                    lo: lhs.location().expect("located assignment lhs").lo,
-                    hi: rhs.location().expect("located assignment rhs").hi,
-                }
+                Span { lo: left.location().expect("located assignment lhs").lo,
+                    hi: lhs.location().expect("located assignment rhs").hi }
             } else { Span::default() };
             let value = match op {
-                Some(op) => Expr::CompoundAssign(op, Box::new(lhs), Box::new(rhs)),
-                None => Expr::Assign(Box::new(lhs), Box::new(rhs)),
+                Some(op) => Expr::CompoundAssign(op, Box::new(left), Box::new(lhs)),
+                None => Expr::Assign(Box::new(left), Box::new(lhs)),
             };
-            return Ok(self.located(value, span));
+            lhs = self.located(value, span);
         }
         Ok(lhs)
     }
@@ -583,16 +596,60 @@ impl<'a> Parser<'a> {
         result
     }
 
+    fn parse_nested_unary(&mut self) -> Result<Expr, Diagnostic> {
+        self.enter_recursion_weighted("expression", PREFIX_RECURSION_COST)?;
+        let result = self.parse_unary();
+        self.recursion_depth -= PREFIX_RECURSION_COST;
+        result
+    }
+
     #[inline(never)]
     fn parse_unary_inner(&mut self) -> Result<Expr, Diagnostic> {
         if self.peek()?.is_some_and(|t|t.text.as_ref()=="__extension__") {
             let marker=self.take()?.expect("peeked extension");
-            let inner=self.in_extension(|p|p.parse_unary())?;
+            let inner=self.in_extension(|p|p.parse_nested_unary())?;
             let hi=inner.location().map_or(marker.span.hi,|s|s.hi);
             return Ok(self.located(inner,Span{lo:marker.span.lo,hi}));
         }
         if self.peek()?.is_some_and(|token|
             matches!(token.text.as_ref(), "_Alignof" | "__alignof__" | "__alignof")) {
+            return self.parse_alignment_expression();
+        }
+        if self.peek()?.is_some_and(|token| token.text.as_ref() == "sizeof") {
+            return self.parse_sizeof_expression();
+        }
+        if let Some(increment) = self.peek()?.and_then(|t| match t.text.as_ref() {
+            "++" => Some(true),
+            "--" => Some(false),
+            _ => None,
+        }) {
+            let prefix = self.take()?.expect("peeked update operator");
+            let inner = self.parse_nested_unary()?;
+            let end = inner.location().map_or(prefix.span.hi, |loc| loc.hi);
+            return Ok(self.located(Expr::Update {
+                target: Box::new(inner), increment, postfix: false,
+            }, Span { lo: prefix.span.lo, hi: end }));
+        }
+        if let Some(op) = self.peek()?.and_then(|t| match t.text.as_ref() {
+            "+" => Some(UnOp::Plus),
+            "-" => Some(UnOp::Neg),
+            "!" => Some(UnOp::Not),
+            "~" => Some(UnOp::BitNot),
+            "&" => Some(UnOp::Address),
+            "*" => Some(UnOp::Deref),
+            _ => None,
+        }) {
+            let prefix = self.take()?.expect("peeked prefix");
+            let inner = self.parse_nested_unary()?;
+            let end = inner.location().map_or(prefix.span.hi, |span| span.hi);
+            return Ok(self.located(Expr::Unary(op, Box::new(inner)),
+                Span { lo: prefix.span.lo, hi: end }));
+        }
+        self.parse_primary_postfix()
+    }
+
+    #[inline(never)]
+    fn parse_alignment_expression(&mut self) -> Result<Expr, Diagnostic> {
             let keyword = self.take()?.expect("peeked alignment operator");
             if keyword.text.as_ref() != "_Alignof" {
                 self.require_gnu(keyword.span, "GNU alignment operator")?;
@@ -609,8 +666,11 @@ impl<'a> Parser<'a> {
             let close = self.expect(")")?;
             return Ok(self.located(Expr::AlignofType(ty),
                 Span { lo: keyword.span.lo, hi: close.span.hi }));
-        }
-        if self.peek()?.is_some_and(|token| token.text.as_ref() == "sizeof") {
+        
+    }
+
+    #[inline(never)]
+    fn parse_sizeof_expression(&mut self) -> Result<Expr, Diagnostic> {
             let keyword = self.take()?.expect("peeked sizeof");
             if self.peek()?.is_some_and(|t| t.text.as_ref() == "(") {
                 let open = self.take()?.expect("peeked sizeof parenthesis");
@@ -653,39 +713,11 @@ impl<'a> Parser<'a> {
             }
             // sizeof unary-expression also accepts *p, ++x, string literals,
             // nested sizeof and other non-parenthesized unary expressions.
-            let operand = self.parse_unary()?;
+            let operand = self.parse_nested_unary()?;
             let end = operand.location().map_or(keyword.span.hi, |s| s.hi);
             return Ok(self.located(Expr::SizeofExpr(Box::new(operand)),
                 Span { lo: keyword.span.lo, hi: end }));
-        }
-        if let Some(increment) = self.peek()?.and_then(|t| match t.text.as_ref() {
-            "++" => Some(true),
-            "--" => Some(false),
-            _ => None,
-        }) {
-            let prefix = self.take()?.expect("peeked update operator");
-            let inner = self.parse_unary()?;
-            let end = inner.location().map_or(prefix.span.hi, |loc| loc.hi);
-            return Ok(self.located(Expr::Update {
-                target: Box::new(inner), increment, postfix: false,
-            }, Span { lo: prefix.span.lo, hi: end }));
-        }
-        if let Some(op) = self.peek()?.and_then(|t| match t.text.as_ref() {
-            "+" => Some(UnOp::Plus),
-            "-" => Some(UnOp::Neg),
-            "!" => Some(UnOp::Not),
-            "~" => Some(UnOp::BitNot),
-            "&" => Some(UnOp::Address),
-            "*" => Some(UnOp::Deref),
-            _ => None,
-        }) {
-            let prefix = self.take()?.expect("peeked prefix");
-            let inner = self.parse_unary()?;
-            let end = inner.location().map_or(prefix.span.hi, |span| span.hi);
-            return Ok(self.located(Expr::Unary(op, Box::new(inner)),
-                Span { lo: prefix.span.lo, hi: end }));
-        }
-        self.parse_primary_postfix()
+        
     }
 
     /// Parse a primary expression and its postfix operators separately from prefix dispatch.
@@ -827,7 +859,7 @@ impl<'a> Parser<'a> {
             Ok(self.located(Expr::CompoundLiteral(ty, Box::new(initializer)),
                 Span { lo: open.lo, hi }))
         } else {
-            let operand = self.parse_unary()?;
+            let operand = self.parse_nested_unary()?;
             let hi = operand.location().map_or(close.span.hi, |span| span.hi);
             Ok(self.located(Expr::Cast(ty, Box::new(operand)),
                 Span { lo: open.lo, hi }))
