@@ -6,10 +6,11 @@ use crate::lexer::{BorrowedParserTokenSource, ParserToken, ParserTokenSource, Sc
 use crate::stream::{ExternalItem, ItemSource};
 use crate::scopes::{Binding, Scopes};
 
-/// Bound syntactic recursion before it can exhaust the compiler stack. This
-/// is well above ISO C's required translation limits but far below the depth
-/// that can overflow ordinary thread stacks.
-const MAX_RECURSION_DEPTH: usize = 256;
+/// Bound recursive productions on ordinary compiler/test thread stacks.
+/// A parenthesized expression enters several productions; the budget is
+/// not a count of tokens or parentheses. Keep it conservative in debug builds,
+/// where parser stack frames are substantially larger.
+const MAX_RECURSION_DEPTH: usize = 128;
 
 /// Accept an unadorned GNU attribute identifier or its exactly double-
 /// underscored spelling; arbitrary single/triple underscores are not aliases.
@@ -443,6 +444,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_conditional(&mut self) -> Result<Expr, Diagnostic> {
+        self.enter_recursion("expression")?;
+        let result = self.parse_conditional_inner();
+        self.leave_recursion();
+        result
+    }
+
+    #[inline(never)]
+    fn parse_conditional_inner(&mut self) -> Result<Expr, Diagnostic> {
         let condition = self.parse_binary(0)?;
         if !self.peek()?.is_some_and(|token| token.text.as_ref() == "?") {
             return Ok(condition);
@@ -466,6 +475,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assign(&mut self) -> Result<Expr, Diagnostic> {
+        self.enter_recursion("expression")?;
+        let result = self.parse_assign_inner();
+        self.leave_recursion();
+        result
+    }
+
+    #[inline(never)]
+    fn parse_assign_inner(&mut self) -> Result<Expr, Diagnostic> {
         let lhs = self.parse_conditional()?;
         if let Some(op) = self.peek()?.and_then(|t| match t.text.as_ref() {
             "=" => Some(None),
@@ -776,40 +793,39 @@ impl<'a> Parser<'a> {
     /// Isolate parenthesized expressions from the large unary dispatch frame.
     #[inline(never)]
     fn parse_parenthesized(&mut self, open: Span) -> Result<Expr, Diagnostic> {
-        Ok({
-        // Typedef-aware type-name recognition distinguishes (T)x from
-        // (x) without rewinding the incremental lexer. Parse the
-        // full *abstract declarator* after the base type so a cast
-        // like (void*)0 is not mistaken for (void) followed by *.
-        let cast_type = self.peek()?.is_some_and(|next| self.is_type_start(&next));
         if self.peek()?.is_some_and(|next| next.text.as_ref() == "{") {
-            self.parse_gnu_statement_expression(open)?
-        } else if cast_type {
-            let (base, _) = self.parse_type()?.expect("type-name lookahead");
-            let (name, ty, nested, _) = self.parse_declarator_shape(true)?.finish(base);
-            if !name.is_empty() || nested.is_some() {
-                return Err(Diagnostic::coded(open,
-                    DiagnosticCode::SyntaxInvalidDeclaration,
-                    "cast requires an abstract type-name declarator"));
-            }
-            let close = self.expect(")")?;
-            if self.peek()?.is_some_and(|token| token.text.as_ref() == "{") {
-                let initializer = self.parse_initializer()?;
-                let hi = initializer.location().map_or(close.span.hi, |span| span.hi);
-                self.located(Expr::CompoundLiteral(ty, Box::new(initializer)),
-                    Span { lo: open.lo, hi })
-            } else {
-                let operand = self.parse_unary()?;
-                let hi = operand.location().map_or(close.span.hi, |span| span.hi);
-                self.located(Expr::Cast(ty, Box::new(operand)),
-                    Span { lo: open.lo, hi })
-            }
-        } else {
-            let e = self.parse_expr()?;
-            let close = self.expect(")")?;
-            self.located(e, Span { lo: open.lo, hi: close.span.hi })
+            return self.parse_gnu_statement_expression(open);
         }
-        })
+        if self.peek()?.is_some_and(|next| self.is_type_start(&next)) {
+            return self.parse_cast_or_compound_literal(open);
+        }
+        let expression = self.parse_expr()?;
+        let close = self.expect(")")?;
+        Ok(self.located(expression, Span { lo: open.lo, hi: close.span.hi }))
+    }
+
+    /// Keep declarator and initializer temporaries out of ordinary grouping.
+    #[inline(never)]
+    fn parse_cast_or_compound_literal(&mut self, open: Span) -> Result<Expr, Diagnostic> {
+        let (base, _) = self.parse_type()?.expect("type-name lookahead");
+        let (name, ty, nested, _) = self.parse_declarator_shape(true)?.finish(base);
+        if !name.is_empty() || nested.is_some() {
+            return Err(Diagnostic::coded(open,
+                DiagnosticCode::SyntaxInvalidDeclaration,
+                "cast requires an abstract type-name declarator"));
+        }
+        let close = self.expect(")")?;
+        if self.peek()?.is_some_and(|token| token.text.as_ref() == "{") {
+            let initializer = self.parse_initializer()?;
+            let hi = initializer.location().map_or(close.span.hi, |span| span.hi);
+            Ok(self.located(Expr::CompoundLiteral(ty, Box::new(initializer)),
+                Span { lo: open.lo, hi }))
+        } else {
+            let operand = self.parse_unary()?;
+            let hi = operand.location().map_or(close.span.hi, |span| span.hi);
+            Ok(self.located(Expr::Cast(ty, Box::new(operand)),
+                Span { lo: open.lo, hi }))
+        }
     }
 
     /// Parse GNU declarator attributes as a bounded, structured list.

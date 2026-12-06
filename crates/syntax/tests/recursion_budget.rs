@@ -21,3 +21,24 @@ fn deeply_nested_statements_report_a_recursion_limit() {
     let error = parser.next_item().unwrap_err();
     assert!(error.message.contains("recursion limit"), "{error:?}");
 }
+
+#[test]
+fn right_associative_expression_chains_report_a_recursion_limit() {
+    for expression in [
+        format!("{}1", "x=".repeat(1000)),
+        format!("{}1", "1?1:".repeat(1000)),
+        format!("{}1", "!".repeat(1000)),
+        format!("{}1", "(int)".repeat(1000)),
+    ] {
+        let source = format!("int f(void) {{ int x; return {expression}; }}");
+        let error = Parser::new(&source).next_item().unwrap_err();
+        assert!(error.message.contains("recursion limit"), "{error:?}");
+    }
+}
+
+#[test]
+fn ordinary_grouping_and_associativity_still_parse() {
+    let source = format!("int f(void) {{ int x; int y; x=y=1; return {}x?y:0{}; }}",
+        "(".repeat(20), ")".repeat(20));
+    assert!(Parser::new(&source).next_item().unwrap().is_some());
+}
