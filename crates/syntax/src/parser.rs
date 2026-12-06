@@ -560,6 +560,7 @@ impl<'a> Parser<'a> {
         result
     }
 
+    #[inline(never)]
     fn parse_unary_inner(&mut self) -> Result<Expr, Diagnostic> {
         if self.peek()?.is_some_and(|t|t.text.as_ref()=="__extension__") {
             let marker=self.take()?.expect("peeked extension");
@@ -661,6 +662,12 @@ impl<'a> Parser<'a> {
             return Ok(self.located(Expr::Unary(op, Box::new(inner)),
                 Span { lo: prefix.span.lo, hi: end }));
         }
+        self.parse_primary_postfix()
+    }
+
+    /// Parse a primary expression and its postfix operators separately from prefix dispatch.
+    #[inline(never)]
+    fn parse_primary_postfix(&mut self) -> Result<Expr, Diagnostic> {
         // Keep synchronization tokens available to the recovery path.
         if let Some(token) = self.peek()? {
             if matches!(token.text.as_ref(), ";" | "}") {
@@ -707,40 +714,7 @@ impl<'a> Parser<'a> {
             }
             Some(t) if matches!(t.kind, TokenKind::Identifier | TokenKind::TypedefName) =>
                 self.located(Expr::Name(t.text.to_string()), t.span),
-            Some(t) if t.text.as_ref() == "(" => {
-                // Typedef-aware type-name recognition distinguishes (T)x from
-                // (x) without rewinding the incremental lexer. Parse the
-                // full *abstract declarator* after the base type so a cast
-                // like (void*)0 is not mistaken for (void) followed by *.
-                let cast_type = self.peek()?.is_some_and(|next| self.is_type_start(&next));
-                if self.peek()?.is_some_and(|next| next.text.as_ref() == "{") {
-                    self.parse_gnu_statement_expression(t.span)?
-                } else if cast_type {
-                    let (base, _) = self.parse_type()?.expect("type-name lookahead");
-                    let (name, ty, nested, _) = self.parse_declarator_shape(true)?.finish(base);
-                    if !name.is_empty() || nested.is_some() {
-                        return Err(Diagnostic::coded(t.span,
-                            DiagnosticCode::SyntaxInvalidDeclaration,
-                            "cast requires an abstract type-name declarator"));
-                    }
-                    let close = self.expect(")")?;
-                    if self.peek()?.is_some_and(|token| token.text.as_ref() == "{") {
-                        let initializer = self.parse_initializer()?;
-                        let hi = initializer.location().map_or(close.span.hi, |span| span.hi);
-                        self.located(Expr::CompoundLiteral(ty, Box::new(initializer)),
-                            Span { lo: t.span.lo, hi })
-                    } else {
-                        let operand = self.parse_unary()?;
-                        let hi = operand.location().map_or(close.span.hi, |span| span.hi);
-                        self.located(Expr::Cast(ty, Box::new(operand)),
-                            Span { lo: t.span.lo, hi })
-                    }
-                } else {
-                    let e = self.parse_expr()?;
-                    let close = self.expect(")")?;
-                    self.located(e, Span { lo: t.span.lo, hi: close.span.hi })
-                }
-            }
+            Some(t) if t.text.as_ref() == "(" => self.parse_parenthesized(t.span)?,
             Some(t) => return Err(Diagnostic::coded(
                 t.span, DiagnosticCode::SyntaxExpectedExpression, "expected expression")),
             None => return Err(Diagnostic::coded(
@@ -797,6 +771,45 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(expr)
+    }
+
+    /// Isolate parenthesized expressions from the large unary dispatch frame.
+    #[inline(never)]
+    fn parse_parenthesized(&mut self, open: Span) -> Result<Expr, Diagnostic> {
+        Ok({
+        // Typedef-aware type-name recognition distinguishes (T)x from
+        // (x) without rewinding the incremental lexer. Parse the
+        // full *abstract declarator* after the base type so a cast
+        // like (void*)0 is not mistaken for (void) followed by *.
+        let cast_type = self.peek()?.is_some_and(|next| self.is_type_start(&next));
+        if self.peek()?.is_some_and(|next| next.text.as_ref() == "{") {
+            self.parse_gnu_statement_expression(open)?
+        } else if cast_type {
+            let (base, _) = self.parse_type()?.expect("type-name lookahead");
+            let (name, ty, nested, _) = self.parse_declarator_shape(true)?.finish(base);
+            if !name.is_empty() || nested.is_some() {
+                return Err(Diagnostic::coded(open,
+                    DiagnosticCode::SyntaxInvalidDeclaration,
+                    "cast requires an abstract type-name declarator"));
+            }
+            let close = self.expect(")")?;
+            if self.peek()?.is_some_and(|token| token.text.as_ref() == "{") {
+                let initializer = self.parse_initializer()?;
+                let hi = initializer.location().map_or(close.span.hi, |span| span.hi);
+                self.located(Expr::CompoundLiteral(ty, Box::new(initializer)),
+                    Span { lo: open.lo, hi })
+            } else {
+                let operand = self.parse_unary()?;
+                let hi = operand.location().map_or(close.span.hi, |span| span.hi);
+                self.located(Expr::Cast(ty, Box::new(operand)),
+                    Span { lo: open.lo, hi })
+            }
+        } else {
+            let e = self.parse_expr()?;
+            let close = self.expect(")")?;
+            self.located(e, Span { lo: open.lo, hi: close.span.hi })
+        }
+        })
     }
 
     /// Parse GNU declarator attributes as a bounded, structured list.
