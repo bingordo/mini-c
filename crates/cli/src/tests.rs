@@ -320,6 +320,23 @@
     }
 
     #[test]
+    fn recovery_accepts_warning_policy_and_preserves_error_status() {
+        let path = std::env::temp_dir().join(format!(
+            "mini-c-recovery-warnings-{}.c", std::process::id()));
+        let filename = path.to_str().unwrap();
+        let mut policy = WarningPolicy::default();
+        policy.apply_flag("-Wall").unwrap();
+        policy.apply_flag("-Werror").unwrap();
+        std::fs::write(&path, "int f(void) { int unused = 1; return 0; }").unwrap();
+        let result = check_recovering_mode(filename, None, 10, &policy, GnuExtensions::Enabled);
+        assert!(result.unwrap_err().contains("warnings treated as errors"));
+        std::fs::write(&path, "int broken = ; int f(void) { int unused = 1; return 0; }").unwrap();
+        let result = check_recovering_mode(filename, None, 10, &policy, GnuExtensions::Enabled);
+        assert!(result.unwrap_err().contains("error[S0102]"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn opt_in_multi_error_cli_reports_bounded_codes_and_locations() {
         let path = std::env::temp_dir().join(format!(
             "mini-c-multi-diagnostic-{}.c", std::process::id(),
