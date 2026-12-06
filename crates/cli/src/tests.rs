@@ -190,7 +190,7 @@
             vec!["check", "-D", "file.c"],
             vec!["check", "--cpp=", "file.c"],
             vec!["check", "--cpp-arg=", "file.c"],
-            vec!["check", "--max-errors=0", "file.c"],
+            vec!["check", "--max-errors=-1", "file.c"],
             vec!["check", "--unknown", "file.c"],
             vec!["check", "--cpp=none"],
         ] {
@@ -335,7 +335,10 @@
         assert!(!first_two.contains("unknown"), "{first_two}");
         assert_eq!(first_two.lines().filter(|line| line.contains(": error[")).count(), 2, "{first_two}");
 
-        let all = check_recovering(filename, None, 4).unwrap_err();
+        let options = parse_options(["check", "--max-errors=0", filename]
+            .into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(options.max_errors, Some(usize::MAX));
+        let all = check_recovering(filename, None, options.max_errors.unwrap()).unwrap_err();
         assert_eq!(all.lines().filter(|line| line.contains(": error[")).count(), 3, "{all}");
         assert!(all.contains("unknown"), "{all}");
         std::fs::remove_file(path).unwrap();

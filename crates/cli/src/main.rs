@@ -127,7 +127,7 @@ fn usage() {
         "usage: mini-c check [--cpp=internal|--cpp=internal-stream|--cpp=cc|--cpp=none|--cpp=clang|--cpp=<path>] \
          [-I<dir>|-I <dir>] [-D<name>[=<value>]|-D <name>[=<value>]] \
          [-U<name>|-U <name>] [--cpp-arg=<arg>] \
-         [-std=c11|-std=gnu11] [--max-errors=<positive integer>] [-w|-Wall|-Wextra|-Werror|-Wno-*] [--] <file.c> [file.c ...]"
+         [-std=c11|-std=gnu11] [--max-errors=<N; 0 = unlimited>] [-w|-Wall|-Wextra|-Werror|-Wno-*] [--] <file.c> [file.c ...]"
     );
 }
 
@@ -163,8 +163,9 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, Stri
             end_options = true;
         } else if let Some(value) = arg.strip_prefix("--max-errors=") {
             match value.parse::<usize>() {
-                Ok(n) if n > 0 => max_errors = Some(n),
-                _ => return Err("--max-errors requires a positive integer".into()),
+                Ok(0) => max_errors = Some(usize::MAX),
+                Ok(n) => max_errors = Some(n),
+                _ => return Err("--max-errors requires a nonnegative integer".into()),
             }
         } else if arg == "-w" || arg.starts_with("-W") {
             warnings.apply_flag(&arg)?;
