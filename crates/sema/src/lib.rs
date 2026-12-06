@@ -506,6 +506,7 @@ pub struct Checker {
     // successful nested declarations without losing earlier symbol values.
     statement_undo: Vec<HashMap<String, Option<Symbol>>>,
     recovery_errors: Option<Vec<Diagnostic>>,
+    recovery_damaged_item: bool,
     recovery_limit: usize,
     warning_policy: WarningPolicy,
     // Suppress runtime operator warnings while checking definitely unevaluated operands.
@@ -518,7 +519,7 @@ pub struct Checker {
 impl Checker {
     pub fn new(target: Target) -> Result<Self, Diagnostic> {
         Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), globals: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, expr_depth: 0, stmt_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, statement_undo: Vec::new(),
-            recovery_errors: None, recovery_limit: 0,
+            recovery_errors: None, recovery_damaged_item: false, recovery_limit: 0,
             warning_policy: WarningPolicy::default(), suppress_operator_warnings: false, emitted_warnings: Vec::new(),
             conversion_warnings: RefCell::new(Vec::new()),
             warning_scopes: RefCell::new(Vec::new()) })
@@ -1148,6 +1149,12 @@ impl Checker {
     pub fn check_item_diagnostics(
         &mut self, item: ExternalItem, max_errors: usize
     ) -> Vec<Diagnostic> {
+        self.check_item_diagnostics_impl(item, max_errors, false)
+    }
+
+    fn check_item_diagnostics_impl(
+        &mut self, item: ExternalItem, max_errors: usize, damaged: bool,
+    ) -> Vec<Diagnostic> {
         if max_errors == 0 { return Vec::new(); }
         assert!(self.rollback_log.is_none() && self.recovery_errors.is_none(),
             "nested semantic diagnostic recovery is unsupported");
@@ -1156,13 +1163,15 @@ impl Checker {
         self.rollback_log = Some(HashMap::new());
         self.recovery_errors = Some(Vec::new());
         self.recovery_limit = max_errors;
+        self.recovery_damaged_item = damaged;
         let result = self.check_item(item);
+        self.recovery_damaged_item = false;
         let mut errors = self.recovery_errors.take().expect("diagnostic collection");
         if let Err(error) = result {
             if errors.len() < max_errors { errors.push(error); }
         }
         let changed = self.rollback_log.take().expect("symbol transaction");
-        if !errors.is_empty() {
+        if damaged || !errors.is_empty() {
             self.restore_symbols(changed);
             *self.tags.borrow_mut() = saved_tags;
             *self.tag_definitions.borrow_mut() = saved_definitions;
@@ -4754,8 +4763,8 @@ pub fn diagnose_stream_recovering(
     checker: &mut Checker,
     max_errors: usize,
 ) -> Vec<Diagnostic> {
-    let mut errors = parser.for_each_item_collecting(max_errors, |item, remaining| {
-        checker.check_item_diagnostics(item, remaining)
+    let mut errors = parser.for_each_item_diagnosing(max_errors, |item, remaining, damaged| {
+        checker.check_item_diagnostics_impl(item, remaining, damaged)
     });
     if errors.is_empty() && max_errors > 0 {
         if let Err(error) = checker.finish_translation_unit() { errors.push(error); }

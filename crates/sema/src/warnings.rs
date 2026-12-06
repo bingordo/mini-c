@@ -124,7 +124,8 @@ impl Checker {
         // A skipped or rejected statement may have used any visible binding.
         // Negative use evidence is no longer reliable in an incomplete body.
         // Positive expression diagnostics from successful statements survive.
-        if self.recovery_errors.as_ref().is_some_and(|errors| !errors.is_empty()) {
+        if self.recovery_damaged_item
+            || self.recovery_errors.as_ref().is_some_and(|errors| !errors.is_empty()) {
             return;
         }
         let mut bindings: Vec<_> = scope.into_iter().collect();
