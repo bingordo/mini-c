@@ -5483,3 +5483,27 @@ fn gnu_case_ranges_are_compact_checked_intervals(){
     reject("int f(int x){switch(x){case 5 ... 1:break;}return 0;}","reversed case range");
     reject("int f(int x){switch(x){case 1 ... x:break;}return 0;}","integer constant expression");
 }
+
+#[test]
+fn recovery_suppresses_invalid_local_dependency_chains() {
+    let mut parser = Parser::new_with_spans(
+        "int f(void) { int x = missing; int y = x + 1; int z = y; return unknown; } int good;");
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let errors = diagnose_stream_recovering(&mut parser, &mut checker, 10);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].message.contains("missing"));
+    assert!(errors[1].message.contains("unknown"));
+    assert!(checker.global("f").is_none());
+    assert!(checker.global("good").is_some());
+}
+
+#[test]
+fn recovery_invalid_local_shadows_outer_binding_only_in_its_scope() {
+    let mut parser = Parser::new_with_spans(
+        "int f(void) { int x = 1; { int x = missing; x; } x = 2; return unknown; }");
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let errors = diagnose_stream_recovering(&mut parser, &mut checker, 10);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].message.contains("missing"));
+    assert!(errors[1].message.contains("unknown"));
+}
