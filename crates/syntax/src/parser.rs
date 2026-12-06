@@ -11,6 +11,8 @@ use crate::scopes::{Binding, Scopes};
 /// not a count of tokens or parentheses. Keep it conservative in debug builds,
 /// where parser stack frames are substantially larger.
 const MAX_RECURSION_DEPTH: usize = 128;
+// Statement productions retain larger AST temporaries than expressions.
+const STATEMENT_RECURSION_COST: usize = 4;
 
 /// Accept an unadorned GNU attribute identifier or its exactly double-
 /// underscored spelling; arbitrary single/triple underscores are not aliases.
@@ -191,12 +193,16 @@ impl<'a> Parser<'a> {
     /// Enter one recursive syntax production and report a bounded diagnostic
     /// instead of exhausting the compiler stack on hostile nesting.
     fn enter_recursion(&mut self, what:&str)->Result<(),Diagnostic> {
-        if self.recursion_depth >= MAX_RECURSION_DEPTH {
+        self.enter_recursion_weighted(what, 1)
+    }
+
+    fn enter_recursion_weighted(&mut self, what: &str, cost: usize) -> Result<(), Diagnostic> {
+        if self.recursion_depth + cost > MAX_RECURSION_DEPTH {
             let span=self.peek().ok().flatten().map_or(self.eof_span(),|token|token.span);
             return Err(Diagnostic::coded(span,DiagnosticCode::SyntaxInvalidDeclaration,
                 format!("{what} nesting exceeds the supported compiler recursion limit")));
         }
-        self.recursion_depth += 1;
+        self.recursion_depth += cost;
         Ok(())
     }
     fn leave_recursion(&mut self) {
@@ -1768,9 +1774,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, Diagnostic> {
-        self.enter_recursion("statement")?;
+        self.enter_recursion_weighted("statement", STATEMENT_RECURSION_COST)?;
         let result = self.parse_stmt_inner();
-        self.leave_recursion();
+        self.recursion_depth -= STATEMENT_RECURSION_COST;
         result
     }
 

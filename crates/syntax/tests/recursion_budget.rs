@@ -51,3 +51,9 @@ fn nested_control_flow_reports_recursion_limit() {
         assert!(error.message.contains("recursion limit"), "{error:?}");
     }
 }
+
+#[test]
+fn moderate_statement_nesting_is_accepted() {
+    let source = format!("int f(void) {{ {}return 0;{} }}", "if (1) {".repeat(10), "}".repeat(10));
+    assert!(Parser::new(&source).next_item().unwrap().is_some());
+}
