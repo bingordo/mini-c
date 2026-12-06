@@ -1165,16 +1165,15 @@ fn collects_two_independent_semantic_errors_in_one_function() {
 }
 
 #[test]
-fn failed_statement_does_not_declare_a_local_for_following_statements() {
+fn failed_local_declaration_suppresses_dependent_errors_without_committing_function() {
     use mini_c_syntax::diag::DiagnosticCode;
     let source = "int broken(void) { int bad = unknown; return bad; } int fine;";
     let mut parser = Parser::new(source);
     let mut checker = Checker::new(Target::default()).unwrap();
     let errors = diagnose_stream_recovering(&mut parser, &mut checker, 4);
-    assert_eq!(errors.len(), 2, "{errors:?}");
-    assert!(errors.iter().all(|e|
-        e.code == DiagnosticCode::SemanticUndeclaredIdentifier
-    ));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].code, DiagnosticCode::SemanticUndeclaredIdentifier);
+    assert!(errors[0].message.contains("unknown"), "{errors:?}");
     assert!(checker.global("broken").is_none());
     assert!(checker.global("fine").is_some());
 }
