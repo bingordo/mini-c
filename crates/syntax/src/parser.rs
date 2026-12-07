@@ -664,8 +664,8 @@ impl<'a> Parser<'a> {
                     "alignment requires an abstract type-name declarator"));
             }
             let close = self.expect(")")?;
-            return Ok(self.located(Expr::AlignofType(ty),
-                Span { lo: keyword.span.lo, hi: close.span.hi }));
+            Ok(self.located(Expr::AlignofType(ty),
+                Span { lo: keyword.span.lo, hi: close.span.hi }))
         
     }
 
@@ -715,8 +715,8 @@ impl<'a> Parser<'a> {
             // nested sizeof and other non-parenthesized unary expressions.
             let operand = self.parse_nested_unary()?;
             let end = operand.location().map_or(keyword.span.hi, |s| s.hi);
-            return Ok(self.located(Expr::SizeofExpr(Box::new(operand)),
-                Span { lo: keyword.span.lo, hi: end }));
+            Ok(self.located(Expr::SizeofExpr(Box::new(operand)),
+                Span { lo: keyword.span.lo, hi: end }))
         
     }
 
