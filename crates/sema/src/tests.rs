@@ -2030,19 +2030,29 @@ fn enumerators_constant_expressions_and_scope() {
     assert_eq!(value.ty, CType::int());
     assert!(matches!(&value.initializer, Some(CheckedExpr { kind: CheckedExprKind::EnumConstant(9), .. })));
     check("int main(void) { enum Local { A=-1, B, C=B+4 }; enum Local x=C; return x-A-5; }").unwrap();
-    reject("enum Bad { A=2147483648 };", "exceeds supported signed int range");
+    check("enum Wide { A=2147483648 }; enum Wide x=A;").unwrap();
     reject("enum Bad { A, A };", "multiple definitions");
     reject("int Same; enum Bad { Same };", "conflicting declaration");
     reject("struct Tag; enum Tag { E };", "conflicting tag kind");
 }
 
 #[test]
-fn enum_tag_reference_uses_scalar_int_type() {
+fn enum_tag_reference_uses_compatible_integer_type() {
     let items = check("enum Status { A=3 }; enum Status inc(enum Status x) { return x+1; }").unwrap();
     let CheckedItem::Function(f) = &items[1] else { panic!("function expected") };
+    let uint = CType::Integer { rank: IntRank::Int, unsigned: true };
     assert_eq!(f.signature, CType::Function {
-        result: Box::new(CType::int()), params: vec![CType::int()],
+        result: Box::new(uint.clone()), params: vec![uint],
     });
+}
+
+#[test]
+fn wide_enum_object_layout() {
+    let items = check("enum E { A=-1099511627775LL, B=1099511627775LL }; enum E x=B;").unwrap();
+    let CheckedItem::Declaration(x) = &items[1] else { panic!("enum object expected") };
+    assert_eq!(x.ty, CType::Integer { rank: IntRank::Long, unsigned: false });
+    assert_eq!(x.ty.size_bytes(Target::default()), Some(8));
+    check("enum U { C=4294967295U, D }; enum U x=D;").unwrap();
 }
 
 #[test]
