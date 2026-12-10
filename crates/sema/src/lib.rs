@@ -3854,7 +3854,12 @@ impl Checker {
                 _ => break,
             }
         }
-        self.check_expr_inner(expr, span).map(|mut checked| {
+        let result = if matches!(expr, Expr::Binary(..)) {
+            self.check_binary_spine(expr, span)
+        } else {
+            self.check_expr_inner(expr, span)
+        };
+        result.map(|mut checked| {
             if let Some(span) = outer_span {
                 checked.source_span = Some(span);
             }
@@ -3872,6 +3877,190 @@ impl Checker {
             }
             error
         })
+    }
+
+    /// Check left-associated binary trees without retaining a native stack frame
+    /// per operator. Keep the existing semantic depth guard until all checked
+    /// AST consumers and destruction are stack-safe.
+    fn check_binary_spine(&mut self, mut expr: &Expr, mut span: Span) -> Result<CheckedExpr, Diagnostic> {
+        let initial_depth = self.expr_depth;
+        let result = (|| {
+            let mut frames = Vec::new();
+            loop {
+                let mut outer_span = None;
+                let original = expr;
+                let original_span = span;
+                loop {
+                    match expr {
+                        Expr::Located(inner, located_span) => {
+                            outer_span.get_or_insert(*located_span);
+                            span = *located_span;
+                            expr = inner;
+                        }
+                        Expr::IsoArrayBound(inner) => expr = inner,
+                        _ => break,
+                    }
+                }
+                let Expr::Binary(op, lhs, rhs) = expr else {
+                    // Preserve the normal wrapper/member diagnostic handling.
+                    let mut checked = self.check_expr_transparent(original, original_span)?;
+                    while let Some((op, lhs, rhs, span, outer_span)) = frames.pop() {
+                        self.expr_depth -= 1;
+                        checked = self.check_binary_operands(op, lhs, rhs, checked.rvalue(), span)?;
+                        if let Some(span) = outer_span { checked.source_span = Some(span); }
+                    }
+                    return Ok(checked);
+                };
+                if self.expr_depth >= MAX_RECURSION_DEPTH {
+                    return Err(type_error(span,
+                        "expression nesting exceeds the supported compiler recursion limit"));
+                }
+                frames.push((op, lhs.as_ref(), rhs.as_ref(), span, outer_span));
+                self.expr_depth += 1;
+                expr = lhs;
+            }
+        })();
+        self.expr_depth = initial_depth;
+        result
+    }
+
+    /// Check the right operand and apply the original binary operator rules.
+    #[inline(never)]
+    fn check_binary_operands(&mut self, op: &BinOp, lhs: &Expr, rhs: &Expr,
+        left: CheckedExpr, span: Span) -> Result<CheckedExpr, Diagnostic> {
+        let skip_right = matches!(op, BinOp::And | BinOp::Or)
+            && self.operator_warnings_enabled()
+            && matches!((op, const_eval::evaluate(&left, self.target)),
+                (BinOp::And, Ok(0)) | (BinOp::Or, Ok(1..)) | (BinOp::Or, Ok(..=-1)));
+        let right = if skip_right {
+            self.check_operator_warning_operand(rhs, span, true)?
+        } else { self.check_expr(rhs, span)? }.rvalue();
+        let logical = matches!(op, BinOp::And | BinOp::Or);
+        let bitwise = matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
+        let relation = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+        if logical {
+            if !(left.ty.is_scalar() && right.ty.is_scalar()) {
+                return Err(Diagnostic::coded(span, DiagnosticCode::SemanticInvalidOperatorOperands, "logical operator requires scalar operands"));
+            }
+            return Ok(CheckedExpr::value(CType::int(), CheckedExprKind::Binary(*op, Box::new(left), Box::new(right))));
+        }
+        // Equality permits compatible pointers and object-pointer/void-pointer
+        // pairs; ordering requires compatible object pointer types.
+        let equality = matches!(op, BinOp::Eq | BinOp::Ne);
+        if relation && (matches!((&left.ty, &right.ty), (CType::Pointer(a), CType::Pointer(b))
+                if (a.unqualified().composite(b.unqualified()).is_some()
+                    && (equality || a.unqualified().is_object()))
+                    || (equality && ((*a.unqualified() == CType::Void && b.unqualified().is_object())
+                        || (*b.unqualified() == CType::Void && a.unqualified().is_object()))))
+            || (equality
+                && ((matches!(left.ty, CType::Pointer(_))
+                     && Self::is_null_pointer_constant(&right, self.target))
+                    || (matches!(right.ty, CType::Pointer(_))
+                        && Self::is_null_pointer_constant(&left, self.target))))) {
+            return Ok(CheckedExpr::value(CType::int(), CheckedExprKind::Binary(*op, Box::new(left), Box::new(right))));
+        }
+        // C99 pointer subtraction yields ptrdiff_t, not a pointer.
+        // Both pointers must refer to compatible complete object
+        // types; only differences within the same array (or one past
+        // it) are defined at runtime. The LP64 target uses signed long
+        // for ptrdiff_t. Preserve pointers in checked IR so native
+        // lowering can divide the byte delta by the element size.
+        if *op == BinOp::Sub {
+            if let (CType::Pointer(lhs), CType::Pointer(rhs)) = (&left.ty, &right.ty) {
+                let left_element = self.complete_tag_type(lhs.as_ref().clone(), span)?;
+                let right_element = self.complete_tag_type(rhs.as_ref().clone(), span)?;
+                if !left_element.unqualified().same_type(right_element.unqualified()) {
+                    return Err(Diagnostic::coded(span,
+                        DiagnosticCode::SemanticInvalidOperatorOperands,
+                        "pointer subtraction requires compatible pointed-to types"));
+                }
+                if left_element.size_bytes(self.target).is_none() && !left_element.is_variable_array() {
+                    return Err(Diagnostic::coded(span,
+                        DiagnosticCode::SemanticInvalidOperatorOperands,
+                        "pointer subtraction requires a complete object type"));
+                }
+                let left_ty = CType::Pointer(Box::new(left_element));
+                let right_ty = CType::Pointer(Box::new(right_element));
+                let left = self.convert(left, &left_ty);
+                let right = self.convert(right, &right_ty);
+                let ptrdiff = CType::Integer {
+                    rank: IntRank::Long, unsigned: false,
+                };
+                return Ok(CheckedExpr::value(ptrdiff, CheckedExprKind::Binary(
+                    BinOp::Sub, Box::new(left), Box::new(right),
+                )));
+            }
+        }
+        // Pointer + integer and pointer - integer retain pointer
+        // type and scale offsets by the complete pointee's size.
+        if matches!(op, BinOp::Add | BinOp::Sub) {
+            if matches!(left.ty, CType::Pointer(_)) && right.ty.is_integer() {
+                return self.pointer_offset(*op, left, right, span);
+            }
+            if *op == BinOp::Add && left.ty.is_integer()
+                && matches!(right.ty, CType::Pointer(_))
+            {
+                return self.pointer_offset(*op, right, left, span);
+            }
+        }
+        if matches!(op, BinOp::Shl | BinOp::Shr) {
+            if !(left.ty.is_integer() && right.ty.is_integer()) {
+                return Err(Diagnostic::coded(span, DiagnosticCode::SemanticInvalidOperatorOperands,
+                    "shift operator requires integer operands"));
+            }
+            // Unlike arithmetic/bitwise binary operators, shifts apply
+            // integer promotion independently to each operand and
+            // retain the promoted LEFT operand's type.
+            let left_ty = left.integer_promotion_type(self.target);
+            let right_ty = right.integer_promotion_type(self.target);
+            self.warn_constant_operator(*op, &left_ty, &right, rhs.location().unwrap_or(span));
+            return Ok(CheckedExpr::value(left_ty.clone(), CheckedExprKind::Binary(
+                *op, Box::new(self.convert(left, &left_ty)),
+                Box::new(self.convert(right, &right_ty)),
+            )));
+        }
+        if bitwise && !(left.ty.is_integer() && right.ty.is_integer()) {
+            return Err(Diagnostic::coded(span, DiagnosticCode::SemanticInvalidOperatorOperands,
+                "bitwise operator requires integer operands"));
+        }
+        let common = if matches!(op, BinOp::Mod) || bitwise {
+            self.target.common_integer(
+                &left.integer_promotion_type(self.target),
+                &right.integer_promotion_type(self.target))
+        } else {
+            self.target.common_arithmetic(
+                &left.integer_promotion_type(self.target),
+                &right.integer_promotion_type(self.target))
+        }.ok_or_else(|| {
+            let has_float = matches!(left.ty.unqualified(), CType::Floating(_))
+                || matches!(right.ty.unqualified(), CType::Floating(_));
+            Diagnostic::coded(span, DiagnosticCode::SemanticInvalidOperatorOperands,
+                if has_float { "operator requires compatible arithmetic operands" }
+                else { "operator requires compatible integer operands" })
+        })?;
+        // Usual arithmetic conversions also implicitly change the
+        // operand type. Diagnose sign changes on the operands, not
+        // on the arithmetic result, preserving explicit-cast opt-out.
+        if relation {
+            self.warn_sign_comparison(&left, &right, &common, span);
+        } else {
+            self.warn_implicit_sign_conversion(&left, &common,
+                lhs.location().unwrap_or(span));
+            self.warn_implicit_sign_conversion(&right, &common,
+                rhs.location().unwrap_or(span));
+            // The usual arithmetic conversions apply before the
+            // operation, just as for an implicit assignment. Reuse
+            // the same precision and constant-fit diagnostics.
+            self.warn_implicit_float_conversion(&left, &common,
+                lhs.location().unwrap_or(span));
+            self.warn_implicit_float_conversion(&right, &common,
+                rhs.location().unwrap_or(span));
+        }
+        self.warn_constant_operator(*op, &common, &right, rhs.location().unwrap_or(span));
+        let left = self.convert(left, &common);
+        let right = self.convert(right, &common);
+        let result = if relation { CType::int() } else { common };
+        Ok(CheckedExpr::value(result, CheckedExprKind::Binary(*op, Box::new(left), Box::new(right))))
     }
 
     #[inline(never)]
@@ -4160,142 +4349,7 @@ impl Checker {
                     }
                 }
             }
-            Expr::Binary(op, lhs, rhs) => {
-                let left = self.check_expr(lhs, span)?.rvalue();
-                let skip_right = matches!(op, BinOp::And | BinOp::Or)
-                    && self.operator_warnings_enabled()
-                    && matches!((op, const_eval::evaluate(&left, self.target)),
-                        (BinOp::And, Ok(0)) | (BinOp::Or, Ok(1..)) | (BinOp::Or, Ok(..=-1)));
-                let right = if skip_right {
-                    self.check_operator_warning_operand(rhs, span, true)?
-                } else { self.check_expr(rhs, span)? }.rvalue();
-                let logical = matches!(op, BinOp::And | BinOp::Or);
-                let bitwise = matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
-                let relation = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
-                if logical {
-                    if !(left.ty.is_scalar() && right.ty.is_scalar()) {
-                        return Err(Diagnostic::coded(span, DiagnosticCode::SemanticInvalidOperatorOperands, "logical operator requires scalar operands"));
-                    }
-                    return Ok(CheckedExpr::value(CType::int(), CheckedExprKind::Binary(*op, Box::new(left), Box::new(right))));
-                }
-                // Equality permits compatible pointers and object-pointer/void-pointer
-                // pairs; ordering requires compatible object pointer types.
-                let equality = matches!(op, BinOp::Eq | BinOp::Ne);
-                if relation && (matches!((&left.ty, &right.ty), (CType::Pointer(a), CType::Pointer(b))
-                        if (a.unqualified().composite(b.unqualified()).is_some()
-                            && (equality || a.unqualified().is_object()))
-                            || (equality && ((*a.unqualified() == CType::Void && b.unqualified().is_object())
-                                || (*b.unqualified() == CType::Void && a.unqualified().is_object()))))
-                    || (equality
-                        && ((matches!(left.ty, CType::Pointer(_))
-                             && Self::is_null_pointer_constant(&right, self.target))
-                            || (matches!(right.ty, CType::Pointer(_))
-                                && Self::is_null_pointer_constant(&left, self.target))))) {
-                    return Ok(CheckedExpr::value(CType::int(), CheckedExprKind::Binary(*op, Box::new(left), Box::new(right))));
-                }
-                // C99 pointer subtraction yields ptrdiff_t, not a pointer.
-                // Both pointers must refer to compatible complete object
-                // types; only differences within the same array (or one past
-                // it) are defined at runtime. The LP64 target uses signed long
-                // for ptrdiff_t. Preserve pointers in checked IR so native
-                // lowering can divide the byte delta by the element size.
-                if *op == BinOp::Sub {
-                    if let (CType::Pointer(lhs), CType::Pointer(rhs)) = (&left.ty, &right.ty) {
-                        let left_element = self.complete_tag_type(lhs.as_ref().clone(), span)?;
-                        let right_element = self.complete_tag_type(rhs.as_ref().clone(), span)?;
-                        if !left_element.unqualified().same_type(right_element.unqualified()) {
-                            return Err(Diagnostic::coded(span,
-                                DiagnosticCode::SemanticInvalidOperatorOperands,
-                                "pointer subtraction requires compatible pointed-to types"));
-                        }
-                        if left_element.size_bytes(self.target).is_none() && !left_element.is_variable_array() {
-                            return Err(Diagnostic::coded(span,
-                                DiagnosticCode::SemanticInvalidOperatorOperands,
-                                "pointer subtraction requires a complete object type"));
-                        }
-                        let left_ty = CType::Pointer(Box::new(left_element));
-                        let right_ty = CType::Pointer(Box::new(right_element));
-                        let left = self.convert(left, &left_ty);
-                        let right = self.convert(right, &right_ty);
-                        let ptrdiff = CType::Integer {
-                            rank: IntRank::Long, unsigned: false,
-                        };
-                        return Ok(CheckedExpr::value(ptrdiff, CheckedExprKind::Binary(
-                            BinOp::Sub, Box::new(left), Box::new(right),
-                        )));
-                    }
-                }
-                // Pointer + integer and pointer - integer retain pointer
-                // type and scale offsets by the complete pointee's size.
-                if matches!(op, BinOp::Add | BinOp::Sub) {
-                    if matches!(left.ty, CType::Pointer(_)) && right.ty.is_integer() {
-                        return self.pointer_offset(*op, left, right, span);
-                    }
-                    if *op == BinOp::Add && left.ty.is_integer()
-                        && matches!(right.ty, CType::Pointer(_))
-                    {
-                        return self.pointer_offset(*op, right, left, span);
-                    }
-                }
-                if matches!(op, BinOp::Shl | BinOp::Shr) {
-                    if !(left.ty.is_integer() && right.ty.is_integer()) {
-                        return Err(Diagnostic::coded(span, DiagnosticCode::SemanticInvalidOperatorOperands,
-                            "shift operator requires integer operands"));
-                    }
-                    // Unlike arithmetic/bitwise binary operators, shifts apply
-                    // integer promotion independently to each operand and
-                    // retain the promoted LEFT operand's type.
-                    let left_ty = left.integer_promotion_type(self.target);
-                    let right_ty = right.integer_promotion_type(self.target);
-                    self.warn_constant_operator(*op, &left_ty, &right, rhs.location().unwrap_or(span));
-                    return Ok(CheckedExpr::value(left_ty.clone(), CheckedExprKind::Binary(
-                        *op, Box::new(self.convert(left, &left_ty)),
-                        Box::new(self.convert(right, &right_ty)),
-                    )));
-                }
-                if bitwise && !(left.ty.is_integer() && right.ty.is_integer()) {
-                    return Err(Diagnostic::coded(span, DiagnosticCode::SemanticInvalidOperatorOperands,
-                        "bitwise operator requires integer operands"));
-                }
-                let common = if matches!(op, BinOp::Mod) || bitwise {
-                    self.target.common_integer(
-                        &left.integer_promotion_type(self.target),
-                        &right.integer_promotion_type(self.target))
-                } else {
-                    self.target.common_arithmetic(
-                        &left.integer_promotion_type(self.target),
-                        &right.integer_promotion_type(self.target))
-                }.ok_or_else(|| {
-                    let has_float = matches!(left.ty.unqualified(), CType::Floating(_))
-                        || matches!(right.ty.unqualified(), CType::Floating(_));
-                    Diagnostic::coded(span, DiagnosticCode::SemanticInvalidOperatorOperands,
-                        if has_float { "operator requires compatible arithmetic operands" }
-                        else { "operator requires compatible integer operands" })
-                })?;
-                // Usual arithmetic conversions also implicitly change the
-                // operand type. Diagnose sign changes on the operands, not
-                // on the arithmetic result, preserving explicit-cast opt-out.
-                if relation {
-                    self.warn_sign_comparison(&left, &right, &common, span);
-                } else {
-                    self.warn_implicit_sign_conversion(&left, &common,
-                        lhs.location().unwrap_or(span));
-                    self.warn_implicit_sign_conversion(&right, &common,
-                        rhs.location().unwrap_or(span));
-                    // The usual arithmetic conversions apply before the
-                    // operation, just as for an implicit assignment. Reuse
-                    // the same precision and constant-fit diagnostics.
-                    self.warn_implicit_float_conversion(&left, &common,
-                        lhs.location().unwrap_or(span));
-                    self.warn_implicit_float_conversion(&right, &common,
-                        rhs.location().unwrap_or(span));
-                }
-                self.warn_constant_operator(*op, &common, &right, rhs.location().unwrap_or(span));
-                let left = self.convert(left, &common);
-                let right = self.convert(right, &common);
-                let result = if relation { CType::int() } else { common };
-                Ok(CheckedExpr::value(result, CheckedExprKind::Binary(*op, Box::new(left), Box::new(right))))
-            }
+            Expr::Binary(..) => unreachable!("binary spine dispatched separately"),
             Expr::Conditional(condition, yes, no) => {
                 let condition = self.check_condition(condition, span)?;
                 // Type-check both alternatives, but only one will be executed.
