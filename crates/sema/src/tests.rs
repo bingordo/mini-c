@@ -5506,3 +5506,29 @@ fn recovery_invalid_local_shadows_outer_binding_only_in_its_scope() {
     assert!(errors[0].message.contains("missing"));
     assert!(errors[1].message.contains("unknown"));
 }
+
+#[test]
+fn recovery_suppresses_invalid_global_dependency_chains() {
+    let mut parser = Parser::new_with_spans(
+        "int bad = missing; int dependent = bad; int f(void) { return dependent; } int good; int other = unknown;");
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let errors = diagnose_stream_recovering(&mut parser, &mut checker, 10);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].message.contains("missing"));
+    assert!(errors[1].message.contains("unknown"));
+    for name in ["bad", "dependent", "f", "other"] {
+        assert!(checker.global(name).is_none(), "{name}");
+    }
+    assert!(checker.global("good").is_some());
+}
+
+#[test]
+fn recovery_valid_global_redeclaration_restores_binding() {
+    let mut parser = Parser::new_with_spans(
+        "int bad = missing; int bad = 1; int f(void) { return bad; }");
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let errors = diagnose_stream_recovering(&mut parser, &mut checker, 10);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(checker.global("bad").is_some());
+    assert!(checker.global("f").is_some());
+}
