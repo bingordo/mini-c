@@ -1,0 +1,30 @@
+name: Exact GNU identifier scanner validation
+on:
+  push:
+    branches: [validate-gnu-dollar-identifiers]
+    paths: ['.github/workflows/validate-gnu-dollar-identifiers.yml']
+permissions:
+  contents: read
+jobs:
+  syntax:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d382ea6e8edfdab553c4e3e9d7ea2062251a98df
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "d382ea6e8edfdab553c4e3e9d7ea2062251a98df"
+          cargo test -p mini-c-syntax
+          cargo clippy -p mini-c-syntax --all-targets -- -D warnings
+          cargo build -p mini-c
+          cat > /tmp/gnu-dollar.c <<'EOF'
+          typedef int count$1;
+          count$1 value$2 = 17;
+          int add$3(count$1 n) { return value$2 + n; }
+          int main(void) { return add$3(25) != 42; }
+          EOF
+          gcc -std=gnu11 -fsyntax-only /tmp/gnu-dollar.c
+          target/debug/mini-c check --cpp=cc /tmp/gnu-dollar.c
