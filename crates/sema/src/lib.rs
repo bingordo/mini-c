@@ -3269,13 +3269,25 @@ impl Checker {
         for alignment in alignments {
             minimum = minimum.max(self.requested_alignment(alignment, span)?);
         }
-        if minimum != natural {
+        // Existing native integer aggregate storage guarantees alignment
+        // through eight bytes. Stronger newly requested alignment still
+        // requires the coordinated native frame/ABI work; do not silently
+        // admit it with the natural alignment instead.
+        if minimum > natural && minimum > 8 {
             return Err(type_error(span,
                 "over-aligned aggregate requires backend layout support"));
         }
         match &mut complete {
-            CType::Struct { identity: id, .. } |
-            CType::Union { identity: id, .. } => *id = identity,
+            CType::Struct { identity: id, size, align, .. } |
+            CType::Union { identity: id, size, align, .. } => {
+                // A minimum type alignment changes trailing padding, not
+                // member offsets. Arrays and enclosing records observe the
+                // final rounded size and the new alignment.
+                *size = types::align_up(*size, minimum)
+                    .ok_or_else(|| type_error(span, "aggregate size overflow"))?;
+                *align = minimum;
+                *id = identity;
+            }
             _ => unreachable!(),
         }
         if let Some(name) = tag {
