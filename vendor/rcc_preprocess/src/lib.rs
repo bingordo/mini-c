@@ -236,14 +236,12 @@ impl<'a> Preprocessor<'a> {
     /// may require extra buffering. Legacy collector/adapter users retain
     /// their default 16 MiB source and one-million-token limits.
     ///
-    /// The 128 MiB byte ceiling covers source files *plus* included headers.
-    /// Macro expansion, input scanning, and output tokens are still metered
-    /// with finite independent ceilings.
+    /// Source files and headers have no artificial byte ceiling. Macro
+    /// expansion, input scanning, and output tokens retain their work limits.
     pub fn enable_large_streaming_inputs(&mut self) {
-        const SOURCE_BYTES: usize = 128 * 1024 * 1024;
         const TOKENS: usize = 32_000_000;
         const EXPANSION_STEPS: usize = 64_000_000;
-        self.source_byte_limit = SOURCE_BYTES;
+        self.source_byte_limit = usize::MAX;
         self.input_token_limit = TOKENS;
         self.output_token_limit = TOKENS;
         self.expansion_step_limit = EXPANSION_STEPS;
