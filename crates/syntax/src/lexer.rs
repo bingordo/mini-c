@@ -431,7 +431,7 @@ mod tests {
             .filter(|token| token.kind == TokenKind::Identifier)
             .map(|token| token.text).collect();
         assert_eq!(identifiers, ["int", "mangled$123abc", "mangled$123abc"]);
-        assert_eq!(tokens[1].span, Span { lo: 4, hi: 17 });
+        assert_eq!(tokens[1].span, Span { lo: 4, hi: 18 });
         let mut scopes = Scopes::new();
         scopes.declare("type$abcd", crate::scopes::Binding::Typedef);
         assert_eq!(scan_with_scopes("type$abcd x;", Some(&scopes)).unwrap()[0].kind,
