@@ -28,3 +28,20 @@ jobs:
           EOF
           gcc -std=gnu11 -fsyntax-only /tmp/gnu-dollar.c
           target/debug/mini-c check --cpp=cc /tmp/gnu-dollar.c
+      - name: Compare already failing recursion tests with exact parent
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=0065b357154fc0d0168bfcb9a0f9974adcc01307
+          git fetch --depth=1 origin "$base"
+          git checkout --detach "$base"
+          for spec in "mini-c-syntax recursion_budget" "mini-c-sema correctness_regressions"; do
+            read -r crate suite <<< "$spec"
+            set +e
+            cargo test -p "$crate" --test "$suite" > "/tmp/$suite.log" 2>&1
+            rc=$?
+            set -e
+            cat "/tmp/$suite.log"
+            test "$rc" -ne 0
+            grep -q "has overflowed its stack" "/tmp/$suite.log"
+          done
