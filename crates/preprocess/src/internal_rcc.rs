@@ -61,6 +61,9 @@ macro_rules! capture_expansion {
 
 #[path = "internal_rcc_stream.rs"]
 pub mod stream;
+#[path = "parser_tokens.rs"]
+mod parser_tokens;
+pub use parser_tokens::CppTokens;
 
 /// C99 preprocessing with a source-location-preserving text adapter.
 ///
