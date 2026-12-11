@@ -315,3 +315,23 @@ fn block_recovery_respects_error_budget_and_preserves_fail_fast_api() {
     assert_eq!(errors.len(), 2, "{errors:?}");
     assert!(Parser::new(source).next_item().is_err());
 }
+
+#[test]
+fn silent_consumer_rejection_restores_parser_typedef_binding() {
+    use mini_c_syntax::stream::ExternalItem;
+    let mut parser = Parser::new("typedef int T; int f(void) { T = 1; return 0; }");
+    let mut saw_function = false;
+    let errors = parser.for_each_item_diagnosing(8, |item, _, damaged| {
+        assert!(!damaged);
+        match item {
+            ExternalItem::Typedef(_) => (false, Vec::new()),
+            ExternalItem::Function(_) => {
+                saw_function = true;
+                (true, Vec::new())
+            }
+            _ => panic!("unexpected item"),
+        }
+    });
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(saw_function);
+}

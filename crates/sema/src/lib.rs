@@ -1193,13 +1193,13 @@ impl Checker {
     pub fn check_item_diagnostics(
         &mut self, item: ExternalItem, max_errors: usize
     ) -> Vec<Diagnostic> {
-        self.check_item_diagnostics_impl(item, max_errors, false)
+        self.check_item_diagnostics_impl(item, max_errors, false).1
     }
 
     fn check_item_diagnostics_impl(
         &mut self, item: ExternalItem, max_errors: usize, damaged: bool,
-    ) -> Vec<Diagnostic> {
-        if max_errors == 0 { return Vec::new(); }
+    ) -> (bool, Vec<Diagnostic>) {
+        if max_errors == 0 { return (false, Vec::new()); }
         assert!(self.rollback_log.is_none() && self.recovery_errors.is_none(),
             "nested semantic diagnostic recovery is unsupported");
         let saved_tags = self.tags.borrow().clone();
@@ -1224,7 +1224,8 @@ impl Checker {
             if !dependent && errors.len() < max_errors { errors.push(error); }
         }
         let changed = self.rollback_log.take().expect("symbol transaction");
-        if damaged || dependent || invalid || !errors.is_empty() {
+        let accepted = !(damaged || dependent || invalid || !errors.is_empty());
+        if !accepted {
             self.restore_symbols(changed);
             if let Some((name, kind)) = binding {
                 if !self.globals.contains_key(&name) {
@@ -1239,7 +1240,7 @@ impl Checker {
         debug_assert!(self.statement_undo.is_empty());
         self.statement_undo.clear();
         self.recovery_limit = 0;
-        errors
+        (accepted, errors)
     }
 
     /// Check an external item transactionally, rolling back only the globals

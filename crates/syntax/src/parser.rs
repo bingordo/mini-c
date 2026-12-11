@@ -347,18 +347,23 @@ impl<'a> Parser<'a> {
         F: FnMut(ExternalItem, usize) -> Vec<Diagnostic>,
     {
         self.for_each_item_diagnosing(max_errors, |item, remaining, damaged| {
-            if damaged { Vec::new() } else { receive(item, remaining) }
+            if damaged { (false, Vec::new()) } else {
+                let errors = receive(item, remaining);
+                (errors.is_empty(), errors)
+            }
         })
     }
 
     /// Diagnostic-only consumer. A damaged item is a partial AST, never
     /// suitable for code generation. The consumer must roll back all semantic
     /// state for such an item even if checking its surviving statements succeeds.
+    /// Return (accepted, diagnostics): rejection can be silent when a previous
+    /// diagnostic already explains the failure. Always roll back rejected bindings.
     pub fn for_each_item_diagnosing<F>(
         &mut self, max_errors: usize, mut receive: F
     ) -> Vec<Diagnostic>
     where
-        F: FnMut(ExternalItem, usize, bool) -> Vec<Diagnostic>,
+        F: FnMut(ExternalItem, usize, bool) -> (bool, Vec<Diagnostic>),
     {
         let mut errors = Vec::new();
         if max_errors == 0 { return errors; }
@@ -375,9 +380,11 @@ impl<'a> Parser<'a> {
             }
             match parsed {
                 Ok(Some(item)) => {
-                    let new_errors = receive(item, max_errors - errors.len(), damaged);
-                    if !new_errors.is_empty() {
+                    let (accepted, new_errors) = receive(item, max_errors - errors.len(), damaged);
+                    if !accepted || !new_errors.is_empty() {
                         self.rollback_last_file_binding();
+                    }
+                    if !new_errors.is_empty() {
                         errors.extend(new_errors.into_iter().take(max_errors - errors.len()));
                         errors[item_error_start..].sort_by_key(|error| error.span.lo);
                         if errors.len() >= max_errors { break; }
