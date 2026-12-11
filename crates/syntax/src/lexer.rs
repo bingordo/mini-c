@@ -224,7 +224,649 @@ impl<'a> Scanner<'a> {
                 offset += 1;
                 while offset < source.len()
                     && (source.as_bytes()[offset].is_ascii_alphanumeric()
-                        || source.as_bytes()[offset] == b'_')
+                        // GNU C permits '
+                {
+                    offset += 1;
+                }
+                if scopes.is_some_and(|scope| scope.is_typedef(&source[start..offset])) {
+                    TokenKind::TypedefName
+                } else {
+                    TokenKind::Identifier
+                }
+            } else if ch == '\'' {
+                // Keep the original spelling and byte span. The shared
+                // decoder enforces one ASCII execution character (including
+                // C escapes), instead of a benchmark-specific rewrite.
+                offset += 1;
+                let mut closed=false;
+                while offset<source.len() {
+                    let b=source.as_bytes()[offset];
+                    if b==b'\n' || b==b'\r' {break}
+                    if b==b'\\' {
+                        offset+=1;
+                        if offset<source.len() && !matches!(source.as_bytes()[offset],b'\n'|b'\r'){
+                            offset+=1;
+                        }
+                    } else if b==b'\'' {
+                        offset+=1;
+                        closed=true;
+                        break;
+                    } else {
+                        offset+=1;
+                    }
+                }
+                let literal=&source[start..offset];
+                if !closed {
+                    self.offset=offset;
+                    return Err(Diagnostic::coded(
+                        Span {lo:start,hi:offset},
+                        crate::diag::DiagnosticCode::LexicalInvalidCharacter,
+                        "unterminated character constant",
+                    ));
+                }
+                if let Err(message)=crate::char_literal::parse_ascii_character(literal) {
+                    self.offset=offset;
+                    return Err(Diagnostic::coded(
+                        Span {lo:start,hi:offset},
+                        crate::diag::DiagnosticCode::LexicalInvalidCharacter,
+                        message,
+                    ));
+                }
+                TokenKind::Character
+            } else if ch == '"' {
+                // Preserve the spelling for the parser's later escape decoding.
+                // A backslash shields the following byte from ending the token.
+                offset += 1;
+                let mut closed = false;
+                while offset < source.len() {
+                    match source.as_bytes()[offset] {
+                        b'\n' | b'\r' => break,
+                        b'\\' => {
+                            offset += 1;
+                            if offset < source.len()
+                                && !matches!(source.as_bytes()[offset], b'\n' | b'\r')
+                            {
+                                offset += 1;
+                            }
+                        }
+                        b'"' => {
+                            offset += 1;
+                            closed = true;
+                            break;
+                        }
+                        _ => offset += 1,
+                    }
+                }
+                if !closed {
+                    self.offset = offset;
+                    return Err(Diagnostic::coded(
+                        Span { lo: start, hi: offset },
+                        crate::diag::DiagnosticCode::LexicalInvalidCharacter,
+                        "unterminated string literal",
+                    ));
+                }
+                TokenKind::String
+            } else if ch.is_ascii_digit()
+                || (ch == '.' && source.as_bytes().get(offset + 1)
+                    .is_some_and(u8::is_ascii_digit))
+            {
+                // Maximal C preprocessing-number scan: keep a decimal point,
+                // exponent sign and suffix in the same token. In particular
+                // 0.5f and 1e+12 must not become integer + punctuation.
+                // Malformed pp-numbers are rejected as a whole, not split.
+                offset += 1;
+                while offset < source.len() {
+                    let byte = source.as_bytes()[offset];
+                    let exponent_sign = matches!(byte, b'+' | b'-')
+                        && matches!(source.as_bytes()[offset - 1], b'e' | b'E' | b'p' | b'P');
+                    if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.'
+                        || exponent_sign
+                    {
+                        offset += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let literal = &source[start..offset];
+                if matches!(literal, "0x" | "0X") {
+                    self.offset = offset;
+                    return Err(Diagnostic::coded(
+                        Span { lo: start, hi: offset },
+                        crate::diag::DiagnosticCode::LexicalNumericSuffix,
+                        "hexadecimal integer constant requires at least one digit",
+                    ));
+                }
+                if literal.bytes().all(|c| c.is_ascii_digit())
+                    || crate::integer_literal::decode_integer_literal(literal).is_ok()
+                {
+                    // Preserve the parser's precise invalid-octal diagnostic
+                    // for digit-only tokens like 08 instead of a suffix error.
+                    TokenKind::Number
+                } else if crate::floating_literal::floating_rank(literal).is_ok() {
+                    TokenKind::FloatingNumber
+                } else {
+                    self.offset = offset;
+                    return Err(Diagnostic::coded(
+                        Span { lo: start, hi: offset },
+                        crate::diag::DiagnosticCode::LexicalNumericSuffix,
+                        "unsupported numeric literal or suffix",
+                    ));
+                }
+            } else {
+                let op = [
+                    "<<=", ">>=", "...", "==", "!=", "<=", ">=", "&&", "||", "++", "--", "->",
+                    "+=", "-=", "*=", "/=", "%=", "<<", ">>", "&=", "|=", "^=",
+                ]
+                .iter()
+                .find(|&&op| rest.starts_with(op))
+                .copied();
+                if let Some(op) = op {
+                    offset += op.len();
+                } else if "{}()[];,?:~!+-*/%<>=&|^.#".contains(ch) {
+                    offset += 1;
+                } else {
+                    self.offset = start + ch.len_utf8();
+                    return Err(Diagnostic::coded(
+                        Span {
+                            lo: start,
+                            hi: self.offset,
+                        },
+                        crate::diag::DiagnosticCode::LexicalInvalidCharacter,
+                        "invalid character",
+                    ));
+                }
+                TokenKind::Punctuation
+            };
+            self.offset = offset;
+            return Ok(Some(Token {
+                kind,
+                text: &source[start..offset],
+                span: Span {
+                    lo: start,
+                    hi: offset,
+                },
+            }));
+        }
+        self.offset = offset;
+        Ok(None)
+    }
+
+    pub fn collect(mut self) -> Result<Vec<Token<'a>>, Diagnostic> {
+        let mut tokens = Vec::new();
+        while let Some(token) = self.next_token(None)? {
+            tokens.push(token);
+        }
+        Ok(tokens)
+    }
+}
+
+
+impl<'a> TokenSource<'a> for Scanner<'a> {
+    fn next_token(&mut self, scopes: Option<&Scopes>) -> Result<Option<Token<'a>>, Diagnostic> {
+        Scanner::next_token(self, scopes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tokens_and_comments() {
+        let tokens = scan("int x /*comment*/ = 42; // tail\n x+=2;").unwrap();
+        assert_eq!(
+            tokens.iter().map(|t| t.text).collect::<Vec<_>>(),
+            ["int", "x", "=", "42", ";", "x", "+=", "2", ";"]
+        );
+    }
+    #[test]
+    fn ignores_preprocessor_line_markers() {
+        let tokens = scan("# 1 \"header.h\" 1\nint value;\n#line 9 \"main.c\"\nint next;").unwrap();
+        assert_eq!(tokens.iter().map(|t| t.text).collect::<Vec<_>>(), ["int", "value", ";", "int", "next", ";"]);
+    }
+    #[test]
+    fn gnu_dollar_identifier_suffix_is_not_split() {
+        let source = "int mangled$123abc; mangled$123abc += 1;";
+        let tokens = scan(source).unwrap();
+        let identifiers: Vec<_> = tokens.iter()
+            .filter(|token| token.kind == TokenKind::Identifier)
+            .map(|token| token.text).collect();
+        assert_eq!(identifiers, ["int", "mangled$123abc", "mangled$123abc"]);
+        assert_eq!(tokens[1].span, Span { lo: 4, hi: 17 });
+        let mut scopes = Scopes::new();
+        scopes.declare("type$abcd", crate::scopes::Binding::Typedef);
+        assert_eq!(scan_with_scopes("type$abcd x;", Some(&scopes)).unwrap()[0].kind,
+            TokenKind::TypedefName);
+    }
+    #[test]
+    fn invalid_utf8_character_span() {
+        let error = scan("int β;").unwrap_err();
+        assert_eq!(error.span, Span { lo: 4, hi: 6 });
+    }
+    #[test]
+    fn typedef_shadowing_classification() {
+        use crate::scopes::Binding;
+        let mut scopes = Scopes::new();
+        scopes.declare("T", Binding::Typedef);
+        assert_eq!(
+            scan_with_scopes("T x;", Some(&scopes)).unwrap()[0].kind,
+            TokenKind::TypedefName
+        );
+        scopes.enter();
+        scopes.declare("T", Binding::Ordinary);
+        assert_eq!(
+            scan_with_scopes("T x;", Some(&scopes)).unwrap()[0].kind,
+            TokenKind::Identifier
+        );
+    }
+    #[test]
+    fn incremental_typedef_scope_changes() {
+        use crate::scopes::Binding;
+        let mut scopes = Scopes::new();
+        let mut scanner = Scanner::new("T T T");
+        assert_eq!(
+            scanner.next_token(Some(&scopes)).unwrap().unwrap().kind,
+            TokenKind::Identifier
+        );
+        scopes.declare("T", Binding::Typedef);
+        assert_eq!(
+            scanner.next_token(Some(&scopes)).unwrap().unwrap().kind,
+            TokenKind::TypedefName
+        );
+        scopes.enter();
+        scopes.declare("T", Binding::Ordinary);
+        assert_eq!(
+            scanner.next_token(Some(&scopes)).unwrap().unwrap().kind,
+            TokenKind::Identifier
+        );
+        assert!(scanner.next_token(Some(&scopes)).unwrap().is_none());
+    }
+    #[test]
+    fn c_character_tokens_have_original_spans() {
+        let tokens=scan("x='a'; y='\\n'; z='\\'';").unwrap();
+        let literals:Vec<_>=tokens.into_iter().filter(|t|t.kind==TokenKind::Character).collect();
+        assert_eq!(literals.iter().map(|t|t.text).collect::<Vec<_>>(),
+            ["'a'",r"'\n'",r"'\''"]);
+        assert_eq!(literals[0].span,Span {lo:2,hi:5});
+        for text in ["''","'ab'",r"'\x'",r"'\q'","'unterminated"]{
+            assert!(scan(text).is_err(),"{text}");
+        }
+    }
+    #[test]
+    fn unsupported_suffix_rejected() {
+        assert!(scan("123abc").is_err());
+    }
+    #[test]
+    fn unterminated_comment() {
+        assert!(scan("x /* oops")
+            .unwrap_err()
+            .message
+            .contains("unterminated"));
+    }
+    #[test]
+    fn string_tokens_preserve_escapes_and_spans() {
+        let tokens = scan(r#"char *p="a\"b";"#).unwrap();
+        let literal = tokens.iter().find(|t| t.kind == TokenKind::String).unwrap();
+        assert_eq!(literal.text, r#""a\"b""#);
+        assert_eq!(literal.span, Span { lo: 8, hi: 14 });
+        for bad in ["\"unfinished", "\"line\nbreak\"", "\"trailing\\"] {
+            assert!(scan(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn hexadecimal_and_octal_token_spans() {
+        let tokens = scan("x=0x7f; y=0X2A; z=077;").unwrap();
+        let numbers: Vec<_> = tokens.iter().filter(|t| t.kind == TokenKind::Number).collect();
+        assert_eq!(numbers.iter().map(|t| t.text).collect::<Vec<_>>(),
+            ["0x7f", "0X2A", "077"]);
+        assert_eq!(numbers[0].span, Span { lo: 2, hi: 6 });
+        let suffixes = scan("x=12U; y=0x80000000Lu; z=077UL;").unwrap();
+        assert_eq!(suffixes.iter().filter(|t| t.kind == TokenKind::Number)
+            .map(|t| t.text).collect::<Vec<_>>(),
+            ["12U", "0x80000000Lu", "077UL"]);
+        for bad in ["0x", "0X", "0xG", "0x1g", "123abc", "123lll", "123lul", "0b101"] {
+            assert!(scan(bad).is_err(), "{bad}");
+        }
+    }
+
+
+    #[test]
+    fn m10_decimal_floats_are_single_pp_number_tokens_with_exact_spans() {
+        let src = "a=0.5f; b=1e+12; c=.25L; d=0x1f; e=0x1.0p-100f;";
+        let tokens = scan(src).unwrap();
+        let float_tokens: Vec<_> = tokens.iter()
+            .filter(|t| t.kind == TokenKind::FloatingNumber).collect();
+        assert_eq!(float_tokens.iter().map(|t| t.text).collect::<Vec<_>>(),
+            ["0.5f", "1e+12", ".25L", "0x1.0p-100f"]);
+        assert_eq!(float_tokens[0].span, Span { lo: 2, hi: 6 });
+        assert_eq!(float_tokens[1].span, Span { lo: 10, hi: 15 });
+        assert_eq!(float_tokens[2].span, Span { lo: 19, hi: 23 });
+        assert_eq!(tokens.iter().filter(|t| t.kind == TokenKind::Number)
+            .map(|t| t.text).collect::<Vec<_>>(), ["0x1f"]);
+        for invalid in ["1e+", "1.2.3", "0.5ff", "1e+_2", "0x1p+"] {
+            let error = scan(invalid).expect_err("must reject malformed pp-number");
+            assert_eq!(error.code, crate::diag::DiagnosticCode::LexicalNumericSuffix);
+            assert_eq!(error.span, Span { lo: 0, hi: invalid.len() });
+        }
+    }
+
+}
+ in identifiers. Retain exact
+                        // source spelling, including mrustc's hash suffix.
+                        || matches!(source.as_bytes()[offset], b'_' | b'
+                {
+                    offset += 1;
+                }
+                if scopes.is_some_and(|scope| scope.is_typedef(&source[start..offset])) {
+                    TokenKind::TypedefName
+                } else {
+                    TokenKind::Identifier
+                }
+            } else if ch == '\'' {
+                // Keep the original spelling and byte span. The shared
+                // decoder enforces one ASCII execution character (including
+                // C escapes), instead of a benchmark-specific rewrite.
+                offset += 1;
+                let mut closed=false;
+                while offset<source.len() {
+                    let b=source.as_bytes()[offset];
+                    if b==b'\n' || b==b'\r' {break}
+                    if b==b'\\' {
+                        offset+=1;
+                        if offset<source.len() && !matches!(source.as_bytes()[offset],b'\n'|b'\r'){
+                            offset+=1;
+                        }
+                    } else if b==b'\'' {
+                        offset+=1;
+                        closed=true;
+                        break;
+                    } else {
+                        offset+=1;
+                    }
+                }
+                let literal=&source[start..offset];
+                if !closed {
+                    self.offset=offset;
+                    return Err(Diagnostic::coded(
+                        Span {lo:start,hi:offset},
+                        crate::diag::DiagnosticCode::LexicalInvalidCharacter,
+                        "unterminated character constant",
+                    ));
+                }
+                if let Err(message)=crate::char_literal::parse_ascii_character(literal) {
+                    self.offset=offset;
+                    return Err(Diagnostic::coded(
+                        Span {lo:start,hi:offset},
+                        crate::diag::DiagnosticCode::LexicalInvalidCharacter,
+                        message,
+                    ));
+                }
+                TokenKind::Character
+            } else if ch == '"' {
+                // Preserve the spelling for the parser's later escape decoding.
+                // A backslash shields the following byte from ending the token.
+                offset += 1;
+                let mut closed = false;
+                while offset < source.len() {
+                    match source.as_bytes()[offset] {
+                        b'\n' | b'\r' => break,
+                        b'\\' => {
+                            offset += 1;
+                            if offset < source.len()
+                                && !matches!(source.as_bytes()[offset], b'\n' | b'\r')
+                            {
+                                offset += 1;
+                            }
+                        }
+                        b'"' => {
+                            offset += 1;
+                            closed = true;
+                            break;
+                        }
+                        _ => offset += 1,
+                    }
+                }
+                if !closed {
+                    self.offset = offset;
+                    return Err(Diagnostic::coded(
+                        Span { lo: start, hi: offset },
+                        crate::diag::DiagnosticCode::LexicalInvalidCharacter,
+                        "unterminated string literal",
+                    ));
+                }
+                TokenKind::String
+            } else if ch.is_ascii_digit()
+                || (ch == '.' && source.as_bytes().get(offset + 1)
+                    .is_some_and(u8::is_ascii_digit))
+            {
+                // Maximal C preprocessing-number scan: keep a decimal point,
+                // exponent sign and suffix in the same token. In particular
+                // 0.5f and 1e+12 must not become integer + punctuation.
+                // Malformed pp-numbers are rejected as a whole, not split.
+                offset += 1;
+                while offset < source.len() {
+                    let byte = source.as_bytes()[offset];
+                    let exponent_sign = matches!(byte, b'+' | b'-')
+                        && matches!(source.as_bytes()[offset - 1], b'e' | b'E' | b'p' | b'P');
+                    if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.'
+                        || exponent_sign
+                    {
+                        offset += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let literal = &source[start..offset];
+                if matches!(literal, "0x" | "0X") {
+                    self.offset = offset;
+                    return Err(Diagnostic::coded(
+                        Span { lo: start, hi: offset },
+                        crate::diag::DiagnosticCode::LexicalNumericSuffix,
+                        "hexadecimal integer constant requires at least one digit",
+                    ));
+                }
+                if literal.bytes().all(|c| c.is_ascii_digit())
+                    || crate::integer_literal::decode_integer_literal(literal).is_ok()
+                {
+                    // Preserve the parser's precise invalid-octal diagnostic
+                    // for digit-only tokens like 08 instead of a suffix error.
+                    TokenKind::Number
+                } else if crate::floating_literal::floating_rank(literal).is_ok() {
+                    TokenKind::FloatingNumber
+                } else {
+                    self.offset = offset;
+                    return Err(Diagnostic::coded(
+                        Span { lo: start, hi: offset },
+                        crate::diag::DiagnosticCode::LexicalNumericSuffix,
+                        "unsupported numeric literal or suffix",
+                    ));
+                }
+            } else {
+                let op = [
+                    "<<=", ">>=", "...", "==", "!=", "<=", ">=", "&&", "||", "++", "--", "->",
+                    "+=", "-=", "*=", "/=", "%=", "<<", ">>", "&=", "|=", "^=",
+                ]
+                .iter()
+                .find(|&&op| rest.starts_with(op))
+                .copied();
+                if let Some(op) = op {
+                    offset += op.len();
+                } else if "{}()[];,?:~!+-*/%<>=&|^.#".contains(ch) {
+                    offset += 1;
+                } else {
+                    self.offset = start + ch.len_utf8();
+                    return Err(Diagnostic::coded(
+                        Span {
+                            lo: start,
+                            hi: self.offset,
+                        },
+                        crate::diag::DiagnosticCode::LexicalInvalidCharacter,
+                        "invalid character",
+                    ));
+                }
+                TokenKind::Punctuation
+            };
+            self.offset = offset;
+            return Ok(Some(Token {
+                kind,
+                text: &source[start..offset],
+                span: Span {
+                    lo: start,
+                    hi: offset,
+                },
+            }));
+        }
+        self.offset = offset;
+        Ok(None)
+    }
+
+    pub fn collect(mut self) -> Result<Vec<Token<'a>>, Diagnostic> {
+        let mut tokens = Vec::new();
+        while let Some(token) = self.next_token(None)? {
+            tokens.push(token);
+        }
+        Ok(tokens)
+    }
+}
+
+
+impl<'a> TokenSource<'a> for Scanner<'a> {
+    fn next_token(&mut self, scopes: Option<&Scopes>) -> Result<Option<Token<'a>>, Diagnostic> {
+        Scanner::next_token(self, scopes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tokens_and_comments() {
+        let tokens = scan("int x /*comment*/ = 42; // tail\n x+=2;").unwrap();
+        assert_eq!(
+            tokens.iter().map(|t| t.text).collect::<Vec<_>>(),
+            ["int", "x", "=", "42", ";", "x", "+=", "2", ";"]
+        );
+    }
+    #[test]
+    fn ignores_preprocessor_line_markers() {
+        let tokens = scan("# 1 \"header.h\" 1\nint value;\n#line 9 \"main.c\"\nint next;").unwrap();
+        assert_eq!(tokens.iter().map(|t| t.text).collect::<Vec<_>>(), ["int", "value", ";", "int", "next", ";"]);
+    }
+    #[test]
+    fn invalid_utf8_character_span() {
+        let error = scan("int β;").unwrap_err();
+        assert_eq!(error.span, Span { lo: 4, hi: 6 });
+    }
+    #[test]
+    fn typedef_shadowing_classification() {
+        use crate::scopes::Binding;
+        let mut scopes = Scopes::new();
+        scopes.declare("T", Binding::Typedef);
+        assert_eq!(
+            scan_with_scopes("T x;", Some(&scopes)).unwrap()[0].kind,
+            TokenKind::TypedefName
+        );
+        scopes.enter();
+        scopes.declare("T", Binding::Ordinary);
+        assert_eq!(
+            scan_with_scopes("T x;", Some(&scopes)).unwrap()[0].kind,
+            TokenKind::Identifier
+        );
+    }
+    #[test]
+    fn incremental_typedef_scope_changes() {
+        use crate::scopes::Binding;
+        let mut scopes = Scopes::new();
+        let mut scanner = Scanner::new("T T T");
+        assert_eq!(
+            scanner.next_token(Some(&scopes)).unwrap().unwrap().kind,
+            TokenKind::Identifier
+        );
+        scopes.declare("T", Binding::Typedef);
+        assert_eq!(
+            scanner.next_token(Some(&scopes)).unwrap().unwrap().kind,
+            TokenKind::TypedefName
+        );
+        scopes.enter();
+        scopes.declare("T", Binding::Ordinary);
+        assert_eq!(
+            scanner.next_token(Some(&scopes)).unwrap().unwrap().kind,
+            TokenKind::Identifier
+        );
+        assert!(scanner.next_token(Some(&scopes)).unwrap().is_none());
+    }
+    #[test]
+    fn c_character_tokens_have_original_spans() {
+        let tokens=scan("x='a'; y='\\n'; z='\\'';").unwrap();
+        let literals:Vec<_>=tokens.into_iter().filter(|t|t.kind==TokenKind::Character).collect();
+        assert_eq!(literals.iter().map(|t|t.text).collect::<Vec<_>>(),
+            ["'a'",r"'\n'",r"'\''"]);
+        assert_eq!(literals[0].span,Span {lo:2,hi:5});
+        for text in ["''","'ab'",r"'\x'",r"'\q'","'unterminated"]{
+            assert!(scan(text).is_err(),"{text}");
+        }
+    }
+    #[test]
+    fn unsupported_suffix_rejected() {
+        assert!(scan("123abc").is_err());
+    }
+    #[test]
+    fn unterminated_comment() {
+        assert!(scan("x /* oops")
+            .unwrap_err()
+            .message
+            .contains("unterminated"));
+    }
+    #[test]
+    fn string_tokens_preserve_escapes_and_spans() {
+        let tokens = scan(r#"char *p="a\"b";"#).unwrap();
+        let literal = tokens.iter().find(|t| t.kind == TokenKind::String).unwrap();
+        assert_eq!(literal.text, r#""a\"b""#);
+        assert_eq!(literal.span, Span { lo: 8, hi: 14 });
+        for bad in ["\"unfinished", "\"line\nbreak\"", "\"trailing\\"] {
+            assert!(scan(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn hexadecimal_and_octal_token_spans() {
+        let tokens = scan("x=0x7f; y=0X2A; z=077;").unwrap();
+        let numbers: Vec<_> = tokens.iter().filter(|t| t.kind == TokenKind::Number).collect();
+        assert_eq!(numbers.iter().map(|t| t.text).collect::<Vec<_>>(),
+            ["0x7f", "0X2A", "077"]);
+        assert_eq!(numbers[0].span, Span { lo: 2, hi: 6 });
+        let suffixes = scan("x=12U; y=0x80000000Lu; z=077UL;").unwrap();
+        assert_eq!(suffixes.iter().filter(|t| t.kind == TokenKind::Number)
+            .map(|t| t.text).collect::<Vec<_>>(),
+            ["12U", "0x80000000Lu", "077UL"]);
+        for bad in ["0x", "0X", "0xG", "0x1g", "123abc", "123lll", "123lul", "0b101"] {
+            assert!(scan(bad).is_err(), "{bad}");
+        }
+    }
+
+
+    #[test]
+    fn m10_decimal_floats_are_single_pp_number_tokens_with_exact_spans() {
+        let src = "a=0.5f; b=1e+12; c=.25L; d=0x1f; e=0x1.0p-100f;";
+        let tokens = scan(src).unwrap();
+        let float_tokens: Vec<_> = tokens.iter()
+            .filter(|t| t.kind == TokenKind::FloatingNumber).collect();
+        assert_eq!(float_tokens.iter().map(|t| t.text).collect::<Vec<_>>(),
+            ["0.5f", "1e+12", ".25L", "0x1.0p-100f"]);
+        assert_eq!(float_tokens[0].span, Span { lo: 2, hi: 6 });
+        assert_eq!(float_tokens[1].span, Span { lo: 10, hi: 15 });
+        assert_eq!(float_tokens[2].span, Span { lo: 19, hi: 23 });
+        assert_eq!(tokens.iter().filter(|t| t.kind == TokenKind::Number)
+            .map(|t| t.text).collect::<Vec<_>>(), ["0x1f"]);
+        for invalid in ["1e+", "1.2.3", "0.5ff", "1e+_2", "0x1p+"] {
+            let error = scan(invalid).expect_err("must reject malformed pp-number");
+            assert_eq!(error.code, crate::diag::DiagnosticCode::LexicalNumericSuffix);
+            assert_eq!(error.span, Span { lo: 0, hi: invalid.len() });
+        }
+    }
+
+}
+))
                 {
                     offset += 1;
                 }
