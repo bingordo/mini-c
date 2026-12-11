@@ -113,6 +113,17 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options
             wasm32_target = false;
             continue;
         }
+        if let Some(isa @ ("rv64i" | "rv64izmmul" | "rv64im")) = arg.strip_prefix("--cpp-target=") {
+            // The pinned target library has no RISC-V variant. Use its LP64
+            // layout with a preprocessing-only triple; predefined installation
+            // recognizes this triple instead of the placeholder architecture.
+            opts.target = rcc_session::TargetInfo::baseline();
+            opts.target.triple = TargetTriple::new(format!("{isa}-unknown-none"));
+            opts.target.os = Os::None;
+            opts.target.env = Environment::Unknown;
+            wasm32_target = false;
+            continue;
+        }
         if arg == "--cpp-target=wasm32" {
             opts.target = rcc_session::TargetInfo::baseline();
             // The reused rcc frontend currently has no Wasm architecture
@@ -397,6 +408,44 @@ fn c_identifier(name: &str) -> bool {
 mod tests {
     use super::*;
     use std::{ffi::OsString, time::{SystemTime, UNIX_EPOCH}};
+
+    #[test]
+    fn rv64_cpp_isa_predefines_match_selected_profile() {
+        let dir = std::env::temp_dir().join(format!("mini-c-rv64-cpp-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("target.c");
+        std::fs::write(&root, r#"
+#if !defined(__riscv) || __riscv_xlen != 64 || !defined(__LP64__) || __STDC_HOSTED__ != 0
+#error wrong RV64 data model
+#endif
+#if defined(__x86_64__) || defined(__amd64__) || defined(__aarch64__) || defined(__linux__)
+#error host macros leaked
+#endif
+#if !defined(__riscv_float_abi_soft)
+#error wrong ABI for current RV64 integer ISA
+#endif
+int result = __SIZEOF_POINTER__;
+#ifdef __riscv_mul
+int mul;
+#endif
+#ifdef __riscv_div
+int div;
+#endif
+"#).unwrap();
+        for (isa, mul, div) in [("rv64i", false, false), ("rv64izmmul", true, false), ("rv64im", true, true)] {
+            let args = [OsString::from(format!("--cpp-target={isa}"))];
+            let opts = options_from_args(&args).unwrap();
+            assert!(opts.system_include_paths.is_empty());
+            let tokens = stream::start(&root, &args).unwrap()
+                .map(|token| token.map(|t| t.spelling.to_string()))
+                .collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(&tokens[..5], ["int", "result", "=", "8", ";"]);
+            assert_eq!(tokens.iter().any(|t| t == "mul"), mul);
+            assert_eq!(tokens.iter().any(|t| t == "div"), div);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn native_cpp_targets_select_architecture_and_lp64_layout() {
