@@ -2530,12 +2530,12 @@ impl Lower<'_> {
                     }
                 }
                 let inst = if variadic {
-                    if is_aggregate(result_ty) {
-                        return Err("unsupported aggregate result in SysV variadic or non-prototype call".into());
-                    }
                     let mut sig = self.module.make_signature();
+                    if sret_address.is_some() {
+                        sig.params.push(AbiParam::special(types::I64, ir::ArgumentPurpose::StructReturn));
+                    }
                     let mut sse_count = 0u8;
-                    let mut gp_count = 0u8;
+                    let mut gp_count = u8::from(sret_address.is_some());
                     let mut stack_slots = 0i32;
                     for arg in args {
                         let ty = scalar_type(&arg.ty)?;
@@ -2566,8 +2566,12 @@ impl Lower<'_> {
                                 .and_then(|n| n.checked_add(8)).ok_or("too many SysV stack arguments")?)
                         }
                     };
-                    if result_ty.unqualified() != &CType::Void {
-                        sig.returns.push(AbiParam::new(scalar_type(result_ty)?));
+                    if sret_address.is_none() && result_ty.unqualified() != &CType::Void {
+                        if is_aggregate(result_ty) {
+                            sig.returns.extend(aggregate_abi_types(result_ty)?.into_iter().map(AbiParam::new));
+                        } else {
+                            sig.returns.push(AbiParam::new(scalar_type(result_ty)?));
+                        }
                     }
                     let wrapper_name = format!("__mini_c_sysv_gpvar_{}", self.vararg_thunks.len());
                     let wrapper = self.module.declare_function(
@@ -3301,6 +3305,17 @@ mod tests {
             "int main(void) { alias(\"ok\"); return 0; }"
         );
         assert!(!compile_source(source).unwrap().is_empty());
+    }
+
+    #[test]
+    fn variadic_aggregate_results() {
+        for source in [
+            "struct S {int x;}; extern struct S f(int, ...); int g(void) {return f(1,2).x;}",
+            "struct S {long x[3];}; extern struct S f(int, ...); int g(void) {struct S s=f(1,2); return s.x[0];}",
+            "struct S {long x[3];}; int g(struct S (*f)(int,...)) {struct S s=f(1,2); return s.x[0];}",
+        ] {
+            assert!(!compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}")).is_empty());
+        }
     }
 
     #[test]
