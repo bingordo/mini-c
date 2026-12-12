@@ -52,6 +52,7 @@ impl ParserTokenSource<'static> for CppTokens {
                 output_start: start, output_end: start + pp.spelling.len(),
                 source: pp.site.source.clone(), source_start: pp.site.start,
                 source_end: pp.site.end, file: pp.site.file.clone(), line: pp.site.line,
+                column: pp.column,
                 expansion: pp.expansion.clone(),
             });
             let mut lexer = Scanner::new(&pp.spelling);

@@ -331,7 +331,9 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
                     Arc::from(map.file(logical_file).name.to_string_lossy().as_ref())).clone();
                 origins.push(TokenOrigin {
                     output_start: output.len(), output_end: output.len() + spelling.len(),
-                    source: source.src.clone(), source_start: lo, source_end: hi, file, line, expansion,
+                    source: source.src.clone(), source_start: lo, source_end: hi, file, line,
+                    column: map.lookup_line_col(token.span.file, token.span.lo).col as usize,
+                    expansion,
                 });
             }
             output.push_str(spelling);
