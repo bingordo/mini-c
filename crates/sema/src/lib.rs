@@ -4744,6 +4744,11 @@ impl Checker {
                 } else {
                     callee.rvalue()
                 };
+                let mut callee = callee;
+                callee.ty = match callee.ty.clone() {
+                    CType::Pointer(inner) => CType::Pointer(Box::new(self.try_complete_tag_type(*inner)?)),
+                    other => self.try_complete_tag_type(other)?,
+                };
                 let signature = match &callee.ty {
                     CType::Function { result, params } => Some((result.as_ref(), params.as_slice(), false)),
                     CType::VariadicFunction { result, params } => Some((result.as_ref(), params.as_slice(), true)),
@@ -4777,9 +4782,13 @@ impl Checker {
                 // C default argument promotions apply to ellipsis and non-prototype arguments.
                 for arg in args.iter().skip(params.len()) {
                     let typed = self.check_expr(arg, span)?.rvalue();
+                    if matches!(typed.ty.unqualified(), CType::Struct { .. } | CType::Union { .. }) {
+                        checked_args.push(typed);
+                        continue;
+                    }
                     if !typed.ty.is_scalar() {
                         return Err(type_error(arg.location().unwrap_or(span),
-                            "variadic argument requires a supported scalar type"));
+                            "variadic argument requires a scalar or complete aggregate type"));
                     }
                     let promoted = if matches!(typed.ty, CType::Floating(mini_c_syntax::ast::FloatRank::Float)) {
                         CType::Floating(mini_c_syntax::ast::FloatRank::Double)
