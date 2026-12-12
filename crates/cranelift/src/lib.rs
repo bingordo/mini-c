@@ -2552,10 +2552,10 @@ impl Lower<'_> {
                     let mut sse_count = 0u8;
                     let mut gp_count = 0u8;
                     let mut stack_slots = 0i32;
-                    let mut has_stack_aggregate = false;
                     for param in &sig.params {
-                        if matches!(param.purpose, ir::ArgumentPurpose::StructArgument(_)) {
-                            has_stack_aggregate = true;
+                        if let ir::ArgumentPurpose::StructArgument(size) = param.purpose {
+                            let slots = i32::try_from(size / 8).map_err(|_| "too many SysV stack arguments")?;
+                            stack_slots = stack_slots.checked_add(slots).ok_or("too many SysV stack arguments")?;
                             continue;
                         }
                         let ty = param.value_type;
@@ -2581,9 +2581,6 @@ impl Lower<'_> {
                         values.push(address);
                         if gp_count < 6 { SysvThunkTarget::IndirectRegister(gp_count) }
                         else {
-                            if has_stack_aggregate {
-                                return Err("indirect variadic call with stack aggregate and spilled target pointer is unsupported".into());
-                            }
                             SysvThunkTarget::IndirectStack(stack_slots.checked_mul(8)
                                 .and_then(|n| n.checked_add(8)).ok_or("too many SysV stack arguments")?)
                         }
@@ -3335,6 +3332,8 @@ mod tests {
 
     #[test]
     fn scalar_and_aggregate_variadic_calls_supported() {
+        compile_source("struct S {long x[3];}; int g(int (*f)(int,...)) {struct S s={{1,2,3}}; return f(1,2,3,4,5,6,s,7);}")
+            .unwrap_or_else(|e| panic!("{e}"));
         assert!(compile_source(
             "extern int printf(const char *, ...); int main(void) { return printf(\"%s\", \"hi\"); }"
         ).is_ok());
