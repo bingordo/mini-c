@@ -57,7 +57,7 @@ pub enum CheckedExprKind {
     Literal(u64),
     /// Exact token retained until target-specific floating rounding is supported.
     FloatLiteral(String),
-    EnumConstant(i64),
+    EnumConstant(i128),
     /// Narrow C string including its trailing NUL; storage is emitted by the backend.
     StringLiteral(Vec<u8>),
     /// Typed, positional aggregate initializer values, in member order.
@@ -431,7 +431,7 @@ pub struct Symbol {
     pub linkage: Linkage,
     pub defined: bool,
     pub asm_label: Option<String>,
-    pub enum_value: Option<i64>,
+    pub enum_value: Option<i128>,
     /// C register object: the address of this object cannot be computed.
     pub is_register: bool,
     /// Unique backing name when source scope starts after an initializer.
@@ -707,7 +707,7 @@ impl Checker {
     }
 
     fn define_enumerator(
-        &mut self, name: &str, value: i64, ty: CType, span: Span,
+        &mut self, name: &str, value: i128, ty: CType, span: Span,
     ) -> Result<(), Diagnostic> {
         if self.locals.is_empty() {
             self.declare_global(name, ty, SymbolKind::Enumerator,
@@ -897,8 +897,6 @@ impl Checker {
                     min = min.min(value);
                     max = max.max(value);
                     next = value + 1;
-                    let value = i64::try_from(value)
-                        .map_err(|_| type_error(span, "enumerator value out of range"))?;
                     self.define_enumerator(name, value, ty, span)?;
                 }
                 let enum_ty = self.target.enum_integer(min, max)

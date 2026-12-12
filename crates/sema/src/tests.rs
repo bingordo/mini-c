@@ -5493,3 +5493,17 @@ fn gnu_case_ranges_are_compact_checked_intervals(){
     reject("int f(int x){switch(x){case 5 ... 1:break;}return 0;}","reversed case range");
     reject("int f(int x){switch(x){case 1 ... x:break;}return 0;}","integer constant expression");
 }
+
+
+#[test]
+fn enum_unsigned_64bit_boundaries() {
+    let items = check("enum U { A=18446744073709551614ULL, B }; enum U x=B;").unwrap();
+    let CheckedItem::Declaration(x) = &items[1] else { panic!("enum object expected") };
+    assert_eq!(x.ty, CType::Integer { rank: IntRank::Long, unsigned: true });
+    assert!(matches!(&x.initializer, Some(CheckedExpr {
+        kind: CheckedExprKind::EnumConstant(18446744073709551615), ..
+    })));
+    check("enum U { A=18446744073709551615ULL, B=A-1 }; enum U x=B;").unwrap();
+    reject("enum U { A=18446744073709551615ULL, B };", "enumerator value out of range");
+    reject("enum U { A=-1, B=18446744073709551615ULL };", "enum range has no compatible integer type");
+}
