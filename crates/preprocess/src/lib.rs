@@ -2,6 +2,7 @@
 //! Commands are invoked directly, never through a shell.
 pub mod driver_options;
 pub mod source_map;
+pub mod preprocessed_tokens;
 pub mod token_origins;
 pub mod diagnostic_render;
 #[cfg(feature = "internal-rcc")]
