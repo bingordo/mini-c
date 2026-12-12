@@ -3260,6 +3260,42 @@ mod tests {
             "expected xor eax,eax; jmp rdx with target after two GP arguments");
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn gcc_variadic_stack_aggregate_interop() {
+        use std::{fs, process::Command};
+        let dir = std::env::temp_dir().join(format!("mini-c-vararg-abi-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let object = compile_source(concat!(
+            "struct S {long x[3];}; ",
+            "int g(int (*f)(int,...)) {struct S s={{11,22,33}}; ",
+            "return f(1,2,3,4,5,6,s,77);}"
+        )).unwrap();
+        fs::write(dir.join("caller.o"), object).unwrap();
+        fs::write(dir.join("callee.c"), r#"
+#include <stdarg.h>
+struct S { long x[3]; };
+extern int g(int (*f)(int,...));
+static int check(int n, ...) {
+    va_list ap;
+    va_start(ap,n);
+    int ok = n == 1;
+    for (int i=2;i<=6;i++) if (va_arg(ap,int)!=i) ok=0;
+    struct S s=va_arg(ap,struct S);
+    int tail=va_arg(ap,int);
+    va_end(ap);
+    return !(ok && s.x[0]==11 && s.x[1]==22 && s.x[2]==33 && tail==77);
+}
+int main(void) { return g(check); }
+"#).unwrap();
+        let link = Command::new("gcc").current_dir(&dir)
+            .args(["caller.o", "callee.c", "-o", "check"]).output().unwrap();
+        assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+        let status = Command::new(dir.join("check")).status().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(status.success(), "GCC variadic callee returned {status}");
+    }
+
     #[test]
     fn c99_inline_external_definition_depends_on_all_file_declarations() {
         use object::{Object, ObjectSymbol};
