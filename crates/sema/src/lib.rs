@@ -57,7 +57,7 @@ pub enum CheckedExprKind {
     Literal(u64),
     /// Exact token retained until target-specific floating rounding is supported.
     FloatLiteral(String),
-    EnumConstant(i64),
+    EnumConstant(i128),
     /// Narrow C string including its trailing NUL; storage is emitted by the backend.
     StringLiteral(Vec<u8>),
     /// Typed, positional aggregate initializer values, in member order.
@@ -431,7 +431,7 @@ pub struct Symbol {
     pub linkage: Linkage,
     pub defined: bool,
     pub asm_label: Option<String>,
-    pub enum_value: Option<i64>,
+    pub enum_value: Option<i128>,
     /// C register object: the address of this object cannot be computed.
     pub is_register: bool,
     /// Unique backing name when source scope starts after an initializer.
@@ -707,14 +707,14 @@ impl Checker {
     }
 
     fn define_enumerator(
-        &mut self, name: &str, value: i64, span: Span,
+        &mut self, name: &str, value: i128, ty: CType, span: Span,
     ) -> Result<(), Diagnostic> {
         if self.locals.is_empty() {
-            self.declare_global(name, CType::int(), SymbolKind::Enumerator,
+            self.declare_global(name, ty, SymbolKind::Enumerator,
                 true, StorageClass::Default, span)?;
             self.globals.get_mut(name).expect("registered enumerator").enum_value = Some(value);
         } else {
-            self.define_local(name, CType::int(), SymbolKind::Enumerator,
+            self.define_local(name, ty, SymbolKind::Enumerator,
                 Linkage::None, false, span)?;
             self.locals.last_mut().expect("local scope")
                 .get_mut(name).expect("registered enumerator").enum_value = Some(value);
@@ -877,6 +877,8 @@ impl Checker {
                 let bits = self.target.bits(IntRank::Int);
                 let bound = 1i128 << (bits - 1);
                 let mut next = 0i128;
+                let mut min = i128::MAX;
+                let mut max = i128::MIN;
                 for (name, expr) in enumerators {
                     let value = if let Some(expr) = expr {
                         let typed = self.check_expr(expr, span)?.rvalue();
@@ -886,24 +888,29 @@ impl Checker {
                         const_eval::evaluate(&typed, self.target)
                             .map_err(|e| type_error(span, format!("enumerator requires an integer constant expression: {e}")))?
                     } else { next };
-                    if value < -bound || value >= bound {
-                        return Err(type_error(span, "enumerator value exceeds supported signed int range"));
-                    }
-                    let value = i64::try_from(value)
-                        .map_err(|_| type_error(span, "enumerator value out of range"))?;
-                    self.define_enumerator(name, value, span)?;
-                    next = i128::from(value) + 1;
+                    let ty = if (-bound..bound).contains(&value) {
+                        CType::int()
+                    } else {
+                        self.target.enum_integer(value, value)
+                            .ok_or_else(|| type_error(span, "enumerator value out of range"))?
+                    };
+                    min = min.min(value);
+                    max = max.max(value);
+                    next = value + 1;
+                    self.define_enumerator(name, value, ty, span)?;
                 }
+                let enum_ty = self.target.enum_integer(min, max)
+                    .ok_or_else(|| type_error(span, "enum range has no compatible integer type"))?;
                 if let Some(name) = tag {
                     self.tags.borrow_mut().last_mut().expect("tag scope")
                         .insert(name.clone(), TagEntry {
-                            kind, identity, complete: Some(CType::int()),
+                            kind, identity, complete: Some(enum_ty.clone()),
                         });
                 }
                 if tag.is_some() {
-                    self.tag_definitions.borrow_mut().insert(identity, CType::int());
+                    self.tag_definitions.borrow_mut().insert(identity, enum_ty.clone());
                 }
-                CType::int()
+                enum_ty
             }
             Type::TagRef(kind, name) => {
                 let reference = self.reference_tag(*kind, name, span)?;
@@ -4098,7 +4105,7 @@ impl Checker {
                 let category = match symbol.kind {
                     SymbolKind::Typedef => return Err(type_error(span, format!("typedef name '{name}' used as expression"))),
                     SymbolKind::Enumerator => return Ok(CheckedExpr::value(
-                        CType::int(), CheckedExprKind::EnumConstant(
+                        symbol.ty.clone(), CheckedExprKind::EnumConstant(
                             symbol.enum_value.expect("enumerator has a value")))),
                     SymbolKind::Function => Category::Function,
                     SymbolKind::Object => Category::LValue,

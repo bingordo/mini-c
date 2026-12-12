@@ -2083,7 +2083,7 @@ impl Lower<'_> {
                     _ => Err("unsupported extended floating-point literal ABI".into()),
                 }
             },
-            CheckedExprKind::EnumConstant(n) => Ok(b.ins().iconst(scalar_type(&expr.ty)?, *n)),
+            CheckedExprKind::EnumConstant(n) => Ok(b.ins().iconst(scalar_type(&expr.ty)?, *n as i64)),
             CheckedExprKind::StringLiteral(_) | CheckedExprKind::Member(..) |
             CheckedExprKind::BitFieldMember(..) => self.place(b, expr),
             CheckedExprKind::StaticCompoundLiteral { .. } =>

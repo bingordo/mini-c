@@ -601,6 +601,19 @@ impl Target {
         match rank { IntRank::Bool | IntRank::Char => 8, IntRank::Short => 16, IntRank::Int => self.int_bits, IntRank::Long => self.long_bits, IntRank::LongLong => 64 }
     }
 
+    /// Select the default GNU C enum representation from its complete range.
+    pub fn enum_integer(self, min: i128, max: i128) -> Option<CType> {
+        let unsigned = min >= 0;
+        for rank in [IntRank::Int, IntRank::Long, IntRank::LongLong] {
+            let bits = self.bits(rank);
+            let bound = 1i128 << (if unsigned { bits } else { bits - 1 });
+            if max < bound && (unsigned || min >= -bound) {
+                return Some(CType::Integer { rank, unsigned });
+            }
+        }
+        None
+    }
+
     pub fn promote(self, ty: &CType) -> CType {
         match ty.unqualified() {
             CType::Integer { rank: IntRank::Bool | IntRank::Char, .. } => CType::int(),
