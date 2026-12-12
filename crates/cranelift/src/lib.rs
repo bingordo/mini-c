@@ -306,12 +306,10 @@ fn static_relocation_source(expr: &CheckedExpr) -> Option<RelocationSource> {
 /// are rejected explicitly. Relocations remain separate from raw bytes.
 type StaticAggregate = (Vec<u8>, Vec<(u32, RelocationSource)>);
 
-fn static_fp_literal_bytes(ty: &CType, init: &CheckedExpr) -> Result<Option<Vec<u8>>> {
-    let CheckedExprKind::FloatLiteral(text) = &init.kind else { return Ok(None); };
-    if ty.unqualified() != init.ty.unqualified() { return Ok(None); }
+fn static_fp_initializer_bytes(ty: &CType, init: &CheckedExpr) -> Result<Option<Vec<u8>>> {
     match ty.unqualified() {
-        CType::Floating(FloatRank::Float) => Ok(Some(mini_c_sema::float_literal::binary32_bits(text)?.to_le_bytes().to_vec())),
-        CType::Floating(FloatRank::Double) => Ok(Some(mini_c_sema::float_literal::binary64_bits(text)?.to_le_bytes().to_vec())),
+        CType::Floating(FloatRank::Float) => Ok(Some((mini_c_sema::const_eval::evaluate_float(init, Target::default())? as f32).to_le_bytes().to_vec())),
+        CType::Floating(FloatRank::Double) => Ok(Some(mini_c_sema::const_eval::evaluate_float(init, Target::default())?.to_le_bytes().to_vec())),
         _ => Ok(None),
     }
 }
@@ -437,7 +435,7 @@ fn static_initializer_bytes(
             _ => {
                 if let Some(string) = char_array_initializer_bytes(ty, init)? {
                     out[offset..end].copy_from_slice(&string);
-                } else if let Some(bytes) = static_fp_literal_bytes(ty, init)? {
+                } else if let Some(bytes) = static_fp_initializer_bytes(ty, init)? {
                     out[offset..end].copy_from_slice(&bytes);
                 } else if ty.is_integer() {
                     let value = mini_c_sema::const_eval::evaluate(init, Target::default())
@@ -645,7 +643,7 @@ impl Compiler {
         let initialized = if let Some(init) = &decl.initializer {
             if let Some(bytes) = char_array_initializer_bytes(&decl.ty, init)? {
                 Some(bytes)
-            } else if let Some(bytes) = static_fp_literal_bytes(&decl.ty, init)? {
+            } else if let Some(bytes) = static_fp_initializer_bytes(&decl.ty, init)? {
                 Some(bytes)
             } else if let Some((bytes, relocations)) =
                 static_initializer_bytes(&decl.ty, init)?
@@ -3614,6 +3612,7 @@ int main(void) { return g(); }
 
     #[test]
     fn emits_static_fp_literals() {
+        compile_source("static float f=-1.5f+2.0f; static double d=3*2.5; struct S {double x;}; static struct S s={1.0/2.0}; int g(void){return f==0.5f && d==7.5 && s.x==0.5;}").unwrap();
         for source in [
             "float x = 1.25f; double y = 2.5; int main(void) { return x != 1.25f || y != 2.5; }",
             "struct S { float x; double y; }; struct S s = {1.25f, 2.5}; int main(void) { return s.x != 1.25f || s.y != 2.5; }",
