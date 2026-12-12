@@ -5517,3 +5517,10 @@ fn enum_unsigned_64bit_boundaries() {
     reject("enum U { A=18446744073709551615ULL, B };", "enumerator value out of range");
     reject("enum U { A=-1, B=18446744073709551615ULL };", "enum range has no compatible integer type");
 }
+
+#[test]
+fn gnu_increased_member_alignment_preserves_member_type_and_layout() {
+    check("struct A { unsigned char a __attribute__((aligned(8))); }; typedef char s[sizeof(struct A)==8?1:-1]; typedef char a[_Alignof(struct A)==8?1:-1];").unwrap();
+    check("struct B { _Bool a; signed char b __attribute__((aligned(8))); }; typedef char s[sizeof(struct B)==16?1:-1]; typedef char a[_Alignof(struct B)==8?1:-1];").unwrap();
+    check("union U { char c __attribute__((aligned(8))); }; typedef char s[sizeof(union U)==8?1:-1];").unwrap();
+}

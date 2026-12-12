@@ -400,6 +400,13 @@ pub fn layout_struct(
 pub fn layout_struct_with_bits(
     tag: Option<String>, fields: Vec<(String, CType, Option<u8>)>, target: Target,
 ) -> Result<CType, &'static str> {
+    layout_struct_with_alignment(tag,
+        fields.into_iter().map(|(name, ty, bits)| (name, ty, bits, 1)).collect(), target)
+}
+
+pub fn layout_struct_with_alignment(
+    tag: Option<String>, fields: Vec<(String, CType, Option<u8>, u64)>, target: Target,
+) -> Result<CType, &'static str> {
     if fields.is_empty() { return Err("empty structures are unsupported"); }
     let mut size = 0u64;
     let mut align = 1u64;
@@ -407,7 +414,7 @@ pub fn layout_struct_with_bits(
     let mut members = Vec::with_capacity(fields.len());
     let mut seen = std::collections::HashSet::new();
     let field_count = fields.len();
-    for (index, (name, ty, bit_width)) in fields.into_iter().enumerate() {
+    for (index, (name, ty, bit_width, minimum)) in fields.into_iter().enumerate() {
         let unnamed = name.is_empty();
         if unnamed && bit_width.is_none() {
             return Err("unnamed aggregate member requires a bit-field width");
@@ -425,7 +432,7 @@ pub fn layout_struct_with_bits(
             {
                 return Err("invalid flexible array member");
             }
-            let field_align = element.align_bytes(target).ok_or("incomplete flexible array element")?;
+            let field_align = element.align_bytes(target).ok_or("incomplete flexible array element")?.max(minimum);
             align = align.max(field_align);
             let offset = align_up(size, field_align).ok_or("structure member layout overflow")?;
             size = offset;
@@ -433,7 +440,7 @@ pub fn layout_struct_with_bits(
             continue;
         }
         let field_size = ty.size_bytes(target).ok_or("structure member has incomplete type")?;
-        let field_align = ty.align_bytes(target).ok_or("structure member has incomplete type")?;
+        let field_align = ty.align_bytes(target).ok_or("structure member has incomplete type")?.max(minimum);
         if !ty.is_object() {
             return Err("structure member must have a complete object type");
         }
@@ -516,12 +523,19 @@ pub fn layout_union(
 pub fn layout_union_with_bits(
     tag: Option<String>, fields: Vec<(String, CType, Option<u8>)>, target: Target,
 ) -> Result<CType, &'static str> {
+    layout_union_with_alignment(tag,
+        fields.into_iter().map(|(name, ty, bits)| (name, ty, bits, 1)).collect(), target)
+}
+
+pub fn layout_union_with_alignment(
+    tag: Option<String>, fields: Vec<(String, CType, Option<u8>, u64)>, target: Target,
+) -> Result<CType, &'static str> {
     if fields.is_empty() { return Err("empty unions are unsupported"); }
     let mut size = 0u64;
     let mut align = 1u64;
     let mut members = Vec::with_capacity(fields.len());
     let mut seen = std::collections::HashSet::new();
-    for (name, ty, bit_width) in fields {
+    for (name, ty, bit_width, minimum) in fields {
         let unnamed = name.is_empty();
         if unnamed && bit_width.is_none() {
             return Err("unnamed aggregate member requires a bit-field width");
@@ -530,7 +544,7 @@ pub fn layout_union_with_bits(
             return Err("duplicate union member");
         }
         let field_size = ty.size_bytes(target).ok_or("union member has incomplete type")?;
-        let field_align = ty.align_bytes(target).ok_or("union member has incomplete type")?;
+        let field_align = ty.align_bytes(target).ok_or("union member has incomplete type")?.max(minimum);
         if !ty.is_object() {
             return Err("union member must have a complete object type");
         }
