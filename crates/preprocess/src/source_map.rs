@@ -59,7 +59,7 @@ impl SourceMap {
 
 /// Recognizes both '# 42 "file" flags' and '#line 42 "file"' directives.
 /// Other directives remain ordinary lines; filenames may contain spaces.
-fn parse_marker(segment: &str) -> Option<(usize, String)> {
+pub(crate) fn parse_marker(segment: &str) -> Option<(usize, String)> {
     let mut s = segment.trim_start().strip_prefix('#')?.trim_start();
     if let Some(rest) = s.strip_prefix("line") {
         if !rest.starts_with(char::is_whitespace) {
