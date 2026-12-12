@@ -2552,10 +2552,10 @@ impl Lower<'_> {
                     let mut sse_count = 0u8;
                     let mut gp_count = 0u8;
                     let mut stack_slots = 0i32;
-                    let mut has_stack_aggregate = false;
                     for param in &sig.params {
-                        if matches!(param.purpose, ir::ArgumentPurpose::StructArgument(_)) {
-                            has_stack_aggregate = true;
+                        if let ir::ArgumentPurpose::StructArgument(size) = param.purpose {
+                            let slots = i32::try_from(size / 8).map_err(|_| "too many SysV stack arguments")?;
+                            stack_slots = stack_slots.checked_add(slots).ok_or("too many SysV stack arguments")?;
                             continue;
                         }
                         let ty = param.value_type;
@@ -2581,9 +2581,6 @@ impl Lower<'_> {
                         values.push(address);
                         if gp_count < 6 { SysvThunkTarget::IndirectRegister(gp_count) }
                         else {
-                            if has_stack_aggregate {
-                                return Err("indirect variadic call with stack aggregate and spilled target pointer is unsupported".into());
-                            }
                             SysvThunkTarget::IndirectStack(stack_slots.checked_mul(8)
                                 .and_then(|n| n.checked_add(8)).ok_or("too many SysV stack arguments")?)
                         }
@@ -3263,6 +3260,42 @@ mod tests {
             "expected xor eax,eax; jmp rdx with target after two GP arguments");
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn gcc_variadic_stack_aggregate_interop() {
+        use std::{fs, process::Command};
+        let dir = std::env::temp_dir().join(format!("mini-c-vararg-abi-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let object = compile_source(concat!(
+            "struct S {long x[3];}; ",
+            "int g(int (*f)(int,...)) {struct S s={{11,22,33}}; ",
+            "return f(1,2,3,4,5,6,s,77);}"
+        )).unwrap();
+        fs::write(dir.join("caller.o"), object).unwrap();
+        fs::write(dir.join("callee.c"), r#"
+#include <stdarg.h>
+struct S { long x[3]; };
+extern int g(int (*f)(int,...));
+static int check(int n, ...) {
+    va_list ap;
+    va_start(ap,n);
+    int ok = n == 1;
+    for (int i=2;i<=6;i++) if (va_arg(ap,int)!=i) ok=0;
+    struct S s=va_arg(ap,struct S);
+    int tail=va_arg(ap,int);
+    va_end(ap);
+    return !(ok && s.x[0]==11 && s.x[1]==22 && s.x[2]==33 && tail==77);
+}
+int main(void) { return g(check); }
+"#).unwrap();
+        let link = Command::new("gcc").current_dir(&dir)
+            .args(["caller.o", "callee.c", "-o", "check"]).output().unwrap();
+        assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+        let status = Command::new(dir.join("check")).status().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(status.success(), "GCC variadic callee returned {status}");
+    }
+
     #[test]
     fn c99_inline_external_definition_depends_on_all_file_declarations() {
         use object::{Object, ObjectSymbol};
@@ -3335,6 +3368,8 @@ mod tests {
 
     #[test]
     fn scalar_and_aggregate_variadic_calls_supported() {
+        compile_source("struct S {long x[3];}; int g(int (*f)(int,...)) {struct S s={{1,2,3}}; return f(1,2,3,4,5,6,s,7);}")
+            .unwrap_or_else(|e| panic!("{e}"));
         assert!(compile_source(
             "extern int printf(const char *, ...); int main(void) { return printf(\"%s\", \"hi\"); }"
         ).is_ok());
