@@ -44,6 +44,8 @@ pub struct TokenOrigin {
     pub source_end: usize,
     pub file: Arc<str>,
     pub line: usize,
+    /// Indexed physical column of the original token, in source-map units.
+    pub column: usize,
     pub expansion: Option<Arc<MacroOrigin>>,
 }
 
@@ -79,11 +81,12 @@ mod tests {
         let mut origins = TokenOrigins::default();
         origins.push(TokenOrigin {
             output_start: 100, output_end: 103, source: "first\n\tbad;\n".into(),
-            source_start: 7, source_end: 10, file: "virtual.c".into(), line: 42, expansion: None,
+            source_start: 7, source_end: 10, file: "virtual.c".into(), line: 42, column: 2, expansion: None,
         });
         let origin = origins.lookup(100).unwrap();
         assert_eq!(origin.excerpt(100, 103), Some(("\tbad;", 2, 5)));
         assert_eq!(origin.line, 42);
+        assert_eq!(origin.column, 2);
         assert!(origins.lookup(103).is_none());
     }
 }

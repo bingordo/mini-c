@@ -44,3 +44,10 @@ fn long_left_associative_expressions_hit_a_diagnostic_not_a_stack_overflow() {
     let error = check(&format!("int value = {expression};")).unwrap_err();
     assert!(error.contains("recursion limit"), "{error}");
 }
+
+#[test]
+fn medium_left_associative_expression_is_checked_without_stack_overflow() {
+    let mut expression = String::from("1");
+    for _ in 0..255 { expression.push_str("+1"); }
+    check(&format!("int f(void) {{ return {expression}; }}")).unwrap();
+}
