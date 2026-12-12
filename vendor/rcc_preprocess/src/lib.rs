@@ -240,10 +240,9 @@ impl<'a> Preprocessor<'a> {
     /// Macro expansion, input scanning, and output tokens are still metered
     /// with finite independent ceilings.
     pub fn enable_large_streaming_inputs(&mut self) {
-        const SOURCE_BYTES: usize = 128 * 1024 * 1024;
         const TOKENS: usize = 32_000_000;
         const EXPANSION_STEPS: usize = 64_000_000;
-        self.source_byte_limit = SOURCE_BYTES;
+        self.source_byte_limit = usize::MAX;
         self.input_token_limit = TOKENS;
         self.output_token_limit = TOKENS;
         self.expansion_step_limit = EXPANSION_STEPS;
@@ -1011,7 +1010,25 @@ impl<'a> Preprocessor<'a> {
             self.install_static_predefined("_LP64", "1");
         }
 
-        match target.arch {
+        // These preprocessing-only triples carry the selected RV64 ISA.
+        // The placeholder Arch is not a native code-generation target.
+        let rv64 = target.triple.as_str().split('-').next().unwrap_or("");
+        if matches!(rv64, "rv64i" | "rv64izmmul" | "rv64im") {
+            self.install_static_predefined("__riscv", "1");
+            self.install_static_predefined("__riscv_xlen", "64");
+            self.install_static_predefined("__riscv_float_abi_soft", "1");
+            self.install_static_predefined("__riscv_i", "2001000");
+            if rv64 != "rv64i" {
+                self.install_static_predefined("__riscv_mul", "1");
+            }
+            if rv64 == "rv64im" {
+                self.install_static_predefined("__riscv_m", "2000000");
+                self.install_static_predefined("__riscv_div", "1");
+                self.install_static_predefined("__riscv_muldiv", "1");
+            } else if rv64 == "rv64izmmul" {
+                self.install_static_predefined("__riscv_zmmul", "1000000");
+            }
+        } else { match target.arch {
             Arch::X86_64 => {
                 self.install_static_predefined("__x86_64__", "1");
                 self.install_static_predefined("__amd64__", "1");
@@ -1022,6 +1039,8 @@ impl<'a> Preprocessor<'a> {
             Arch::I386 => {
                 self.install_static_predefined("__i386__", "1");
             }
+        }
+
         }
 
         match target.os {

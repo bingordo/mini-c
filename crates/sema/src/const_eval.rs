@@ -157,7 +157,7 @@ pub fn evaluate(expr: &CheckedExpr, target: Target) -> Result<i128, &'static str
     match &expr.kind {
         CheckedExprKind::Literal(value) => Ok(i128::from(*value)),
         CheckedExprKind::FloatLiteral(_) => Err("not an integer constant expression"),
-        CheckedExprKind::EnumConstant(value) => Ok(i128::from(*value)),
+        CheckedExprKind::EnumConstant(value) => Ok(*value),
         CheckedExprKind::BuiltinBitCount(kind,inner) => {
             use crate::builtins::BitCountKind::*;
             let v=evaluate(inner,target)?;

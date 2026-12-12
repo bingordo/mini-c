@@ -10,18 +10,12 @@ use rcc_lexer::PpTokenKind;
 use rcc_session::Session;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
-use std::io::Read;
 use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 
 const TOKENS_PER_BATCH: usize = 128;
 const CHANNEL_BATCHES: usize = 2;
-
-// The normal batch adapter has no fixed source-byte cap. The opt-in
-// streaming bootstrap keeps these finite source/output ceilings.
-const MAX_STREAM_SOURCE_BYTES: usize = 128 * 1024 * 1024;
-const MAX_STREAM_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
 
 /// An expanded token with a stable owned spelling and its logical origin.
 /// Source-map buffers can be released without invalidating this token.
@@ -37,6 +31,7 @@ pub struct OwnedPpToken {
 
 enum Message {
     Tokens(Vec<OwnedPpToken>),
+    Diagnostic(rcc_preprocess::DiagnosticPragmaEvent),
     Error(String),
     Complete,
 }
@@ -51,12 +46,21 @@ pub struct TokenStream {
     pending: VecDeque<OwnedPpToken>,
     worker: Option<JoinHandle<()>>,
     finished: bool,
+    diagnostic_events: Vec<rcc_preprocess::DiagnosticPragmaEvent>,
+}
+
+impl TokenStream {
+    /// Take events preceding the most recently delivered token (or EOF).
+    pub(crate) fn take_diagnostic_events(&mut self) -> Vec<rcc_preprocess::DiagnosticPragmaEvent> {
+        std::mem::take(&mut self.diagnostic_events)
+    }
 }
 
 impl Iterator for TokenStream {
     type Item = Result<OwnedPpToken, String>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        self.diagnostic_events.clear();
         loop {
             if let Some(token) = self.pending.pop_front() {
                 return Some(Ok(token));
@@ -74,6 +78,7 @@ impl Iterator for TokenStream {
             };
             match message {
                 Message::Tokens(tokens) => self.pending = tokens.into(),
+                Message::Diagnostic(event) => self.diagnostic_events.push(event),
                 Message::Error(message) => {
                     self.finished = true;
                     self.receiver.take();
@@ -123,6 +128,7 @@ pub fn start(path: &Path, args: &[OsString]) -> Result<TokenStream, String> {
         pending: VecDeque::new(),
         worker: Some(worker),
         finished: false,
+        diagnostic_events: Vec::new(),
     })
 }
 
@@ -132,31 +138,9 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
     let opts = options_from_args(args)?;
     let (mut session, captured) = Session::for_test();
     session.opts = opts;
-    // Maintain the current root/source budgets. Streaming output tokens
-    // alone does not make the underlying source map a streaming reader.
-    let mut root_bytes = Vec::new();
-    let file = std::fs::File::open(path)
+    // SourceMap still owns the root text; do not impose an artificial byte cap.
+    let root_bytes = std::fs::read(path)
         .map_err(|e| format!("cannot read C source {}: {e}", path.display()))?;
-    // Fail fast on oversized ordinary disk files without reading 128 MiB.
-    // The bounded read below remains necessary if the file grows while read.
-    if file.metadata().map_err(|e| format!(
-        "cannot stat C source {}: {e}", path.display()
-    ))?.len() > MAX_STREAM_SOURCE_BYTES as u64 {
-        return Err(format!(
-            "preprocessing source byte limit exceeded ({} bytes) for {}",
-            MAX_STREAM_SOURCE_BYTES, path.display()
-        ));
-    }
-    file
-        .take((MAX_STREAM_SOURCE_BYTES + 1) as u64)
-        .read_to_end(&mut root_bytes)
-        .map_err(|e| format!("cannot read C source {}: {e}", path.display()))?;
-    if root_bytes.len() > MAX_STREAM_SOURCE_BYTES {
-        return Err(format!(
-            "preprocessing source byte limit exceeded ({} bytes) for {}",
-            MAX_STREAM_SOURCE_BYTES, path.display()
-        ));
-    }
     let source = String::from_utf8(root_bytes)
         .map_err(|e| format!("cannot decode C source {}: {e}", path.display()))?;
     let root = session.source_map.write()
@@ -166,9 +150,9 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
     let mut pp = rcc_preprocess::Preprocessor::new(&mut session);
     pp.enable_large_streaming_inputs();
     pp.enable_expansion_traces();
+    pp.enable_diagnostic_events();
     let mut by_file: HashMap<u32, Arc<str>> = HashMap::new();
     let mut buffered = Vec::with_capacity(TOKENS_PER_BATCH);
-    let mut emitted_bytes = 0usize;
     let mut output_error = None;
     let mut disconnected = false;
 
@@ -186,7 +170,21 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
             }
         };
         let mut frame_cache = HashMap::new();
+        let mut events = context.diagnostic_events().iter().peekable();
+        // Flush preceding tokens before each event; channel order is source order.
+        let send_event = |buffered: &mut Vec<OwnedPpToken>, event: &rcc_preprocess::DiagnosticPragmaEvent| {
+            (buffered.is_empty() || sender.send(Message::Tokens(std::mem::take(buffered))).is_ok())
+                && sender.send(Message::Diagnostic(event.clone())).is_ok()
+        };
         for (index, token) in chunk.into_iter().enumerate() {
+            while events.peek().is_some_and(|(position, _)| *position == index) {
+                let (_, event) = events.next().expect("peeked event");
+                if !send_event(&mut buffered, event) {
+                    disconnected = true;
+                    context.request_cancel();
+                    return;
+                }
+            }
             if matches!(token.kind,
                 PpTokenKind::Whitespace | PpTokenKind::Newline | PpTokenKind::Eof)
             {
@@ -200,15 +198,6 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
                 context.request_cancel();
                 break;
             };
-            emitted_bytes = emitted_bytes.saturating_add(spelling.len().saturating_add(1));
-            if emitted_bytes > MAX_STREAM_OUTPUT_BYTES {
-                output_error = Some(format!(
-                    "internal preprocessor output exceeded {} MiB limit",
-                    MAX_STREAM_OUTPUT_BYTES / (1024 * 1024),
-                ));
-                context.request_cancel();
-                break;
-            }
             let logical_file = context.line_overrides.effective_file(
                 &map, token.span.file, token.span.lo,
             );
@@ -233,6 +222,15 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
                 disconnected = true;
                 context.request_cancel();
                 break;
+            }
+        }
+        if !disconnected && output_error.is_none() {
+            for (_, event) in events {
+                if !send_event(&mut buffered, event) {
+                    disconnected = true;
+                    context.request_cancel();
+                    return;
+                }
             }
         }
         // Directive boundaries and macro-free chunks are useful natural
@@ -315,19 +313,6 @@ mod tests {
     }
 
     #[test]
-    fn streaming_rejects_oversize_root_without_reading_it() {
-        let dir = directory();
-        let root = dir.join("too_large.c");
-        let file = std::fs::File::create(&root).unwrap();
-        file.set_len((MAX_STREAM_SOURCE_BYTES + 1) as u64).unwrap();
-        let error = start(&root, &[OsString::from("-E"), OsString::from("-nostdinc")])
-            .unwrap()
-            .next().unwrap().unwrap_err();
-        assert!(error.contains("source byte limit exceeded"), "{error}");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn bounded_stream_expands_nested_macro_and_includes() {
         let dir = directory();
         let root = dir.join("main.c");
@@ -368,6 +353,7 @@ mod tests {
             pending: VecDeque::new(),
             worker: None,
             finished: false,
+        diagnostic_events: Vec::new(),
         };
         let error = stream.next().unwrap().unwrap_err();
         assert!(error.contains("before completion"), "{error}");
