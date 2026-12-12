@@ -426,6 +426,8 @@ pub enum SymbolKind { Object, Function, Typedef, Enumerator }
 
 #[derive(Debug, Clone)]
 pub struct Symbol {
+    // Only set on local placeholders in diagnostic-only recovery.
+    recovery_invalid: bool,
     pub ty: CType,
     pub kind: SymbolKind,
     pub linkage: Linkage,
@@ -506,6 +508,10 @@ pub struct Checker {
     // successful nested declarations without losing earlier symbol values.
     statement_undo: Vec<HashMap<String, Option<Symbol>>>,
     recovery_errors: Option<Vec<Diagnostic>>,
+    recovery_damaged_item: bool,
+    recovery_dependency: Cell<bool>,
+    recovery_item_invalid: bool,
+    recovery_invalid_globals: HashMap<String, Symbol>,
     recovery_limit: usize,
     warning_policy: WarningPolicy,
     // Suppress runtime operator warnings while checking definitely unevaluated operands.
@@ -518,7 +524,8 @@ pub struct Checker {
 impl Checker {
     pub fn new(target: Target) -> Result<Self, Diagnostic> {
         Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), globals: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, expr_depth: 0, stmt_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, statement_undo: Vec::new(),
-            recovery_errors: None, recovery_limit: 0,
+            recovery_errors: None, recovery_damaged_item: false, recovery_dependency: Cell::new(false), recovery_item_invalid: false,
+             recovery_invalid_globals: HashMap::new(), recovery_limit: 0,
             warning_policy: WarningPolicy::default(), suppress_operator_warnings: false, emitted_warnings: Vec::new(),
             conversion_warnings: RefCell::new(Vec::new()),
             warning_scopes: RefCell::new(Vec::new()) })
@@ -584,6 +591,41 @@ impl Checker {
     fn lookup(&self, name: &str) -> Option<&Symbol> {
         self.locals.iter().rev().find_map(|scope| scope.get(name))
             .or_else(|| self.globals.get(name))
+            .or_else(|| if self.recovery_errors.is_some() {
+                self.recovery_invalid_globals.get(name)
+            } else { None })
+    }
+
+    // Invalid bindings shadow outer valid names, but must never provide a
+    // type to the ordinary semantic checker or reach a checked expression.
+    fn check_recovery_binding(&self, symbol: &Symbol, span: Span) -> Result<(), Diagnostic> {
+        if symbol.recovery_invalid {
+            debug_assert!(self.recovery_errors.is_some());
+            self.recovery_dependency.set(true);
+            return Err(type_error(span, "dependent on an invalid declaration"));
+        }
+        Ok(())
+    }
+
+    fn invalid_recovery_symbol(kind: SymbolKind) -> Symbol {
+        Symbol {
+            recovery_invalid: true, ty: CType::Void, kind,
+            linkage: Linkage::None, defined: false, asm_label: None,
+            enum_value: None, is_register: false, local_name: None,
+            is_thread_local: false, old_style_signature: None,
+            non_inline_or_extern: false, inline_declaration: None,
+        }
+    }
+
+    fn remember_invalid_local(&mut self, statement: &Stmt) {
+        let (decl, kind) = match statement {
+            Stmt::Decl(decl) => (decl, SymbolKind::Object),
+            Stmt::Typedef(decl) => (decl, SymbolKind::Typedef),
+            _ => return,
+        };
+        // A rejected redeclaration must not replace a valid existing binding.
+        self.locals.last_mut().expect("recovery local scope")
+            .entry(decl.name.clone()).or_insert_with(|| Self::invalid_recovery_symbol(kind));
     }
 
     fn pop_tag_scope(&self) {
@@ -849,6 +891,7 @@ impl Checker {
             },
             Type::Alias(name) => {
                 let symbol = self.lookup(name).ok_or_else(|| Diagnostic::coded(span, DiagnosticCode::SemanticUnknownTypedef, format!("unknown typedef '{name}'")))?;
+                self.check_recovery_binding(symbol, span)?;
                 if symbol.kind != SymbolKind::Typedef {
                     return Err(type_error(span, format!("'{name}' does not name a type")));
                 }
@@ -1062,6 +1105,7 @@ impl Checker {
         // atomic stores are observable; only linked aliases are exempt.
         let warning_exempt = linkage != Linkage::None;
         self.locals.last_mut().expect("local scope").insert(name.to_owned(), Symbol {
+                recovery_invalid: false,
             ty, kind, linkage, defined: true, asm_label: None, enum_value: None, is_register, is_thread_local: false, local_name: None, old_style_signature: None, non_inline_or_extern: false, inline_declaration: None,
         });
         if kind == SymbolKind::Object {
@@ -1126,6 +1170,7 @@ impl Checker {
             prior.defined |= defining;
         } else {
             self.globals.insert(name.to_owned(), Symbol {
+                recovery_invalid: false,
                 ty, kind, linkage: requested, defined: defining, asm_label: None, enum_value: None, is_register: false, is_thread_local, local_name: None, old_style_signature: None, non_inline_or_extern: false, inline_declaration: None,
             });
         }
@@ -1148,7 +1193,13 @@ impl Checker {
     pub fn check_item_diagnostics(
         &mut self, item: ExternalItem, max_errors: usize
     ) -> Vec<Diagnostic> {
-        if max_errors == 0 { return Vec::new(); }
+        self.check_item_diagnostics_impl(item, max_errors, false).1
+    }
+
+    fn check_item_diagnostics_impl(
+        &mut self, item: ExternalItem, max_errors: usize, damaged: bool,
+    ) -> (bool, Vec<Diagnostic>) {
+        if max_errors == 0 { return (false, Vec::new()); }
         assert!(self.rollback_log.is_none() && self.recovery_errors.is_none(),
             "nested semantic diagnostic recovery is unsupported");
         let saved_tags = self.tags.borrow().clone();
@@ -1156,21 +1207,40 @@ impl Checker {
         self.rollback_log = Some(HashMap::new());
         self.recovery_errors = Some(Vec::new());
         self.recovery_limit = max_errors;
+        self.recovery_damaged_item = damaged;
+        self.recovery_item_invalid = false;
+        let binding = match &item {
+            ExternalItem::Declaration(decl) => Some((decl.name.clone(), SymbolKind::Object)),
+            ExternalItem::Typedef(decl) => Some((decl.name.clone(), SymbolKind::Typedef)),
+            ExternalItem::Function(func) => Some((func.name.clone(), SymbolKind::Function)),
+            ExternalItem::Tag(_) => None,
+        };
         let result = self.check_item(item);
+        self.recovery_damaged_item = false;
+        let dependent = self.recovery_dependency.replace(false);
+        let invalid = std::mem::take(&mut self.recovery_item_invalid);
         let mut errors = self.recovery_errors.take().expect("diagnostic collection");
         if let Err(error) = result {
-            if errors.len() < max_errors { errors.push(error); }
+            if !dependent && errors.len() < max_errors { errors.push(error); }
         }
         let changed = self.rollback_log.take().expect("symbol transaction");
-        if !errors.is_empty() {
+        let accepted = !(damaged || dependent || invalid || !errors.is_empty());
+        if !accepted {
             self.restore_symbols(changed);
+            if let Some((name, kind)) = binding {
+                if !self.globals.contains_key(&name) {
+                    self.recovery_invalid_globals.insert(name, Self::invalid_recovery_symbol(kind));
+                }
+            }
             *self.tags.borrow_mut() = saved_tags;
             *self.tag_definitions.borrow_mut() = saved_definitions;
+        } else if let Some((name, _)) = binding {
+            self.recovery_invalid_globals.remove(&name);
         }
         debug_assert!(self.statement_undo.is_empty());
         self.statement_undo.clear();
         self.recovery_limit = 0;
-        errors
+        (accepted, errors)
     }
 
     /// Check an external item transactionally, rolling back only the globals
@@ -1850,6 +1920,7 @@ impl Checker {
                 }
                 if !param.name.is_empty() {
                     let prior=self.locals.last_mut().expect("parameter scope").insert(param.name.clone(),Symbol {
+                recovery_invalid: false,
                         ty:ty.clone(),kind:SymbolKind::Object,linkage:Linkage::None,defined:true,
                         asm_label:None,enum_value:None,is_register:param.storage==StorageClass::Register,
                         is_thread_local:false,local_name:None,old_style_signature:None,non_inline_or_extern:false,inline_declaration:None,
@@ -1951,6 +2022,7 @@ impl Checker {
             CType::Integer {rank: IntRank::Char, unsigned: !self.target.char_is_signed }
                 .with_const()), Some(name_size));
         self.locals.last_mut().expect("function scope").insert("__func__".into(), Symbol {
+                recovery_invalid: false,
             ty: name_type, kind: SymbolKind::Object, linkage: Linkage::None,
             defined: true, asm_label: Some(implicit_function_name_symbol(&func.name)),
             enum_value: None, is_register: false, is_thread_local: false, local_name: None, old_style_signature: None, non_inline_or_extern: false, inline_declaration: None,
@@ -2027,8 +2099,15 @@ impl Checker {
             let loop_depth = self.loop_depth;
             let switches = self.switches.clone();
             let vm_scopes = self.vm_scopes.clone();
+            // A rejected statement must not publish speculative warnings or
+            // leave warning bindings for declarations that were rolled back.
+            let warning_snapshot = self.warning_scopes.borrow().clone();
+            let warning_count = self.emitted_warnings.len();
+            let conversion_count = self.conversion_warnings.borrow().len();
             self.statement_undo.push(HashMap::new());
+            let outer_dependency = self.recovery_dependency.replace(false);
             let result = self.check_stmt(statement, span);
+            let dependent = self.recovery_dependency.replace(outer_dependency);
             let changed = self.statement_undo.pop().expect("statement transaction");
             match result {
                 Ok(stmt) => checked.push(stmt),
@@ -2039,8 +2118,15 @@ impl Checker {
                     self.loop_depth = loop_depth;
                     self.switches = switches;
                     self.vm_scopes = vm_scopes;
+                    *self.warning_scopes.get_mut() = warning_snapshot;
+                    self.emitted_warnings.truncate(warning_count);
+                    self.conversion_warnings.get_mut().truncate(conversion_count);
                     self.restore_symbols(changed);
-                    self.recovery_errors.as_mut().expect("diagnostic collection").push(error);
+                    self.remember_invalid_local(statement);
+                    self.recovery_item_invalid = true;
+                    if !dependent {
+                        self.recovery_errors.as_mut().expect("diagnostic collection").push(error);
+                    }
                 }
             }
         }
@@ -2763,6 +2849,7 @@ impl Checker {
             Type::Alias(name) => {
                 let symbol = self.lookup(name).ok_or_else(||
                     type_error(span, format!("unknown cast typedef '{name}'")))?;
+                self.check_recovery_binding(symbol, span)?;
                 if symbol.kind != SymbolKind::Typedef {
                     return Err(type_error(span, format!("'{name}' does not name a type")));
                 }
@@ -3386,6 +3473,7 @@ impl Checker {
             Type::Alias(name) => {
                 let symbol = self.lookup(name).ok_or_else(|| type_error(span,
                     format!("unknown typedef '{name}' in sizeof")))?;
+                self.check_recovery_binding(symbol, span)?;
                 if symbol.kind != SymbolKind::Typedef {
                     return Err(type_error(span, "sizeof type-name requires a typedef"));
                 }
@@ -4095,6 +4183,7 @@ impl Checker {
             }
             Expr::Name(name) => {
                 let symbol = self.lookup(name).ok_or_else(|| Diagnostic::coded(span, DiagnosticCode::SemanticUndeclaredIdentifier, format!("undeclared identifier '{name}'")))?;
+                self.check_recovery_binding(symbol, span)?;
                 let category = match symbol.kind {
                     SymbolKind::Typedef => return Err(type_error(span, format!("typedef name '{name}' used as expression"))),
                     SymbolKind::Enumerator => return Ok(CheckedExpr::value(
@@ -4800,8 +4889,8 @@ pub fn diagnose_stream_recovering(
     checker: &mut Checker,
     max_errors: usize,
 ) -> Vec<Diagnostic> {
-    let mut errors = parser.for_each_item_collecting(max_errors, |item, remaining| {
-        checker.check_item_diagnostics(item, remaining)
+    let mut errors = parser.for_each_item_diagnosing(max_errors, |item, remaining, damaged| {
+        checker.check_item_diagnostics_impl(item, remaining, damaged)
     });
     if errors.is_empty() && max_errors > 0 {
         if let Err(error) = checker.finish_translation_unit() { errors.push(error); }

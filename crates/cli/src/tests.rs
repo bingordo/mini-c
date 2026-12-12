@@ -190,7 +190,7 @@
             vec!["check", "-D", "file.c"],
             vec!["check", "--cpp=", "file.c"],
             vec!["check", "--cpp-arg=", "file.c"],
-            vec!["check", "--max-errors=0", "file.c"],
+            vec!["check", "--max-errors=-1", "file.c"],
             vec!["check", "--unknown", "file.c"],
             vec!["check", "--cpp=none"],
         ] {
@@ -320,6 +320,23 @@
     }
 
     #[test]
+    fn recovery_accepts_warning_policy_and_preserves_error_status() {
+        let path = std::env::temp_dir().join(format!(
+            "mini-c-recovery-warnings-{}.c", std::process::id()));
+        let filename = path.to_str().unwrap();
+        let mut policy = WarningPolicy::default();
+        policy.apply_flag("-Wall").unwrap();
+        policy.apply_flag("-Werror").unwrap();
+        std::fs::write(&path, "int f(void) { int unused = 1; return 0; }").unwrap();
+        let result = check_recovering_mode(filename, None, 10, &policy, GnuExtensions::Enabled);
+        assert!(result.unwrap_err().contains("warnings treated as errors"));
+        std::fs::write(&path, "int broken = ; int f(void) { int unused = 1; return 0; }").unwrap();
+        let result = check_recovering_mode(filename, None, 10, &policy, GnuExtensions::Enabled);
+        assert!(result.unwrap_err().contains("error[S0102]"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn opt_in_multi_error_cli_reports_bounded_codes_and_locations() {
         let path = std::env::temp_dir().join(format!(
             "mini-c-multi-diagnostic-{}.c", std::process::id(),
@@ -335,7 +352,10 @@
         assert!(!first_two.contains("unknown"), "{first_two}");
         assert_eq!(first_two.lines().filter(|line| line.contains(": error[")).count(), 2, "{first_two}");
 
-        let all = check_recovering(filename, None, 4).unwrap_err();
+        let options = parse_options(["check", "--max-errors=0", filename]
+            .into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(options.max_errors, Some(usize::MAX));
+        let all = check_recovering(filename, None, options.max_errors.unwrap()).unwrap_err();
         assert_eq!(all.lines().filter(|line| line.contains(": error[")).count(), 3, "{all}");
         assert!(all.contains("unknown"), "{all}");
         std::fs::remove_file(path).unwrap();

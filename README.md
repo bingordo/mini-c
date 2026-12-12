@@ -81,8 +81,9 @@ and limitations.
 The parser API itself never invokes a preprocessor. The default checker CLI
 stops at the first error; passing `--max-errors=N` enables bounded syntax and
 semantic recovery across external declarations and prints stable error
-category codes. This does not yet recover multiple independent errors inside
-one function.
+category codes. Use `--max-errors=0` for an unlimited diagnostic inventory.
+Semantic recovery also collects independent errors in function statements;
+syntax recovery currently synchronizes at external-item boundaries.
 
 ## Project documents
 

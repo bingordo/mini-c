@@ -93,30 +93,53 @@ fn check_with_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&WarningPo
 fn check_recovering(
     path: &str, cpp: Option<&preprocess::Config>, max_errors: usize
 ) -> Result<(), String> {
-    check_recovering_mode(path,cpp,max_errors,GnuExtensions::Enabled)
+    check_recovering_mode(path,cpp,max_errors,&WarningPolicy::default(),GnuExtensions::Enabled)
 }
-fn check_recovering_mode(path:&str,cpp:Option<&preprocess::Config>,max_errors:usize,mode:GnuExtensions)->Result<(),String>{
+fn check_recovering_mode(path:&str,cpp:Option<&preprocess::Config>,max_errors:usize,warnings:&WarningPolicy,mode:GnuExtensions)->Result<(),String>{
     if let Some(config) = cpp {
         if config.executable == std::ffi::OsStr::new("internal-stream") {
+            if warnings.any_enabled() {
+                return Err("warnings are not yet supported with --cpp=internal-stream".into());
+            }
             #[cfg(feature = "internal-cpp")]
             return stream_check::check(path, config, Some(max_errors),mode);
             #[cfg(not(feature = "internal-cpp"))]
             return Err("internal-stream requires --features internal-cpp".into());
         }
     }
-    let (source, origins) = match cpp {
-        Some(config) => preprocess::file_with_origins(Path::new(path), config)
+    let (source, origins, source_warnings) = match cpp {
+        Some(config) => preprocess::file_with_warning_policy(Path::new(path), config)
             .map_err(|e| format!("{path}: {e}"))?,
-        None => (fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?, Default::default()),
+        None => {
+            let source = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let policy = SourceWarningPolicy::from_preprocessed(&source);
+            (source, Default::default(), policy)
+        },
     };
     let file = SourceFile::new(path, &source);
     let map = cpp.map(|_| SourceMap::from_preprocessed(&source, path));
     let mut parser = Parser::new_with_spans(&source).with_gnu_extensions(mode);
     let mut checker = Checker::new(Target::default()).expect("valid default target");
+    checker.set_warning_policy(source_warnings.producer_policy(warnings));
     let errors = mini_c_sema::diagnose_stream_recovering(
         &mut parser, &mut checker, max_errors,
     );
-    if errors.is_empty() { return Ok(()); }
+    let mut warning_failed = false;
+    for warning in checker.take_warnings() {
+        if let Some(severity) = source_warnings.resolve(warnings, &warning) {
+            let level = match severity {
+                DiagnosticSeverity::Error => { warning_failed = true; "error" }
+                DiagnosticSeverity::Warning => "warning",
+                DiagnosticSeverity::Note => "note",
+            };
+            eprintln!("{}", render_diagnostic(&file, map.as_ref(), &origins, &warning.diagnostic,
+                level, &format!(" [-W{}]", warning.warning_group.unwrap_or("unknown"))));
+        }
+    }
+    if errors.is_empty() {
+        return if warning_failed { Err(format!("{path}: warnings treated as errors")) }
+            else { Ok(()) };
+    }
     Err(errors.into_iter().map(|error| {
         render_diagnostic(&file, map.as_ref(), &origins, &error, &format!("error[{}]", error.code.as_str()), "")
     }).collect::<Vec<_>>().join("\n"))
@@ -127,7 +150,7 @@ fn usage() {
         "usage: mini-c check [--cpp=internal|--cpp=internal-stream|--cpp=cc|--cpp=none|--cpp=clang|--cpp=<path>] \
          [-I<dir>|-I <dir>] [-D<name>[=<value>]|-D <name>[=<value>]] \
          [-U<name>|-U <name>] [--cpp-arg=<arg>] \
-         [-std=c11|-std=gnu11] [--max-errors=<positive integer>] [-w|-Wall|-Wextra|-Werror|-Wno-*] [--] <file.c> [file.c ...]"
+         [-std=c11|-std=gnu11] [--max-errors=<N; 0 = unlimited>] [-w|-Wall|-Wextra|-Werror|-Wno-*] [--] <file.c> [file.c ...]"
     );
 }
 
@@ -163,8 +186,9 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, Stri
             end_options = true;
         } else if let Some(value) = arg.strip_prefix("--max-errors=") {
             match value.parse::<usize>() {
-                Ok(n) if n > 0 => max_errors = Some(n),
-                _ => return Err("--max-errors requires a positive integer".into()),
+                Ok(0) => max_errors = Some(usize::MAX),
+                Ok(n) => max_errors = Some(n),
+                _ => return Err("--max-errors requires a nonnegative integer".into()),
             }
         } else if arg == "-w" || arg.starts_with("-W") {
             warnings.apply_flag(&arg)?;
@@ -199,14 +223,8 @@ fn main() -> ExitCode {
     let mut failed = false;
     for path in options.paths {
         let result = match options.max_errors {
-            Some(limit) => {
-                if options.warnings.any_enabled()
-                {
-                    Err("warning analyses are not supported with --max-errors yet".into())
-                } else {
-                    check_recovering_mode(&path, options.cpp.as_ref(), limit,options.mode)
-                }
-            },
+            Some(limit) => check_recovering_mode(&path, options.cpp.as_ref(), limit,
+                &options.warnings, options.mode),
             None => check_with_mode(&path, options.cpp.as_ref(), &options.warnings,options.mode),
         };
         if let Err(error) = result {

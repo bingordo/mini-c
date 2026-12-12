@@ -9,7 +9,7 @@ pub enum Binding {
     Ordinary,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Scopes {
     stack: Vec<HashMap<String, Binding>>,
 }

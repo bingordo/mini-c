@@ -116,6 +116,8 @@ pub struct Parser<'a> {
     scopes: Scopes,
     brace_depth: usize,
     recursion_depth: usize,
+    block_recovery_budget: usize,
+    block_errors: Vec<Diagnostic>,
     pending_file_binding: Option<(String, Option<Binding>)>,
     // Incremental external comma declarators. Keep only their common base
     // and storage class; each next_item parses/delivers one declaration,
@@ -163,6 +165,8 @@ impl<'a> Parser<'a> {
             scopes: Scopes::new(),
             brace_depth: 0,
             recursion_depth: 0,
+            block_recovery_budget: 0,
+            block_errors: Vec::new(),
             pending_file_binding: None,
             pending_file_group: None,
         }
@@ -342,15 +346,47 @@ impl<'a> Parser<'a> {
     where
         F: FnMut(ExternalItem, usize) -> Vec<Diagnostic>,
     {
+        self.for_each_item_diagnosing(max_errors, |item, remaining, damaged| {
+            if damaged { (false, Vec::new()) } else {
+                let errors = receive(item, remaining);
+                (errors.is_empty(), errors)
+            }
+        })
+    }
+
+    /// Diagnostic-only consumer. A damaged item is a partial AST, never
+    /// suitable for code generation. The consumer must roll back all semantic
+    /// state for such an item even if checking its surviving statements succeeds.
+    /// Return (accepted, diagnostics): rejection can be silent when a previous
+    /// diagnostic already explains the failure. Always roll back rejected bindings.
+    pub fn for_each_item_diagnosing<F>(
+        &mut self, max_errors: usize, mut receive: F
+    ) -> Vec<Diagnostic>
+    where
+        F: FnMut(ExternalItem, usize, bool) -> (bool, Vec<Diagnostic>),
+    {
         let mut errors = Vec::new();
         if max_errors == 0 { return errors; }
         loop {
-            match self.next_item() {
+            let item_error_start = errors.len();
+            self.block_recovery_budget = max_errors - errors.len();
+            let parsed = self.next_item();
+            self.block_recovery_budget = 0;
+            let damaged = !self.block_errors.is_empty();
+            errors.append(&mut self.block_errors);
+            if damaged {
+                self.rollback_last_file_binding();
+                if errors.len() >= max_errors { break; }
+            }
+            match parsed {
                 Ok(Some(item)) => {
-                    let new_errors = receive(item, max_errors - errors.len());
-                    if !new_errors.is_empty() {
+                    let (accepted, new_errors) = receive(item, max_errors - errors.len(), damaged);
+                    if !accepted || !new_errors.is_empty() {
                         self.rollback_last_file_binding();
+                    }
+                    if !new_errors.is_empty() {
                         errors.extend(new_errors.into_iter().take(max_errors - errors.len()));
+                        errors[item_error_start..].sort_by_key(|error| error.span.lo);
                         if errors.len() >= max_errors { break; }
                     }
                 }
@@ -2023,16 +2059,52 @@ impl<'a> Parser<'a> {
                     let end = self.take()?.expect("peeked token").span.hi;
                     return Ok((Stmt::Block(statements), end));
                 }
-                if token.text.as_ref()=="__extension__" {
+                let recovery = self.block_recovery_budget != 0;
+                let saved = recovery.then(|| self.scopes.clone());
+                let count = statements.len();
+                let depth = self.brace_depth;
+                let result = if token.text.as_ref()=="__extension__" {
                     self.take()?;
-                    self.in_extension(|p|p.parse_block_item(&mut statements))?;
+                    self.in_extension(|p|p.parse_block_item(&mut statements))
                 } else {
-                    self.parse_block_item(&mut statements)?;
+                    self.parse_block_item(&mut statements)
+                };
+                if let Err(error) = result {
+                    if !recovery { return Err(error); }
+                    self.scopes = saved.expect("recovery scope snapshot");
+                    statements.truncate(count);
+                    if self.block_errors.len() >= self.block_recovery_budget {
+                        return Err(error);
+                    }
+                    if self.block_errors.len() + 1 >= self.block_recovery_budget {
+                        return Err(error);
+                    }
+                    self.block_errors.push(error);
+                    self.synchronize_block_item(depth)?;
                 }
             }
         })();
         self.scopes.leave();
         parsed
+    }
+
+    /// Consume a damaged block item to a semicolon at the original brace
+    /// depth, or leave the enclosing closing brace for parse_block.
+    fn synchronize_block_item(&mut self, depth: usize) -> Result<(), Diagnostic> {
+        loop {
+            let token = match self.peek() {
+                Ok(Some(token)) => token,
+                Ok(None) => return Ok(()),
+                Err(_) => continue,
+            };
+            if self.brace_depth <= depth && token.text.as_ref() == "}" {
+                return Ok(());
+            }
+            let token = self.take()?.expect("peeked recovery token");
+            if self.brace_depth <= depth && matches!(token.text.as_ref(), ";" | "}") {
+                return Ok(());
+            }
+        }
     }
 
     fn parse_block_item(&mut self, statements:&mut Vec<Stmt>)->Result<(),Diagnostic> {

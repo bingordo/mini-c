@@ -1165,16 +1165,15 @@ fn collects_two_independent_semantic_errors_in_one_function() {
 }
 
 #[test]
-fn failed_statement_does_not_declare_a_local_for_following_statements() {
+fn failed_local_declaration_suppresses_dependent_errors_without_committing_function() {
     use mini_c_syntax::diag::DiagnosticCode;
     let source = "int broken(void) { int bad = unknown; return bad; } int fine;";
     let mut parser = Parser::new(source);
     let mut checker = Checker::new(Target::default()).unwrap();
     let errors = diagnose_stream_recovering(&mut parser, &mut checker, 4);
-    assert_eq!(errors.len(), 2, "{errors:?}");
-    assert!(errors.iter().all(|e|
-        e.code == DiagnosticCode::SemanticUndeclaredIdentifier
-    ));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].code, DiagnosticCode::SemanticUndeclaredIdentifier);
+    assert!(errors[0].message.contains("unknown"), "{errors:?}");
     assert!(checker.global("broken").is_none());
     assert!(checker.global("fine").is_some());
 }
@@ -5482,4 +5481,54 @@ fn gnu_case_ranges_are_compact_checked_intervals(){
     }
     reject("int f(int x){switch(x){case 5 ... 1:break;}return 0;}","reversed case range");
     reject("int f(int x){switch(x){case 1 ... x:break;}return 0;}","integer constant expression");
+}
+
+#[test]
+fn recovery_suppresses_invalid_local_dependency_chains() {
+    let mut parser = Parser::new_with_spans(
+        "int f(void) { int x = missing; int y = x + 1; int z = y; return unknown; } int good;");
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let errors = diagnose_stream_recovering(&mut parser, &mut checker, 10);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].message.contains("missing"));
+    assert!(errors[1].message.contains("unknown"));
+    assert!(checker.global("f").is_none());
+    assert!(checker.global("good").is_some());
+}
+
+#[test]
+fn recovery_invalid_local_shadows_outer_binding_only_in_its_scope() {
+    let mut parser = Parser::new_with_spans(
+        "int f(void) { int x = 1; { int x = missing; x; } x = 2; return unknown; }");
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let errors = diagnose_stream_recovering(&mut parser, &mut checker, 10);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].message.contains("missing"));
+    assert!(errors[1].message.contains("unknown"));
+}
+
+#[test]
+fn recovery_suppresses_invalid_global_dependency_chains() {
+    let mut parser = Parser::new_with_spans(
+        "int bad = missing; int dependent = bad; int f(void) { return dependent; } int good; int other = unknown;");
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let errors = diagnose_stream_recovering(&mut parser, &mut checker, 10);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].message.contains("missing"));
+    assert!(errors[1].message.contains("unknown"));
+    for name in ["bad", "dependent", "f", "other"] {
+        assert!(checker.global(name).is_none(), "{name}");
+    }
+    assert!(checker.global("good").is_some());
+}
+
+#[test]
+fn recovery_valid_global_redeclaration_restores_binding() {
+    let mut parser = Parser::new_with_spans(
+        "int bad = missing; int bad = 1; int f(void) { return bad; }");
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let errors = diagnose_stream_recovering(&mut parser, &mut checker, 10);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(checker.global("bad").is_some());
+    assert!(checker.global("f").is_some());
 }
