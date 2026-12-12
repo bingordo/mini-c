@@ -3,7 +3,7 @@ use crate::internal_rcc::stream::TokenStream;
 use crate::token_origins::{TokenOrigin, TokenOrigins};
 use mini_c_syntax::{
     ast::Span,
-    diag::{Diagnostic, DiagnosticCode},
+    diag::{Diagnostic, DiagnosticCode, SourceWarningPolicy},
     lexer::{ParserToken, ParserTokenSource, Scanner, TokenText},
     scopes::Scopes,
 };
@@ -15,12 +15,18 @@ pub struct CppTokens {
     pending: VecDeque<ParserToken<'static>>,
     offset: usize,
     origins: Rc<RefCell<TokenOrigins>>,
+    warning_policy: Option<Rc<RefCell<SourceWarningPolicy>>>,
 }
 
 impl CppTokens {
     /// Construct the adapter and share the incrementally populated origin map.
     pub fn new(stream: TokenStream, origins: Rc<RefCell<TokenOrigins>>) -> Self {
-        Self { stream, pending: VecDeque::new(), offset: 0, origins }
+        Self { stream, pending: VecDeque::new(), offset: 0, origins, warning_policy: None }
+    }
+    /// Share source-local warning policy indexed by virtual parser offsets.
+    pub fn with_warning_policy(mut self, policy: Rc<RefCell<SourceWarningPolicy>>) -> Self {
+        self.warning_policy = Some(policy);
+        self
     }
 }
 
@@ -32,7 +38,15 @@ impl ParserTokenSource<'static> for CppTokens {
             if let Some(token) = self.pending.pop_front() {
                 return Ok(Some(token));
             }
-            let pp = match self.stream.next() {
+            let next = self.stream.next();
+            for event in self.stream.take_diagnostic_events() {
+                if let Some(policy) = &self.warning_policy {
+                    super::apply_diagnostic_event(&mut policy.borrow_mut(), self.offset, &event)
+                        .map_err(|message| Diagnostic::lexical(
+                            Span { lo: self.offset, hi: self.offset }, message))?;
+                }
+            }
+            let pp = match next {
                 Some(Ok(token)) => token,
                 Some(Err(message)) => {
                     return Err(Diagnostic::coded(
