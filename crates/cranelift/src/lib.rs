@@ -302,6 +302,16 @@ fn static_relocation_source(expr: &CheckedExpr) -> Option<RelocationSource> {
 /// are rejected explicitly. Relocations remain separate from raw bytes.
 type StaticAggregate = (Vec<u8>, Vec<(u32, RelocationSource)>);
 
+fn static_fp_literal_bytes(ty: &CType, init: &CheckedExpr) -> Result<Option<Vec<u8>>> {
+    let CheckedExprKind::FloatLiteral(text) = &init.kind else { return Ok(None); };
+    if ty.unqualified() != init.ty.unqualified() { return Ok(None); }
+    match ty.unqualified() {
+        CType::Floating(FloatRank::Float) => Ok(Some(mini_c_sema::float_literal::binary32_bits(text)?.to_le_bytes().to_vec())),
+        CType::Floating(FloatRank::Double) => Ok(Some(mini_c_sema::float_literal::binary64_bits(text)?.to_le_bytes().to_vec())),
+        _ => Ok(None),
+    }
+}
+
 fn static_initializer_bytes(
     ty: &CType, init: &CheckedExpr,
 ) -> Result<Option<StaticAggregate>> {
@@ -423,6 +433,8 @@ fn static_initializer_bytes(
             _ => {
                 if let Some(string) = char_array_initializer_bytes(ty, init)? {
                     out[offset..end].copy_from_slice(&string);
+                } else if let Some(bytes) = static_fp_literal_bytes(ty, init)? {
+                    out[offset..end].copy_from_slice(&bytes);
                 } else if ty.is_integer() {
                     let value = mini_c_sema::const_eval::evaluate(init, Target::default())
                         .map_err(|e| format!("nonconstant aggregate initializer: {e}"))?;
@@ -628,6 +640,8 @@ impl Compiler {
         let mut aggregate_relocations = Vec::new();
         let initialized = if let Some(init) = &decl.initializer {
             if let Some(bytes) = char_array_initializer_bytes(&decl.ty, init)? {
+                Some(bytes)
+            } else if let Some(bytes) = static_fp_literal_bytes(&decl.ty, init)? {
                 Some(bytes)
             } else if let Some((bytes, relocations)) =
                 static_initializer_bytes(&decl.ty, init)?
@@ -3500,6 +3514,17 @@ mod tests {
                    x = x + 1; if (x == 2) continue; if (x == 8) break; \
                    } return x; } int main(void) { return f(10); }";
         assert!(!compile_source(src).unwrap().is_empty());
+    }
+
+    #[test]
+    fn emits_static_fp_literals() {
+        for source in [
+            "float x = 1.25f; double y = 2.5; int main(void) { return x != 1.25f || y != 2.5; }",
+            "struct S { float x; double y; }; struct S s = {1.25f, 2.5}; int main(void) { return s.x != 1.25f || s.y != 2.5; }",
+        ] {
+            let object = compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert_eq!(&object[..4], b"\x7fELF");
+        }
     }
 
     #[test]
