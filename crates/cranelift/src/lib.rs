@@ -100,6 +100,10 @@ fn signature(module: &ObjectModule, ty: &CType) -> Result<ir::Signature> {
         CType::UnprototypedFunction { result } => (&[][..], result),
         _ => return Err("function declaration requires a function type".into()),
     };
+    signature_for_params(module, params, result)
+}
+
+fn signature_for_params(module: &ObjectModule, params: &[CType], result: &CType) -> Result<ir::Signature> {
     let mut sig = module.make_signature();
     // MEMORY-class results are returned into a caller-provided object. The
     // hidden pointer consumes RDI and the callee returns it in RAX.
@@ -2482,7 +2486,10 @@ impl Lower<'_> {
                         result.as_ref(),
                     _ => unreachable!(),
                 };
-                let call_sig = if variadic { None } else {
+                let call_sig = if variadic {
+                    let params: Vec<_> = args.iter().map(|arg| arg.ty.clone()).collect();
+                    Some(signature_for_params(self.module, &params, result_ty)?)
+                } else {
                     Some(signature(self.module, function_ty)?)
                 };
                 // Hidden MEMORY-class return address must be the first ABI
@@ -2502,9 +2509,6 @@ impl Lower<'_> {
                 for arg in args {
                     let value = self.expression(b, arg)?;
                     if is_aggregate(&arg.ty) {
-                        if variadic {
-                            return Err("unsupported SysV aggregate-by-value ABI in variadic call".into());
-                        }
                         if matches!(call_sig.as_ref().and_then(|sig| sig.params.get(abi_index))
                             .map(|p| p.purpose),
                             Some(ir::ArgumentPurpose::StructArgument(_)))
@@ -2530,21 +2534,22 @@ impl Lower<'_> {
                     }
                 }
                 let inst = if variadic {
-                    if is_aggregate(result_ty) {
-                        return Err("unsupported aggregate result in SysV variadic or non-prototype call".into());
-                    }
-                    let mut sig = self.module.make_signature();
+                    let mut sig = call_sig.ok_or("missing variadic call signature")?;
                     let mut sse_count = 0u8;
                     let mut gp_count = 0u8;
                     let mut stack_slots = 0i32;
-                    for arg in args {
-                        let ty = scalar_type(&arg.ty)?;
+                    let mut has_stack_aggregate = false;
+                    for param in &sig.params {
+                        if matches!(param.purpose, ir::ArgumentPurpose::StructArgument(_)) {
+                            has_stack_aggregate = true;
+                            continue;
+                        }
+                        let ty = param.value_type;
                         if ty == types::F32 || ty == types::F64 {
                             if sse_count == 8 { stack_slots += 1; }
                             else { sse_count += 1; }
                         } else if gp_count == 6 { stack_slots += 1; }
                         else { gp_count += 1; }
-                        sig.params.push(AbiParam::new(ty));
                     }
                     let target = if let (CheckedExprKind::Name(name),
                         CType::VariadicFunction { .. } | CType::UnprototypedFunction { .. }) = (&callee.kind, &callee.ty)
@@ -2562,13 +2567,13 @@ impl Lower<'_> {
                         values.push(address);
                         if gp_count < 6 { SysvThunkTarget::IndirectRegister(gp_count) }
                         else {
+                            if has_stack_aggregate {
+                                return Err("indirect variadic call with stack aggregate and spilled target pointer is unsupported".into());
+                            }
                             SysvThunkTarget::IndirectStack(stack_slots.checked_mul(8)
                                 .and_then(|n| n.checked_add(8)).ok_or("too many SysV stack arguments")?)
                         }
                     };
-                    if result_ty.unqualified() != &CType::Void {
-                        sig.returns.push(AbiParam::new(scalar_type(result_ty)?));
-                    }
                     let wrapper_name = format!("__mini_c_sysv_gpvar_{}", self.vararg_thunks.len());
                     let wrapper = self.module.declare_function(
                         &wrapper_name, ClLinkage::Import, &sig
@@ -3304,17 +3309,31 @@ mod tests {
     }
 
     #[test]
-    fn scalar_variadic_calls_supported_and_aggregate_abi_fails_closed() {
+    fn variadic_aggregate_results() {
+        for source in [
+            "struct S {int x;}; extern struct S f(int, ...); int g(void) {return f(1,2).x;}",
+            "struct S {long x[3];}; extern struct S f(int, ...); int g(void) {struct S s=f(1,2); return s.x[0];}",
+            "struct S {long x[3];}; int g(struct S (*f)(int,...)) {struct S s=f(1,2); return s.x[0];}",
+        ] {
+            assert!(!compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}")).is_empty());
+        }
+    }
+
+    #[test]
+    fn scalar_and_aggregate_variadic_calls_supported() {
         assert!(compile_source(
             "extern int printf(const char *, ...); int main(void) { return printf(\"%s\", \"hi\"); }"
         ).is_ok());
         assert!(compile_source(
             "int invoke(int (*callback)(const char *, ...)) { return callback(\"%s\", \"hi\"); }"
         ).is_ok());
-        let error = compile_source(
-            "struct S {int x;}; extern int f(struct S, ...); int g(void) {struct S s={1}; return f(s,2);}"
-        ).unwrap_err();
-        assert!(error.contains("unsupported SysV aggregate-by-value ABI in variadic call"), "{error}");
+        for source in [
+            "struct S {int x;}; extern int f(struct S, ...); int g(void) {struct S s={1}; return f(s,2);}",
+            "struct S {double x; long y;}; extern int f(int, ...); int g(void) {struct S s={1.0,2}; return f(1,s);}",
+            "struct S {long x[3];}; extern int f(int, ...); int g(void) {struct S s={{1,2,3}}; return f(1,s);}",
+        ] {
+            compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        }
         assert!(compile_source(
             "extern int puts(const char *); int main(void) { return puts(\"hello\"); }"
         ).is_ok());
