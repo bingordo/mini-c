@@ -3296,6 +3296,48 @@ int main(void) { return g(check); }
         assert!(status.success(), "GCC variadic callee returned {status}");
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn gcc_variadic_aggregate_register_and_return_interop() {
+        use std::{fs, process::Command};
+        let dir = std::env::temp_dir().join(format!("mini-c-vararg-return-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let object = compile_source(concat!(
+            "struct M {double x; long y;}; struct B {long x[3];}; ",
+            "extern struct M mixed(int,...); extern struct B big(int,...); ",
+            "int g(void) {struct M m={1.25,42}; struct M r=mixed(7,m,2.5); ",
+            "struct B b=big(9,m); ",
+            "return !(r.x==3.75 && r.y==49 && b.x[0]==9 && b.x[1]==42 && b.x[2]==125);}"
+        )).unwrap();
+        fs::write(dir.join("caller.o"), object).unwrap();
+        fs::write(dir.join("callee.c"), r#"
+#include <stdarg.h>
+struct M { double x; long y; };
+struct B { long x[3]; };
+struct M mixed(int n, ...) {
+    va_list ap; va_start(ap,n);
+    struct M m=va_arg(ap,struct M);
+    double d=va_arg(ap,double);
+    va_end(ap);
+    return (struct M){m.x+d,m.y+n};
+}
+struct B big(int n, ...) {
+    va_list ap; va_start(ap,n);
+    struct M m=va_arg(ap,struct M);
+    va_end(ap);
+    return (struct B){{n,m.y,(long)(m.x*100)}};
+}
+extern int g(void);
+int main(void) { return g(); }
+"#).unwrap();
+        let link = Command::new("gcc").current_dir(&dir)
+            .args(["caller.o", "callee.c", "-o", "check"]).output().unwrap();
+        assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+        let status = Command::new(dir.join("check")).status().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(status.success(), "GCC aggregate ABI returned {status}");
+    }
+
     #[test]
     fn c99_inline_external_definition_depends_on_all_file_declarations() {
         use object::{Object, ObjectSymbol};
