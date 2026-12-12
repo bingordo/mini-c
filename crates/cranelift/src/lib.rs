@@ -306,12 +306,10 @@ fn static_relocation_source(expr: &CheckedExpr) -> Option<RelocationSource> {
 /// are rejected explicitly. Relocations remain separate from raw bytes.
 type StaticAggregate = (Vec<u8>, Vec<(u32, RelocationSource)>);
 
-fn static_fp_literal_bytes(ty: &CType, init: &CheckedExpr) -> Result<Option<Vec<u8>>> {
-    let CheckedExprKind::FloatLiteral(text) = &init.kind else { return Ok(None); };
-    if ty.unqualified() != init.ty.unqualified() { return Ok(None); }
+fn static_fp_initializer_bytes(ty: &CType, init: &CheckedExpr) -> Result<Option<Vec<u8>>> {
     match ty.unqualified() {
-        CType::Floating(FloatRank::Float) => Ok(Some(mini_c_sema::float_literal::binary32_bits(text)?.to_le_bytes().to_vec())),
-        CType::Floating(FloatRank::Double) => Ok(Some(mini_c_sema::float_literal::binary64_bits(text)?.to_le_bytes().to_vec())),
+        CType::Floating(FloatRank::Float) => Ok(Some((mini_c_sema::const_eval::evaluate_float(init, Target::default())? as f32).to_le_bytes().to_vec())),
+        CType::Floating(FloatRank::Double) => Ok(Some(mini_c_sema::const_eval::evaluate_float(init, Target::default())?.to_le_bytes().to_vec())),
         _ => Ok(None),
     }
 }
@@ -437,7 +435,7 @@ fn static_initializer_bytes(
             _ => {
                 if let Some(string) = char_array_initializer_bytes(ty, init)? {
                     out[offset..end].copy_from_slice(&string);
-                } else if let Some(bytes) = static_fp_literal_bytes(ty, init)? {
+                } else if let Some(bytes) = static_fp_initializer_bytes(ty, init)? {
                     out[offset..end].copy_from_slice(&bytes);
                 } else if ty.is_integer() {
                     let value = mini_c_sema::const_eval::evaluate(init, Target::default())
@@ -645,7 +643,7 @@ impl Compiler {
         let initialized = if let Some(init) = &decl.initializer {
             if let Some(bytes) = char_array_initializer_bytes(&decl.ty, init)? {
                 Some(bytes)
-            } else if let Some(bytes) = static_fp_literal_bytes(&decl.ty, init)? {
+            } else if let Some(bytes) = static_fp_initializer_bytes(&decl.ty, init)? {
                 Some(bytes)
             } else if let Some((bytes, relocations)) =
                 static_initializer_bytes(&decl.ty, init)?
@@ -3296,6 +3294,48 @@ int main(void) { return g(check); }
         assert!(status.success(), "GCC variadic callee returned {status}");
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn gcc_variadic_aggregate_register_and_return_interop() {
+        use std::{fs, process::Command};
+        let dir = std::env::temp_dir().join(format!("mini-c-vararg-return-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let object = compile_source(concat!(
+            "struct M {double x; long y;}; struct B {long x[3];}; ",
+            "extern struct M mixed(int,...); extern struct B big(int,...); ",
+            "int g(void) {struct M m={1.25,42}; struct M r=mixed(7,m,2.5); ",
+            "struct B b=big(9,m); ",
+            "return !(r.x==3.75 && r.y==49 && b.x[0]==9 && b.x[1]==42 && b.x[2]==125);}"
+        )).unwrap();
+        fs::write(dir.join("caller.o"), object).unwrap();
+        fs::write(dir.join("callee.c"), r#"
+#include <stdarg.h>
+struct M { double x; long y; };
+struct B { long x[3]; };
+struct M mixed(int n, ...) {
+    va_list ap; va_start(ap,n);
+    struct M m=va_arg(ap,struct M);
+    double d=va_arg(ap,double);
+    va_end(ap);
+    return (struct M){m.x+d,m.y+n};
+}
+struct B big(int n, ...) {
+    va_list ap; va_start(ap,n);
+    struct M m=va_arg(ap,struct M);
+    va_end(ap);
+    return (struct B){{n,m.y,(long)(m.x*100)}};
+}
+extern int g(void);
+int main(void) { return g(); }
+"#).unwrap();
+        let link = Command::new("gcc").current_dir(&dir)
+            .args(["caller.o", "callee.c", "-o", "check"]).output().unwrap();
+        assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+        let status = Command::new(dir.join("check")).status().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(status.success(), "GCC aggregate ABI returned {status}");
+    }
+
     #[test]
     fn c99_inline_external_definition_depends_on_all_file_declarations() {
         use object::{Object, ObjectSymbol};
@@ -3572,6 +3612,7 @@ int main(void) { return g(check); }
 
     #[test]
     fn emits_static_fp_literals() {
+        compile_source("static float f=-1.5f+2.0f; static double d=3*2.5; struct S {double x;}; static struct S s={1.0/2.0}; int g(void){return f==0.5f && d==7.5 && s.x==0.5;}").unwrap();
         for source in [
             "float x = 1.25f; double y = 2.5; int main(void) { return x != 1.25f || y != 2.5; }",
             "struct S { float x; double y; }; struct S s = {1.25f, 2.5}; int main(void) { return s.x != 1.25f || s.y != 2.5; }",

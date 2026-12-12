@@ -178,7 +178,7 @@ impl<'a> Scanner<'a> {
 
     /// Observe skipped preprocessor directive lines using the same lexical
     /// rules as the parser (including comment and literal handling).
-    pub(crate) fn next_token_with_directives(
+    pub fn next_token_with_directives(
         &mut self, scopes: Option<&Scopes>, mut directive: impl FnMut(usize, &str),
     ) -> Result<Option<Token<'a>>, Diagnostic> {
         let source = self.source;

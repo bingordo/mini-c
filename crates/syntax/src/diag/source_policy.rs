@@ -121,7 +121,7 @@ impl SourceWarningPolicy {
     }
 
     /// Decode the small directive grammar preserved in preprocessed text.
-    fn apply_directive(&mut self, offset: usize, line: &str) -> Result<(), &'static str> {
+    pub fn apply_directive(&mut self, offset: usize, line: &str) -> Result<(), &'static str> {
         let Some(body) = line.strip_prefix('#') else { return Ok(()); };
         let mut parts = body.split_ascii_whitespace();
         if parts.next() != Some("pragma") || parts.next() != Some("GCC")
