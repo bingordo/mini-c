@@ -3276,13 +3276,18 @@ impl Checker {
         for alignment in alignments {
             minimum = minimum.max(self.requested_alignment(alignment, span)?);
         }
-        if minimum != natural {
+        if minimum > natural && minimum > 8 {
             return Err(type_error(span,
                 "over-aligned aggregate requires backend layout support"));
         }
         match &mut complete {
-            CType::Struct { identity: id, .. } |
-            CType::Union { identity: id, .. } => *id = identity,
+            CType::Struct { identity: id, size, align, .. } |
+            CType::Union { identity: id, size, align, .. } => {
+                *size = types::align_up(*size, minimum)
+                    .ok_or_else(|| type_error(span, "aggregate size overflow"))?;
+                *align = minimum;
+                *id = identity;
+            }
             _ => unreachable!(),
         }
         if let Some(name) = tag {
