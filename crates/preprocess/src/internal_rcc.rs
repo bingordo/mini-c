@@ -62,6 +62,10 @@ macro_rules! capture_expansion {
 #[path = "internal_rcc_stream.rs"]
 pub mod stream;
 
+#[path = "parser_tokens.rs"]
+mod parser_tokens;
+pub use parser_tokens::CppTokens;
+
 /// C99 preprocessing with a source-location-preserving text adapter.
 ///
 /// The caller passes the same OS arguments used by the external frontend:
@@ -106,7 +110,26 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options
         if arg == "-E" {
             continue;
         }
+        if let Some(arch @ ("x86_64" | "aarch64")) = arg.strip_prefix("--cpp-target=") {
+            opts.target = rcc_session::TargetInfo::from_triple(
+                &TargetTriple::new(format!("{arch}-unknown-linux-gnu")),
+            ).map_err(|error| error.to_string())?;
+            wasm32_target = false;
+            continue;
+        }
+        if let Some(isa @ ("rv64i" | "rv64izmmul" | "rv64im")) = arg.strip_prefix("--cpp-target=") {
+            // The pinned target library has no RISC-V variant. Use its LP64
+            // layout with a preprocessing-only triple; predefined installation
+            // recognizes this triple instead of the placeholder architecture.
+            opts.target = rcc_session::TargetInfo::baseline();
+            opts.target.triple = TargetTriple::new(format!("{isa}-unknown-none"));
+            opts.target.os = Os::None;
+            opts.target.env = Environment::Unknown;
+            wasm32_target = false;
+            continue;
+        }
         if arg == "--cpp-target=wasm32" {
+            opts.target = rcc_session::TargetInfo::baseline();
             // The reused rcc frontend currently has no Wasm architecture
             // variant. Its target layout and OS are public data: configure
             // the exact ILP32 C sizes here and suppress the temporary i386
@@ -328,7 +351,9 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
                     Arc::from(map.file(logical_file).name.to_string_lossy().as_ref())).clone();
                 origins.push(TokenOrigin {
                     output_start: output.len(), output_end: output.len() + spelling.len(),
-                    source: source.src.clone(), source_start: lo, source_end: hi, file, line, expansion,
+                    source: source.src.clone(), source_start: lo, source_end: hi, file, line,
+                    column: map.lookup_line_col(token.span.file, token.span.lo).col as usize,
+                    expansion,
                 });
             }
             output.push_str(spelling);
@@ -389,6 +414,68 @@ fn c_identifier(name: &str) -> bool {
 mod tests {
     use super::*;
     use std::{ffi::OsString, time::{SystemTime, UNIX_EPOCH}};
+
+    #[test]
+    fn rv64_cpp_isa_predefines_match_selected_profile() {
+        let dir = std::env::temp_dir().join(format!("mini-c-rv64-cpp-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("target.c");
+        std::fs::write(&root, r#"
+#if !defined(__riscv) || __riscv_xlen != 64 || !defined(__LP64__) || __STDC_HOSTED__ != 0
+#error wrong RV64 data model
+#endif
+#if defined(__x86_64__) || defined(__amd64__) || defined(__aarch64__) || defined(__linux__)
+#error host macros leaked
+#endif
+#if !defined(__riscv_float_abi_soft)
+#error wrong ABI for current RV64 integer ISA
+#endif
+int result = __SIZEOF_POINTER__;
+#ifdef __riscv_mul
+int mul;
+#endif
+#ifdef __riscv_div
+int div;
+#endif
+"#).unwrap();
+        for (isa, mul, div) in [("rv64i", false, false), ("rv64izmmul", true, false), ("rv64im", true, true)] {
+            let args = [OsString::from(format!("--cpp-target={isa}"))];
+            let opts = options_from_args(&args).unwrap();
+            assert!(opts.system_include_paths.is_empty());
+            let tokens = stream::start(&root, &args).unwrap()
+                .map(|token| token.map(|t| t.spelling.to_string()))
+                .collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(&tokens[..5], ["int", "result", "=", "8", ";"]);
+            assert_eq!(tokens.iter().any(|t| t == "mul"), mul);
+            assert_eq!(tokens.iter().any(|t| t == "div"), div);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_cpp_targets_select_architecture_and_lp64_layout() {
+        for (name, arch, expected, absent) in [
+            ("x86_64", Arch::X86_64, "__x86_64__", "__aarch64__"),
+            ("aarch64", Arch::Aarch64, "__aarch64__", "__x86_64__"),
+        ] {
+            let args = [OsString::from("-nostdinc"), OsString::from(format!("--cpp-target={name}"))];
+            let opts = options_from_args(&args).unwrap();
+            assert_eq!(opts.target.arch, arch);
+            assert_eq!(opts.target.pointer_width, 64);
+            assert_eq!(opts.target.layouts.long.size, 8);
+            let dir = std::env::temp_dir().join(format!("mini-c-target-{name}-{}-{}", std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let root = dir.join("target.c");
+            std::fs::write(&root, format!("#if !defined({expected}) || defined({absent}) || !defined(__LP64__)\n#error wrong target\n#endif\nint answer = __SIZEOF_POINTER__;\n")).unwrap();
+            let result = stream::start(&root, &args).unwrap()
+                .map(|token| token.map(|t| t.spelling.to_string()))
+                .collect::<Result<Vec<_>, _>>();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(result.unwrap(), ["int", "answer", "=", "8", ";"]);
+        }
+    }
 
     #[test]
     fn wasm32_cpp_target_uses_real_ilp32_builtin_layout_and_no_host_arch() {

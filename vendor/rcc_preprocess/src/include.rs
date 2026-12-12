@@ -228,6 +228,11 @@ fn system_include_candidates(target: &TargetInfo, sysroot: Option<&Path>) -> Vec
 
 fn linux_system_include_candidates(target: &TargetInfo, sysroot: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
+    // Cross compilation must never consult the host compiler or unqualified
+    // host include directories. Require an explicit sysroot or -I/-isystem.
+    if sysroot.is_none() && (target.arch != TargetInfo::host().arch || !cfg!(target_os = "linux")) {
+        return paths;
+    }
     if sysroot.is_none() {
         if let Some(path) = host_compiler_include_dir() {
             paths.push(path);
@@ -840,6 +845,21 @@ mod tests {
     }
 
     // ── resolve_header ──────────────────────────────────────────────
+
+    #[test]
+    fn cross_linux_headers_require_explicit_roots() {
+        let triple = if TargetInfo::host().arch == Arch::X86_64 {
+            "aarch64-unknown-linux-gnu"
+        } else {
+            "x86_64-unknown-linux-gnu"
+        };
+        let target = TargetInfo::from_triple(&TargetTriple::new(triple)).unwrap();
+        assert!(linux_system_include_candidates(&target, None).is_empty());
+        let root = Path::new("/cross-sdk");
+        let paths = linux_system_include_candidates(&target, Some(root));
+        assert!(!paths.is_empty());
+        assert!(paths.iter().all(|path| path.starts_with(root)));
+    }
 
     #[test]
     fn local_form_finds_header_next_to_current_file() {

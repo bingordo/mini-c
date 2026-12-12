@@ -10,18 +10,12 @@ use rcc_lexer::PpTokenKind;
 use rcc_session::Session;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
-use std::io::Read;
 use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 
 const TOKENS_PER_BATCH: usize = 128;
 const CHANNEL_BATCHES: usize = 2;
-
-// The normal batch adapter has no fixed source-byte cap. The opt-in
-// streaming bootstrap keeps these finite source/output ceilings.
-const MAX_STREAM_SOURCE_BYTES: usize = 128 * 1024 * 1024;
-const MAX_STREAM_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
 
 /// An expanded token with a stable owned spelling and its logical origin.
 /// Source-map buffers can be released without invalidating this token.
@@ -132,31 +126,9 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
     let opts = options_from_args(args)?;
     let (mut session, captured) = Session::for_test();
     session.opts = opts;
-    // Maintain the current root/source budgets. Streaming output tokens
-    // alone does not make the underlying source map a streaming reader.
-    let mut root_bytes = Vec::new();
-    let file = std::fs::File::open(path)
+    // SourceMap still owns the root text; do not impose an artificial byte cap.
+    let root_bytes = std::fs::read(path)
         .map_err(|e| format!("cannot read C source {}: {e}", path.display()))?;
-    // Fail fast on oversized ordinary disk files without reading 128 MiB.
-    // The bounded read below remains necessary if the file grows while read.
-    if file.metadata().map_err(|e| format!(
-        "cannot stat C source {}: {e}", path.display()
-    ))?.len() > MAX_STREAM_SOURCE_BYTES as u64 {
-        return Err(format!(
-            "preprocessing source byte limit exceeded ({} bytes) for {}",
-            MAX_STREAM_SOURCE_BYTES, path.display()
-        ));
-    }
-    file
-        .take((MAX_STREAM_SOURCE_BYTES + 1) as u64)
-        .read_to_end(&mut root_bytes)
-        .map_err(|e| format!("cannot read C source {}: {e}", path.display()))?;
-    if root_bytes.len() > MAX_STREAM_SOURCE_BYTES {
-        return Err(format!(
-            "preprocessing source byte limit exceeded ({} bytes) for {}",
-            MAX_STREAM_SOURCE_BYTES, path.display()
-        ));
-    }
     let source = String::from_utf8(root_bytes)
         .map_err(|e| format!("cannot decode C source {}: {e}", path.display()))?;
     let root = session.source_map.write()
@@ -168,7 +140,6 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
     pp.enable_expansion_traces();
     let mut by_file: HashMap<u32, Arc<str>> = HashMap::new();
     let mut buffered = Vec::with_capacity(TOKENS_PER_BATCH);
-    let mut emitted_bytes = 0usize;
     let mut output_error = None;
     let mut disconnected = false;
 
@@ -200,15 +171,6 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
                 context.request_cancel();
                 break;
             };
-            emitted_bytes = emitted_bytes.saturating_add(spelling.len().saturating_add(1));
-            if emitted_bytes > MAX_STREAM_OUTPUT_BYTES {
-                output_error = Some(format!(
-                    "internal preprocessor output exceeded {} MiB limit",
-                    MAX_STREAM_OUTPUT_BYTES / (1024 * 1024),
-                ));
-                context.request_cancel();
-                break;
-            }
             let logical_file = context.line_overrides.effective_file(
                 &map, token.span.file, token.span.lo,
             );
@@ -311,19 +273,6 @@ mod tests {
             .map(|token| token.unwrap().spelling.to_string())
             .collect::<Vec<_>>();
         assert_eq!(tokens, ["int", "answer", "=", "42", ";"]);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn streaming_rejects_oversize_root_without_reading_it() {
-        let dir = directory();
-        let root = dir.join("too_large.c");
-        let file = std::fs::File::create(&root).unwrap();
-        file.set_len((MAX_STREAM_SOURCE_BYTES + 1) as u64).unwrap();
-        let error = start(&root, &[OsString::from("-E"), OsString::from("-nostdinc")])
-            .unwrap()
-            .next().unwrap().unwrap_err();
-        assert!(error.contains("source byte limit exceeded"), "{error}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
