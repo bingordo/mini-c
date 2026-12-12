@@ -3332,7 +3332,7 @@ mod tests {
             "struct S {double x; long y;}; extern int f(int, ...); int g(void) {struct S s={1.0,2}; return f(1,s);}",
             "struct S {long x[3];}; extern int f(int, ...); int g(void) {struct S s={{1,2,3}}; return f(1,s);}",
         ] {
-            assert!(compile_source(source).is_ok(), "{source}");
+            compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
         }
         assert!(compile_source(
             "extern int puts(const char *); int main(void) { return puts(\"hello\"); }"
