@@ -11,11 +11,11 @@ internal-cpp = ["mini-c-preprocess/internal-rcc"]
 mini-c-syntax = { path = "../syntax" }
 mini-c-sema = { path = "../sema" }
 mini-c-preprocess = { path = "../preprocess" }
-cranelift-codegen = "0.136.3"
-cranelift-frontend = "0.136.3"
-cranelift-module = "0.136.3"
-cranelift-object = "0.136.3"
-cranelift-native = "0.136.3"
+cranelift-codegen = "0.138.1"
+cranelift-frontend = "0.138.1"
+cranelift-module = "0.138.1"
+cranelift-object = "0.138.1"
+cranelift-native = "0.138.1"
 # Append small SysV GP-only variadic tail thunks to Cranelift's ELF object.
 object = { version = "0.40", default-features = false, features = ["write", "elf", "std"] }
 
