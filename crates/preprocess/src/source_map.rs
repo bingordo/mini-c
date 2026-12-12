@@ -22,7 +22,7 @@ impl SourceMap {
         for segment in source.split_inclusive('\n') {
             line_starts.push(offset);
             if let Some((new_line, new_file)) = parse_marker(segment) {
-                file = new_file;
+                if let Some(new_file) = new_file { file = new_file; }
                 line = new_line;
                 origins.push(Origin {
                     file: file.clone(),
@@ -59,8 +59,9 @@ impl SourceMap {
 
 /// Recognizes both '# 42 "file" flags' and '#line 42 "file"' directives.
 /// Other directives remain ordinary lines; filenames may contain spaces.
-pub(crate) fn parse_marker(segment: &str) -> Option<(usize, String)> {
+pub(crate) fn parse_marker(segment: &str) -> Option<(usize, Option<String>)> {
     let mut s = segment.trim_start().strip_prefix('#')?.trim_start();
+    let explicit = s.starts_with("line");
     if let Some(rest) = s.strip_prefix("line") {
         if !rest.starts_with(char::is_whitespace) {
             return None;
@@ -73,6 +74,7 @@ pub(crate) fn parse_marker(segment: &str) -> Option<(usize, String)> {
     }
     let line: usize = s[..digit_count].parse().ok()?;
     s = s[digit_count..].trim_start();
+    if explicit && s.is_empty() { return Some((line, None)); }
     s = s.strip_prefix('"')?;
     let mut file = String::new();
     let mut chars = s.chars();
@@ -93,7 +95,7 @@ pub(crate) fn parse_marker(segment: &str) -> Option<(usize, String)> {
             ch => file.push(ch),
         }
     }
-    Some((line, file))
+    Some((line, Some(file)))
 }
 
 #[cfg(test)]
