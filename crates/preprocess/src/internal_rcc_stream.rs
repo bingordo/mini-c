@@ -313,7 +313,8 @@ mod tests {
                 assert!(result.unwrap_err().contains(needle));
             } else {
                 let tokens = result.unwrap();
-                assert!(tokens.iter().any(|t| t.spelling.as_ref() == "42" && t.line == 42));
+                assert!(tokens.iter().any(|t| t.spelling.as_ref() == "42"));
+                assert!(tokens.iter().any(|t| t.spelling.as_ref() == "x" && t.line == 42 && t.file.as_ref() == "logical.c"));
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
