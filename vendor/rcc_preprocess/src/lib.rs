@@ -1437,10 +1437,11 @@ impl<'a> Preprocessor<'a> {
             _ => None,
         });
         // Preserve token-only pragma semantics, including include guards and
-        // macro snapshots. Reject unmodeled layout/diagnostic directives
+        // macro snapshots and known diagnostic pragmas. Reject unmodeled layout directives
         // before they can silently change the restricted RV64 preview.
         if self.rv64_preview() && !tokens.is_empty()
-            && !matches!(first_name, Some("once" | "push_macro" | "pop_macro"))
+            && !matches!(first_name, Some("once" | "STDC" | "push_macro" | "pop_macro"))
+            && !(first_name == Some("GCC") && is_gcc_diagnostic_candidate(tokens, src))
         {
             self.dispatch_error_directive(span, "RV64 Mini-C preprocessing rejects unsupported directive #pragma");
             return;
