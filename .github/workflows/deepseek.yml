@@ -20,6 +20,7 @@ jobs:
       group: deepseek-review-${{ github.event.workflow_run.head_sha }}
       cancel-in-progress: true
     runs-on: ubuntu-24.04
+    environment: deepseek
     timeout-minutes: 45
     steps:
       # workflow_run supplies the trusted default-branch workflow commit.
