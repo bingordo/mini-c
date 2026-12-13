@@ -1013,12 +1013,12 @@ impl<'a> Preprocessor<'a> {
         // These preprocessing-only triples carry the selected RV64 ISA.
         // The placeholder Arch is not a native code-generation target.
         let rv64 = target.triple.as_str().split('-').next().unwrap_or("");
-        if matches!(rv64, "rv64i" | "rv64izmmul" | "rv64im") {
+        if matches!(rv64, "rv64i" | "rv64izmmul" | "rv64im" | "rv64izba") {
             self.install_static_predefined("__riscv", "1");
             self.install_static_predefined("__riscv_xlen", "64");
             self.install_static_predefined("__riscv_float_abi_soft", "1");
             self.install_static_predefined("__riscv_i", "2001000");
-            if rv64 != "rv64i" {
+            if matches!(rv64, "rv64im" | "rv64izmmul") {
                 self.install_static_predefined("__riscv_mul", "1");
             }
             if rv64 == "rv64im" {
@@ -1027,6 +1027,8 @@ impl<'a> Preprocessor<'a> {
                 self.install_static_predefined("__riscv_muldiv", "1");
             } else if rv64 == "rv64izmmul" {
                 self.install_static_predefined("__riscv_zmmul", "1000000");
+            } else if rv64 == "rv64izba" {
+                self.install_static_predefined("__riscv_zba", "1000000");
             }
         } else { match target.arch {
             Arch::X86_64 => {

@@ -117,7 +117,7 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options
             wasm32_target = false;
             continue;
         }
-        if let Some(isa @ ("rv64i" | "rv64izmmul" | "rv64im")) = arg.strip_prefix("--cpp-target=") {
+        if let Some(isa @ ("rv64i" | "rv64izmmul" | "rv64im" | "rv64izba")) = arg.strip_prefix("--cpp-target=") {
             // The pinned target library has no RISC-V variant. Use its LP64
             // layout with a preprocessing-only triple; predefined installation
             // recognizes this triple instead of the placeholder architecture.
@@ -438,8 +438,11 @@ int mul;
 #ifdef __riscv_div
 int div;
 #endif
+#ifdef __riscv_zba
+int zba;
+#endif
 "#).unwrap();
-        for (isa, mul, div) in [("rv64i", false, false), ("rv64izmmul", true, false), ("rv64im", true, true)] {
+        for (isa, mul, div) in [("rv64i", false, false), ("rv64izmmul", true, false), ("rv64im", true, true), ("rv64izba", false, false)] {
             let args = [OsString::from(format!("--cpp-target={isa}"))];
             let opts = options_from_args(&args).unwrap();
             assert!(opts.system_include_paths.is_empty());
@@ -449,6 +452,7 @@ int div;
             assert_eq!(&tokens[..5], ["int", "result", "=", "8", ";"]);
             assert_eq!(tokens.iter().any(|t| t == "mul"), mul);
             assert_eq!(tokens.iter().any(|t| t == "div"), div);
+            assert_eq!(tokens.iter().any(|t| t == "zba"), isa == "rv64izba");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
