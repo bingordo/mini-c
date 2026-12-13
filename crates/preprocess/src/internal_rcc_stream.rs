@@ -135,7 +135,9 @@ pub fn start(path: &Path, args: &[OsString]) -> Result<TokenStream, String> {
 fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
     -> Result<(), String>
 {
-    let opts = options_from_args(args)?;
+    let restricted = args.iter().any(|arg| arg == "--cpp-restricted-preview");
+    let cpp_args: Vec<_> = args.iter().filter(|arg| *arg != "--cpp-restricted-preview").cloned().collect();
+    let opts = options_from_args(&cpp_args)?;
     let (mut session, captured) = Session::for_test();
     session.opts = opts;
     // SourceMap still owns the root text; do not impose an artificial byte cap.
@@ -148,6 +150,7 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
         .add_file(path.to_path_buf(), Arc::from(source));
 
     let mut pp = rcc_preprocess::Preprocessor::new(&mut session);
+    if restricted { pp.restrict_preview_directives(); }
     pp.enable_large_streaming_inputs();
     pp.enable_expansion_traces();
     pp.enable_diagnostic_events();
@@ -299,7 +302,8 @@ mod tests {
         let dir = directory();
         let root = dir.join("root.c");
         let header = dir.join("local.h");
-        let args = [OsString::from("--cpp-target=rv64izba"), OsString::from("-nostdinc")];
+        let args = [OsString::from("--cpp-target=rv64izba"), OsString::from("-nostdinc"),
+            OsString::from("--cpp-restricted-preview")];
         for (source, included, expected) in [
             ("#include \"local.h\"\nint x;\n", "#pragma pack(1)\n", Some("#pragma")),
             ("#define P _Pragma(\"pack(1)\")\nP\nint x;\n", "", Some("#pragma")),
