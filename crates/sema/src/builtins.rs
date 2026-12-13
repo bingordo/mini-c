@@ -8,11 +8,17 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitCountKind { LeadingZero, TrailingZero, Population }
 
+/// Source spelling for portable fixed-width bit manipulation. The native
+/// adapter lowers these to target-neutral TypeId operations, never ISA names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitManipKind { Pdep, Pext, Bextr, Bzhi }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinId {
     Ctz32,
     BitCount(BitCountKind, crate::IntRank),
     ByteSwap(u8),
+    BitManip(BitManipKind, u8),
     Nan(u8),
     IsNan,
     IsInfSign,
@@ -36,6 +42,7 @@ pub enum LoweringClass {
     IntegerCtz,
     IntegerBitCount,
     IntegerByteSwap,
+    IntegerBitManip,
     FloatNan,
     FloatClassify,
     /// Source contract is recognized, but must not use generic call lowering.
@@ -68,7 +75,7 @@ const fn atomic(id: BuiltinId, name: &'static str, count: usize, order: usize,
 
 /// Fixed scalar-value spellings and signatures. By-address GNU spellings
 /// share the same canonical operation IDs in ADDRESS_REGISTRY below.
-pub const REGISTRY: [BuiltinSpec; 30] = [
+pub const REGISTRY: [BuiltinSpec; 38] = [
     BuiltinSpec {
         id: BuiltinId::Ctz32, name: "__builtin_ctz", argument_count: 1,
         memory_order_argument: None, failure_order_argument: None,
@@ -105,6 +112,22 @@ pub const REGISTRY: [BuiltinSpec; 30] = [
         memory_order_argument: None, failure_order_argument: None, weak_argument: None, lowering: LoweringClass::IntegerBitCount },
     BuiltinSpec { id: BuiltinId::BitCount(BitCountKind::Population, crate::IntRank::LongLong), name: "__builtin_popcountll", argument_count: 1,
         memory_order_argument: None, failure_order_argument: None, weak_argument: None, lowering: LoweringClass::IntegerBitCount },
+    BuiltinSpec { id: BuiltinId::BitManip(BitManipKind::Pdep, 32), name: "__builtin_pdep32", argument_count: 2,
+        memory_order_argument: None, failure_order_argument: None, weak_argument: None, lowering: LoweringClass::IntegerBitManip },
+    BuiltinSpec { id: BuiltinId::BitManip(BitManipKind::Pdep, 64), name: "__builtin_pdep64", argument_count: 2,
+        memory_order_argument: None, failure_order_argument: None, weak_argument: None, lowering: LoweringClass::IntegerBitManip },
+    BuiltinSpec { id: BuiltinId::BitManip(BitManipKind::Pext, 32), name: "__builtin_pext32", argument_count: 2,
+        memory_order_argument: None, failure_order_argument: None, weak_argument: None, lowering: LoweringClass::IntegerBitManip },
+    BuiltinSpec { id: BuiltinId::BitManip(BitManipKind::Pext, 64), name: "__builtin_pext64", argument_count: 2,
+        memory_order_argument: None, failure_order_argument: None, weak_argument: None, lowering: LoweringClass::IntegerBitManip },
+    BuiltinSpec { id: BuiltinId::BitManip(BitManipKind::Bextr, 32), name: "__builtin_bextr32", argument_count: 3,
+        memory_order_argument: None, failure_order_argument: None, weak_argument: None, lowering: LoweringClass::IntegerBitManip },
+    BuiltinSpec { id: BuiltinId::BitManip(BitManipKind::Bextr, 64), name: "__builtin_bextr64", argument_count: 3,
+        memory_order_argument: None, failure_order_argument: None, weak_argument: None, lowering: LoweringClass::IntegerBitManip },
+    BuiltinSpec { id: BuiltinId::BitManip(BitManipKind::Bzhi, 32), name: "__builtin_bzhi32", argument_count: 2,
+        memory_order_argument: None, failure_order_argument: None, weak_argument: None, lowering: LoweringClass::IntegerBitManip },
+    BuiltinSpec { id: BuiltinId::BitManip(BitManipKind::Bzhi, 64), name: "__builtin_bzhi64", argument_count: 2,
+        memory_order_argument: None, failure_order_argument: None, weak_argument: None, lowering: LoweringClass::IntegerBitManip },
     BuiltinSpec {
         id: BuiltinId::Nan(32), name: "__builtin_nanf", argument_count: 1,
         memory_order_argument: None, failure_order_argument: None,
@@ -151,7 +174,7 @@ pub const REGISTRY: [BuiltinSpec; 30] = [
 pub fn valid_atomic_orders(id: BuiltinId, success: u8, failure: Option<u8>) -> bool {
     if success > 5 { return false; }
     match id {
-        BuiltinId::Ctz32 | BuiltinId::ByteSwap(_) | BuiltinId::BitCount(..) | BuiltinId::Nan(_) | BuiltinId::IsNan | BuiltinId::IsInfSign | BuiltinId::AtomicIsLockFree => false,
+        BuiltinId::Ctz32 | BuiltinId::ByteSwap(_) | BuiltinId::BitCount(..) | BuiltinId::BitManip(..) | BuiltinId::Nan(_) | BuiltinId::IsNan | BuiltinId::IsInfSign | BuiltinId::AtomicIsLockFree => false,
         BuiltinId::AtomicLoadN => failure.is_none() && matches!(success, 0|1|2|5),
         BuiltinId::AtomicStoreN => failure.is_none() && matches!(success, 0|3|5),
         BuiltinId::AtomicCompareExchangeN => {
@@ -271,6 +294,11 @@ mod tests {
                 assert_eq!(spec.memory_order_argument, None);
             } else if let BuiltinId::BitCount(..)=spec.id {
                 assert_eq!(spec.argument_count,1);
+                assert_eq!(spec.memory_order_argument,None);
+            } else if let BuiltinId::BitManip(kind,bits)=spec.id {
+                assert!(matches!(bits,32|64));
+                assert_eq!(spec.lowering,LoweringClass::IntegerBitManip);
+                assert_eq!(spec.argument_count,if kind==BitManipKind::Bextr {3}else{2});
                 assert_eq!(spec.memory_order_argument,None);
             } else if let BuiltinId::Nan(bits)=spec.id {
                 assert!(matches!(bits,32|64));

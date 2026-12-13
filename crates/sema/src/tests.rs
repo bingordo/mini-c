@@ -5507,3 +5507,27 @@ fn enum_unsigned_64bit_boundaries() {
     reject("enum U { A=18446744073709551615ULL, B };", "enumerator value out of range");
     reject("enum U { A=-1, B=18446744073709551615ULL };", "enum range has no compatible integer type");
 }
+
+#[test]
+fn portable_bitmanip_builtins_preserve_width_arity_and_checked_operands() {
+    use builtins::BitManipKind::*;
+    for (name,kind,bits,arity) in [
+        ("__builtin_pdep32",Pdep,32,2),("__builtin_pdep64",Pdep,64,2),
+        ("__builtin_pext32",Pext,32,2),("__builtin_pext64",Pext,64,2),
+        ("__builtin_bextr32",Bextr,32,3),("__builtin_bextr64",Bextr,64,3),
+        ("__builtin_bzhi32",Bzhi,32,2),("__builtin_bzhi64",Bzhi,64,2),
+    ] {
+        let args=if arity==3 {"1,2,3"} else {"1,2"};
+        let return_ty=if bits==64 {"unsigned long"} else {"unsigned"};
+        let source=format!("{return_ty} f(void){{return {name}({args});}}");
+        let items=check(&source).unwrap();
+        let CheckedItem::Function(fun)=&items[0] else {panic!("function")};
+        let CheckedStmt::Block(stmts)=&fun.body else {panic!("block")};
+        let CheckedStmt::Return(Some(result))=&stmts[0] else {panic!("return")};
+        let CheckedExprKind::BuiltinBitManip(actual,width,operands)=&result.kind else {panic!("bitmanip: {:?}",result.kind)};
+        assert_eq!((*actual,*width,operands.len()),(kind,bits,arity));
+        assert!(operands.iter().all(|op|matches!(op.ty.unqualified(),
+            CType::Integer{unsigned:true,..})));
+        reject(&format!("unsigned f(void){{return {name}(1);}}"),"expects exactly");
+    }
+}
