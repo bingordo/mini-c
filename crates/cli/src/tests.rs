@@ -509,3 +509,31 @@ int g(void) { int diagnosed = 0; return 1; }
     std::fs::remove_file(path).unwrap();
     assert!(result.is_ok(), "{result:?}");
 }
+
+    #[test]
+    fn ast_dump_cli_streams_switches() {
+        let options = parse_options(["check", "--cpp=none", "-std=gnu11", "--dump-ast", "out.ast", "in.c"].into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(options.ast_dump.as_deref(), Some("out.ast"));
+        let path = std::env::temp_dir().join(format!("mini-c-ast-test-{}.c", std::process::id()));
+        fs::write(&path, "typedef int T; int f(T x) { switch (x) { case 1 ... 3: return 7; default: return 0; } }").unwrap();
+        let mut out = Vec::new();
+        let result = dump_ast(path.to_str().unwrap(), None, options.mode, false, &mut out);
+        fs::remove_file(path).unwrap();
+        result.unwrap();
+        let text = String::from_utf8(out).unwrap();
+        for expected in ["typedef \"T\"", "switch\n", "case\n", "high\n", "default\n"] {
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn checked_ast_evaluates_switch_ranges() {
+        let path = std::env::temp_dir().join(format!("mini-c-checked-ast-{}.c", std::process::id()));
+        fs::write(&path, "int f(unsigned char x) { switch (x) { case 1+1 ... 4+1: return 7; default: return 0; } }").unwrap();
+        let mut out = Vec::new();
+        let result = dump_ast(path.to_str().unwrap(), None, GnuExtensions::Enabled, true, &mut out);
+        fs::remove_file(path).unwrap();
+        result.unwrap();
+        let text = String::from_utf8(out).unwrap();
+        for expected in ["ast 1 mini-c checked", "switch\n", "type int unsigned=false", "case 2..=5", "default\n"] { assert!(text.contains(expected), "{text}"); }
+    }
