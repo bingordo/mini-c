@@ -1,0 +1,13 @@
+name: DeepSeek pull request startup probe
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo 'Ordinary pull_request reached hosted runner'
