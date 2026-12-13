@@ -71,6 +71,8 @@ pub enum DiagnosticPragmaEvent {
 pub struct Preprocessor<'a> {
     /// Compilation session (source map, diagnostics, options).
     pub session: &'a mut Session,
+    /// Explicit restricted integer-source preview policy, independent of target macros.
+    restricted_directives: bool,
     /// All known macros.
     pub macros: MacroTable,
     /// Include-guard cache: file -> guard symbol.
@@ -190,6 +192,7 @@ impl<'a> Preprocessor<'a> {
         let diagnostic_warning_config = session.opts.warning_config.clone();
         Self {
             session,
+            restricted_directives: false,
             macros: MacroTable::default(),
             include_guards: FxHashMap::default(),
             guard_scanned: FxHashMap::default(),
@@ -226,6 +229,23 @@ impl<'a> Preprocessor<'a> {
             track_expansions: false,
             output_traces: Vec::new(),
         }
+    }
+
+    /// Opt into the compiler's restricted integer-source directive policy.
+    /// Unsupported directives are errors, but ordinary preprocessing (even
+    /// with RV64 target macros) retains its full directive semantics.
+    pub fn restrict_preview_directives(&mut self) {
+        self.restricted_directives = true;
+    }
+
+    /// Report a preview admission error without treating it as a C #error.
+    fn reject_preview_directive(&mut self, span: Span, name: &str) {
+        let mut diagnostic = error_directive(span,
+            &format!("RV64 Mini-C preprocessing rejects unsupported directive #{name}"));
+        diagnostic.code = None;
+        diagnostic.message = format!("RV64 Mini-C preprocessing rejects unsupported directive #{name}");
+        diagnostic.notes.clear();
+        self.session.handler.emit(&diagnostic);
     }
 
     /// Increase the cumulative resource ceilings for the opt-in bounded
@@ -1309,6 +1329,9 @@ impl<'a> Preprocessor<'a> {
                     &header, is_system, span, line[0].span.file, emitted_tokens, sink,
                 );
             }
+            Ok(directive::Directive::IncludeNext { span, .. }) if self.restricted_directives => {
+                self.reject_preview_directive(span, "include_next");
+            }
             Ok(directive::Directive::IncludeNext { span, is_system, header }) => {
                 self.process_include_next_with_sink(
                     &header, is_system, span, line[0].span.file, emitted_tokens, sink,
@@ -1334,6 +1357,9 @@ impl<'a> Preprocessor<'a> {
             }
             Ok(directive::Directive::Error { span, message }) => {
                 self.dispatch_error_directive(span, &message);
+            }
+            Ok(directive::Directive::Warning { span, .. }) if self.restricted_directives => {
+                self.reject_preview_directive(span, "warning");
             }
             Ok(directive::Directive::Warning { span, message }) => {
                 self.dispatch_warning_directive(span, &message);
@@ -1420,6 +1446,16 @@ impl<'a> Preprocessor<'a> {
             PpTokenKind::Ident => Some(&src[tok.span.lo.0 as usize..tok.span.hi.0 as usize]),
             _ => None,
         });
+        // Preserve token-only pragma semantics, including include guards and
+        // macro snapshots and known diagnostic pragmas. Reject unmodeled layout directives
+        // before they can silently change the restricted RV64 preview.
+        if self.restricted_directives && !tokens.is_empty()
+            && !matches!(first_name, Some("once" | "STDC" | "push_macro" | "pop_macro"))
+            && !(first_name == Some("GCC") && is_gcc_diagnostic_candidate(tokens, src))
+        {
+            self.reject_preview_directive(span, "pragma");
+            return;
+        }
         match first_name {
             // Bare `#pragma` (no body) — silently ignored, matching
             // gcc/clang. Nothing to warn about.

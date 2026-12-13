@@ -135,7 +135,9 @@ pub fn start(path: &Path, args: &[OsString]) -> Result<TokenStream, String> {
 fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
     -> Result<(), String>
 {
-    let opts = options_from_args(args)?;
+    let restricted = args.iter().any(|arg| arg == "--cpp-restricted-preview");
+    let cpp_args: Vec<_> = args.iter().filter(|arg| *arg != "--cpp-restricted-preview").cloned().collect();
+    let opts = options_from_args(&cpp_args)?;
     let (mut session, captured) = Session::for_test();
     session.opts = opts;
     // SourceMap still owns the root text; do not impose an artificial byte cap.
@@ -148,6 +150,7 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
         .add_file(path.to_path_buf(), Arc::from(source));
 
     let mut pp = rcc_preprocess::Preprocessor::new(&mut session);
+    if restricted { pp.restrict_preview_directives(); }
     pp.enable_large_streaming_inputs();
     pp.enable_expansion_traces();
     pp.enable_diagnostic_events();
@@ -292,6 +295,38 @@ mod tests {
         );
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn rv64_directives_are_validated_in_active_stream_including_headers() {
+        let dir = directory();
+        let root = dir.join("root.c");
+        let header = dir.join("local.h");
+        let args = [OsString::from("--cpp-target=rv64izba"), OsString::from("-nostdinc"),
+            OsString::from("--cpp-restricted-preview")];
+        for (source, included, expected) in [
+            ("#include \"local.h\"\nint x;\n", "#pragma pack(1)\n", Some("#pragma")),
+            ("#define P _Pragma(\"pack(1)\")\nP\nint x;\n", "", Some("#pragma")),
+            ("#warning unsupported\nint x;\n", "", Some("#warning")),
+            ("#define W warning\n#W unsupported\nint x;\n", "", Some("unknown")),
+            ("#define X include_next\n#X \"local.h\"\nint x;\n", "", Some("unknown")),
+            ("#include_next \"local.h\"\nint x;\n", "", Some("#include_next")),
+            ("#pragma STDC FP_CONTRACT OFF\n#pragma GCC diagnostic push\n#pragma GCC diagnostic pop\n#line 42 \"logical.c\"\nint x = __LINE__;\n", "", None),
+            ("#include \"local.h\"\n#include \"local.h\"\n#pragma push_macro(\"A\")\n#define A 1\n#pragma pop_macro(\"A\")\n#ifdef A\n#error macro leaked\n#endif\n#line 42 \"logical.c\"\nint x = __LINE__;\n", "#pragma once\n", None),
+            ("#if 0\n#pragma pack(1)\n#endif\n#line 42 \"logical.c\"\nint x = __LINE__;\n", "", None),
+        ] {
+            std::fs::write(&root, source).unwrap();
+            std::fs::write(&header, included).unwrap();
+            let result = start(&root, &args).unwrap().collect::<Result<Vec<_>, _>>();
+            if let Some(needle) = expected {
+                assert!(result.unwrap_err().contains(needle));
+            } else {
+                let tokens = result.unwrap();
+                assert!(tokens.iter().any(|t| t.spelling.as_ref() == "42"));
+                assert!(tokens.iter().any(|t| t.spelling.as_ref() == "x" && t.line == 42 && t.file.as_ref() == "logical.c"));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
