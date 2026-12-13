@@ -295,6 +295,31 @@ mod tests {
     }
 
     #[test]
+    fn rv64_directives_are_validated_in_active_stream_including_headers() {
+        let dir = directory();
+        let root = dir.join("root.c");
+        let header = dir.join("local.h");
+        let args = [OsString::from("--cpp-target=rv64izba"), OsString::from("-nostdinc")];
+        for (source, included, expected) in [
+            ("#include \"local.h\"\nint x;\n", "#pragma pack(1)\n", Some("#pragma")),
+            ("#define P _Pragma(\"pack(1)\")\nP\nint x;\n", "", Some("#pragma")),
+            ("#warning unsupported\nint x;\n", "", Some("#warning")),
+            ("#if 0\n#pragma pack(1)\n#endif\n#line 42 \"logical.c\"\nint x = __LINE__;\n", "", None),
+        ] {
+            std::fs::write(&root, source).unwrap();
+            std::fs::write(&header, included).unwrap();
+            let result = start(&root, &args).unwrap().collect::<Result<Vec<_>, _>>();
+            if let Some(needle) = expected {
+                assert!(result.unwrap_err().contains(needle));
+            } else {
+                let tokens = result.unwrap();
+                assert!(tokens.iter().any(|t| t.spelling.as_ref() == "42" && t.line == 42));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn streaming_accepts_root_larger_than_legacy_sixteen_megabytes() {
         let dir = directory();
         let root = dir.join("large.c");

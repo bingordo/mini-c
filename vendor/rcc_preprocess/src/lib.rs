@@ -1243,6 +1243,16 @@ impl<'a> Preprocessor<'a> {
             return Vec::new();
         }
 
+        if self.rv64_preview() {
+            for name in ["include_next", "warning"] {
+                if is_directive_named(line, src, name) {
+                    self.dispatch_error_directive(line[0].span,
+                        &format!("RV64 Mini-C preprocessing rejects unsupported directive #{name}"));
+                    return Vec::new();
+                }
+            }
+        }
+
         // C99 §6.10.4: the tokens after `#line` are macro-expanded
         // before the directive body is interpreted. The generic
         // directive parser intentionally works on raw tokens, so this
@@ -1415,7 +1425,19 @@ impl<'a> Preprocessor<'a> {
     /// - Anything else (including a bare `#pragma` with no tokens)
     ///   is unknown; we warn with W0001 and proceed. Warnings do
     ///   **not** bump `Handler::has_errors`.
+    /// RV64's checked source preview cannot admit pragma-dependent semantics.
+    fn rv64_preview(&self) -> bool {
+        matches!(self.session.opts.target.triple.as_str().split('-').next(),
+            Some("rv64i" | "rv64im" | "rv64izmmul" | "rv64izba"))
+    }
+
     fn dispatch_pragma_directive(&mut self, span: Span, tokens: &[PpToken], src: &str) {
+        // Also covers macro-expanded _Pragma, including in included headers.
+        // The null directive is an ordinary no-op.
+        if self.rv64_preview() && !tokens.is_empty() {
+            self.dispatch_error_directive(span, "RV64 Mini-C preprocessing rejects unsupported directive #pragma");
+            return;
+        }
         let first_name = tokens.first().and_then(|tok| match tok.kind {
             PpTokenKind::Ident => Some(&src[tok.span.lo.0 as usize..tok.span.hi.0 as usize]),
             _ => None,
