@@ -405,7 +405,7 @@ impl CheckedStmt {
     }
 }
 impl CheckedItem {
-    fn contains_memory_qualifier(&self,has:fn(&CType)->bool)->bool {
+    pub fn contains_memory_qualifier(&self,has:fn(&CType)->bool)->bool {
         match self {
             Self::Declaration(decl) => decl.contains_memory_qualifier(has),
             Self::Typedef {ty,..} => has(ty),
