@@ -304,6 +304,8 @@ mod tests {
             ("#include \"local.h\"\nint x;\n", "#pragma pack(1)\n", Some("#pragma")),
             ("#define P _Pragma(\"pack(1)\")\nP\nint x;\n", "", Some("#pragma")),
             ("#warning unsupported\nint x;\n", "", Some("#warning")),
+            ("#define W warning\n#W unsupported\nint x;\n", "", Some("unknown")),
+            ("#define X include_next\n#X \"local.h\"\nint x;\n", "", Some("unknown")),
             ("#include_next \"local.h\"\nint x;\n", "", Some("#include_next")),
             ("#pragma STDC FP_CONTRACT OFF\n#pragma GCC diagnostic push\n#pragma GCC diagnostic pop\n#line 42 \"logical.c\"\nint x = __LINE__;\n", "", None),
             ("#include \"local.h\"\n#include \"local.h\"\n#pragma push_macro(\"A\")\n#define A 1\n#pragma pop_macro(\"A\")\n#ifdef A\n#error macro leaked\n#endif\n#line 42 \"logical.c\"\nint x = __LINE__;\n", "#pragma once\n", None),

@@ -1243,16 +1243,6 @@ impl<'a> Preprocessor<'a> {
             return Vec::new();
         }
 
-        if self.rv64_preview() {
-            for name in ["include_next", "warning"] {
-                if is_directive_named(line, src, name) {
-                    self.dispatch_error_directive(line[0].span,
-                        &format!("RV64 Mini-C preprocessing rejects unsupported directive #{name}"));
-                    return Vec::new();
-                }
-            }
-        }
-
         // C99 §6.10.4: the tokens after `#line` are macro-expanded
         // before the directive body is interpreted. The generic
         // directive parser intentionally works on raw tokens, so this
@@ -1319,6 +1309,10 @@ impl<'a> Preprocessor<'a> {
                     &header, is_system, span, line[0].span.file, emitted_tokens, sink,
                 );
             }
+            Ok(directive::Directive::IncludeNext { span, .. }) if self.rv64_preview() => {
+                self.dispatch_error_directive(span,
+                    "RV64 Mini-C preprocessing rejects unsupported directive #include_next");
+            }
             Ok(directive::Directive::IncludeNext { span, is_system, header }) => {
                 self.process_include_next_with_sink(
                     &header, is_system, span, line[0].span.file, emitted_tokens, sink,
@@ -1344,6 +1338,10 @@ impl<'a> Preprocessor<'a> {
             }
             Ok(directive::Directive::Error { span, message }) => {
                 self.dispatch_error_directive(span, &message);
+            }
+            Ok(directive::Directive::Warning { span, .. }) if self.rv64_preview() => {
+                self.dispatch_error_directive(span,
+                    "RV64 Mini-C preprocessing rejects unsupported directive #warning");
             }
             Ok(directive::Directive::Warning { span, message }) => {
                 self.dispatch_warning_directive(span, &message);
