@@ -1222,7 +1222,7 @@ impl<'a> Parser<'a> {
                     format!("unsupported GNU attribute '{}' (possible ABI or semantic effect)",
                         token.text.as_ref()))),
             }
-            if !function && !matches!(name,"mode"|"aligned") {
+            if !function && !matches!(name,"mode"|"aligned"|"weak"|"visibility"|"compiler_comdat") {
                 return Err(Diagnostic::coded(token.span,
                     DiagnosticCode::SyntaxInvalidDeclaration,
                     "GNU function attribute requires a function declarator"));
