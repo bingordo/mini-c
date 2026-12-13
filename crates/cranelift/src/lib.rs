@@ -596,6 +596,7 @@ impl Compiler {
             CheckedExprKind::StaticCompoundLiteral { symbol, initializer } => {
                 if !self.data.contains_key(symbol) {
                     self.declare_object(CheckedDecl {
+                        symbol_attributes: Default::default(),
                         runtime_bounds: Box::default(),
                         name: symbol.clone(),
                         storage: StorageClass::Static,
@@ -762,6 +763,15 @@ impl Compiler {
 
     /// Register declarations and compile one complete checked function.
     pub fn add(&mut self, item: CheckedItem) -> Result<()> {
+        // Do not silently emit strong/default-visible symbols for unsupported ELF attributes.
+        let attributes = match &item {
+            CheckedItem::Declaration(d) => d.symbol_attributes,
+            CheckedItem::Function(f) => f.symbol_attributes,
+            _ => Default::default(),
+        };
+        if attributes != Default::default() {
+            return Err("Cranelift does not yet support GNU ELF symbol attributes".into());
+        }
         // Type-only declarations have already been checked and emit no
         // storage, ABI signature or memory operation. Keep the checker-owned
         // qualifier intact; any subsequent executable use is checked below.
@@ -840,6 +850,7 @@ impl Compiler {
                 // have been seen; a non-inline or extern declaration makes
                 // this TU responsible for emitting the external definition.
                 self.add(CheckedItem::Declaration(CheckedDecl {
+                    symbol_attributes: function.symbol_attributes,
                     runtime_bounds: Box::default(),
                     storage: StorageClass::Default, is_inline: true,
                     name: function.name.clone(), ty: function.signature.clone(),
@@ -1003,6 +1014,7 @@ impl Compiler {
                 unsigned: !Target::default().char_is_signed }.with_const()),
             Some(bytes_len));
         self.declare_object(CheckedDecl {
+                        symbol_attributes: Default::default(),
             runtime_bounds: Box::default(),
             storage: StorageClass::Static,
             is_inline: false,
