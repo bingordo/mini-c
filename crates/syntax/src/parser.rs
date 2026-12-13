@@ -1602,16 +1602,15 @@ impl<'a> Parser<'a> {
             let init=Some(self.parse_initializer()?);
             let end=self.expect(";")?.span.hi;
             self.scopes.declare(&name,Binding::Ordinary);
-            return Ok(vec![Decl{storage,is_inline:false,name,name_span,ty,asm_label:None,init,
+            return Ok(vec![Decl{symbol_attributes: SymbolAttributes::default(),storage,is_inline:false,name,name_span,ty,asm_label:None,init,
                 span:Span{lo:marker.span.lo,hi:end}}]);
         }
         let (base, start) = self.parse_type()?
             .ok_or_else(|| Diagnostic::new(self.eof_span(), "expected type"))?;
         let mut declarations = Vec::new();
         loop {
-            let mut symbol_attributes = prefix_attributes;
             let (name, mut ty, _, name_span) =
-                self.parse_declarator_with_attributes(false, false, Some(&mut symbol_attributes))?.finish(base.clone());
+                self.parse_declarator_shape(false)?.finish(base.clone());
             self.parse_local_declarator_attributes(&mut ty)?;
             self.scopes.declare(&name,
                 if is_typedef { Binding::Typedef } else { Binding::Ordinary });
@@ -2439,8 +2438,9 @@ impl Parser<'_> {
         if let Some((base, start, storage, is_typedef, is_inline, prefix_attributes)) =
             self.pending_file_group.take()
         {
+            let mut symbol_attributes = prefix_attributes;
             let (name, mut ty, _, name_span) =
-                self.parse_declarator_shape(false)?.finish(base.clone());
+                self.parse_declarator_with_attributes(false, false, Some(&mut symbol_attributes))?.finish(base.clone());
             let asm_label = self.parse_asm_linkage_label()?;
             if is_inline &&
                 !matches!(&ty, Type::Function { .. } | Type::VariadicFunction { .. } | Type::UnprototypedFunction { .. })
