@@ -35,13 +35,14 @@ impl<'a> TokenSource<'a> for PreprocessedTokens<'a> {
         let (file, line, cursor) = (&mut self.file, &mut self.line, &mut self.cursor);
         let policy = &self.warning_policy;
         let mut policy_error = None;
+        let mut marker_pending = false;
         let token = self.scanner.next_token_with_directives(scopes, |end, directive| {
             if let Some((next_line, next_file)) = parse_marker(directive) {
                 if let Some(next_file) = next_file { *file = next_file.into(); }
-                // Callback offset excludes the newline; the next token's
-                // gap includes it. GCC markers denote the following line.
-                *line = next_line.saturating_sub(1);
+                // GCC markers denote the following line, including line zero.
+                *line = next_line;
                 *cursor = end;
+                marker_pending = true;
             }
             if let Some(policy) = policy {
                 if let Err(message) = policy.borrow_mut().apply_directive(end, directive) {
@@ -51,7 +52,8 @@ impl<'a> TokenSource<'a> for PreprocessedTokens<'a> {
         })?;
         if let Some(error) = policy_error { return Err(error); }
         if let Some(token) = token {
-            *line += source.as_bytes()[*cursor..token.span.lo].iter().filter(|&&b| b == b'\n').count();
+            let newlines = source.as_bytes()[*cursor..token.span.lo].iter().filter(|&&b| b == b'\n').count();
+            *line = line.saturating_add(newlines.saturating_sub(usize::from(marker_pending)));
             *cursor = token.span.hi;
             self.origins.borrow_mut().push(TokenOrigin {
                 output_start: token.span.lo, output_end: token.span.hi,
@@ -70,6 +72,17 @@ impl<'a> TokenSource<'a> for PreprocessedTokens<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gcc_zero_line_marker_and_blank_lines() {
+        let source: Arc<str> = "# 0 \"builtin.h\"\nint a;\n\nint b;\n".into();
+        let origins = Rc::new(RefCell::new(TokenOrigins::default()));
+        let mut tokens = PreprocessedTokens::new(&source, "input.i", origins.clone());
+        while tokens.next_token(None).unwrap().is_some() {}
+        let map = origins.borrow();
+        assert_eq!(map.lookup(source.find("int a").unwrap()).unwrap().line, 0);
+        assert_eq!(map.lookup(source.find("int b").unwrap()).unwrap().line, 2);
+    }
+
     #[test]
     fn markers_are_consumed_with_tokens_not_in_a_prepass() {
         let source: Arc<str> = "# 8 \"header.h\" 1\nint a;\n#line 42 \"main.c\"\nint b;\n#line 90\nint c;\n".into();
