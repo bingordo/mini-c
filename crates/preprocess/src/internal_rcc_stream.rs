@@ -304,6 +304,8 @@ mod tests {
             ("#include \"local.h\"\nint x;\n", "#pragma pack(1)\n", Some("#pragma")),
             ("#define P _Pragma(\"pack(1)\")\nP\nint x;\n", "", Some("#pragma")),
             ("#warning unsupported\nint x;\n", "", Some("#warning")),
+            ("#include_next \"local.h\"\nint x;\n", "", Some("#include_next")),
+            ("#include \"local.h\"\n#include \"local.h\"\n#pragma push_macro(\"A\")\n#define A 1\n#pragma pop_macro(\"A\")\n#ifdef A\n#error macro leaked\n#endif\n#line 42 \"logical.c\"\nint x = __LINE__;\n", "#pragma once\n", None),
             ("#if 0\n#pragma pack(1)\n#endif\n#line 42 \"logical.c\"\nint x = __LINE__;\n", "", None),
         ] {
             std::fs::write(&root, source).unwrap();

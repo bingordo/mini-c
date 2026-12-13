@@ -1432,16 +1432,19 @@ impl<'a> Preprocessor<'a> {
     }
 
     fn dispatch_pragma_directive(&mut self, span: Span, tokens: &[PpToken], src: &str) {
-        // Also covers macro-expanded _Pragma, including in included headers.
-        // The null directive is an ordinary no-op.
-        if self.rv64_preview() && !tokens.is_empty() {
-            self.dispatch_error_directive(span, "RV64 Mini-C preprocessing rejects unsupported directive #pragma");
-            return;
-        }
         let first_name = tokens.first().and_then(|tok| match tok.kind {
             PpTokenKind::Ident => Some(&src[tok.span.lo.0 as usize..tok.span.hi.0 as usize]),
             _ => None,
         });
+        // Preserve token-only pragma semantics, including include guards and
+        // macro snapshots. Reject unmodeled layout/diagnostic directives
+        // before they can silently change the restricted RV64 preview.
+        if self.rv64_preview() && !tokens.is_empty()
+            && !matches!(first_name, Some("once" | "push_macro" | "pop_macro"))
+        {
+            self.dispatch_error_directive(span, "RV64 Mini-C preprocessing rejects unsupported directive #pragma");
+            return;
+        }
         match first_name {
             // Bare `#pragma` (no body) — silently ignored, matching
             // gcc/clang. Nothing to warn about.
