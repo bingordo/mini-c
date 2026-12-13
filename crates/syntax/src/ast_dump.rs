@@ -31,7 +31,7 @@ pub fn dump_item<W: Write>(out: &mut W, item: &ExternalItem) -> io::Result<()> {
     }
 }
 
-fn storage(s: StorageClass) -> &'static str {
+pub fn storage(s: StorageClass) -> &'static str {
     match s {
         StorageClass::Default => "default", StorageClass::Extern => "extern",
         StorageClass::Static => "static", StorageClass::Register => "register",
@@ -39,25 +39,25 @@ fn storage(s: StorageClass) -> &'static str {
         StorageClass::StaticThreadLocal => "static-thread-local",
     }
 }
-fn rank(r: FloatRank) -> &'static str {
+pub fn rank(r: FloatRank) -> &'static str {
     match r { FloatRank::Float => "float", FloatRank::Double => "double",
         FloatRank::LongDouble => "long-double", FloatRank::Float128 => "float128" }
 }
-fn tag_kind(k: TagKind) -> &'static str {
+pub fn tag_kind(k: TagKind) -> &'static str {
     match k { TagKind::Struct => "struct", TagKind::Union => "union", TagKind::Enum => "enum" }
 }
-fn binary(op: BinOp) -> &'static str {
+pub fn binary(op: BinOp) -> &'static str {
     match op { BinOp::Add=>"add", BinOp::Sub=>"sub", BinOp::Mul=>"mul", BinOp::Div=>"div",
         BinOp::Mod=>"mod", BinOp::Eq=>"eq", BinOp::Ne=>"ne", BinOp::Lt=>"lt", BinOp::Le=>"le",
         BinOp::Gt=>"gt", BinOp::Ge=>"ge", BinOp::And=>"and", BinOp::Or=>"or",
         BinOp::BitAnd=>"bit-and", BinOp::BitOr=>"bit-or", BinOp::BitXor=>"bit-xor",
         BinOp::Shl=>"shl", BinOp::Shr=>"shr" }
 }
-fn unary(op: UnOp) -> &'static str {
+pub fn unary(op: UnOp) -> &'static str {
     match op { UnOp::Plus=>"plus", UnOp::Neg=>"neg", UnOp::Not=>"not",
         UnOp::BitNot=>"bit-not", UnOp::Address=>"address", UnOp::Deref=>"deref" }
 }
-fn attrs<W: Write>(w: &mut TreeWriter<W>, a: SymbolAttributes, span: Option<Span>) -> io::Result<()> {
+pub fn attrs<W: Write>(w: &mut TreeWriter<W>, a: SymbolAttributes, span: Option<Span>) -> io::Result<()> {
     if a.weak { line!(w, "weak")?; }
     if a.comdat { line!(w, "comdat")?; }
     if let Some(v)=a.visibility {

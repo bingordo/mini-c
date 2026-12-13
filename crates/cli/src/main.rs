@@ -123,8 +123,8 @@ fn check_recovering_mode(path:&str,cpp:Option<&preprocess::Config>,max_errors:us
     }).collect::<Vec<_>>().join("\n"))
 }
 
-// Parse-only dump, deliberately independent of semantic checking.
-fn dump_ast(path: &str, cpp: Option<&preprocess::Config>, mode: GnuExtensions, out: &mut impl Write) -> Result<(), String> {
+// Stream syntax or checked items without retaining a translation-unit tree.
+fn dump_ast(path: &str, cpp: Option<&preprocess::Config>, mode: GnuExtensions, checked: bool, out: &mut impl Write) -> Result<(), String> {
     let (source, origins) = match cpp {
         Some(config) => preprocess::file_with_origins(Path::new(path), config)
             .map_err(|e| format!("{path}: {e}"))?,
@@ -134,12 +134,17 @@ fn dump_ast(path: &str, cpp: Option<&preprocess::Config>, mode: GnuExtensions, o
     let map = cpp.map(|_| SourceMap::from_preprocessed(&source, path));
     let mut parser = Parser::new_with_spans(&source).with_gnu_extensions(mode);
     let io_error = |e: std::io::Error| format!("AST dump: {e}");
-    mini_c_syntax::ast_dump::dump_header(out).map_err(io_error)?;
+    let mut checker = checked.then(|| Checker::new(Target::default()).expect("valid default target"));
+    if checked { mini_c_sema::ast_dump::dump_header(out) } else { mini_c_syntax::ast_dump::dump_header(out) }.map_err(io_error)?;
     while let Some(item) = parser.next_item().map_err(|error| {
         render_diagnostic(&file, map.as_ref(), &origins, &error, "error", "")
     })? {
-        mini_c_syntax::ast_dump::dump_item(out, &item).map_err(io_error)?;
+        if let Some(checker) = &mut checker {
+            let item = checker.check_item(item).map_err(|error| render_diagnostic(&file, map.as_ref(), &origins, &error, "error", ""))?;
+            mini_c_sema::ast_dump::dump_item(out, &item).map_err(io_error)?;
+        } else { mini_c_syntax::ast_dump::dump_item(out, &item).map_err(io_error)?; }
     }
+    if let Some(checker) = &mut checker { checker.finish_translation_unit().map_err(|error| render_diagnostic(&file, map.as_ref(), &origins, &error, "error", ""))?; }
     out.flush().map_err(io_error)
 }
 
@@ -148,7 +153,7 @@ fn usage() {
         "usage: mini-c check [--cpp=internal|--cpp=internal-stream|--cpp=cc|--cpp=none|--cpp=clang|--cpp=<path>] \
          [-I<dir>|-I <dir>] [-D<name>[=<value>]|-D <name>[=<value>]] \
          [-U<name>|-U <name>] [--cpp-arg=<arg>] \
-         [-std=c11|-std=gnu11] [--dump-ast FILE] [--max-errors=<positive integer>] [-w|-Wall|-Wextra|-Werror|-Wno-*] [--] <file.c> [file.c ...]"
+         [-std=c11|-std=gnu11] [--dump-ast FILE] [--ast-stage=syntax|checked] [--max-errors=<positive integer>] [-w|-Wall|-Wextra|-Werror|-Wno-*] [--] <file.c> [file.c ...]"
     );
 }
 
@@ -162,6 +167,7 @@ struct Options {
     mode:GnuExtensions,
     paths: Vec<String>,
     ast_dump: Option<String>,
+    ast_checked: bool,
 }
 
 fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
@@ -173,6 +179,7 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, Stri
     let mut paths = Vec::new();
     let mut max_errors = None;
     let mut ast_dump = None;
+    let mut ast_stage = None;
     let mut warnings = WarningPolicy::default();
     let mut mode=GnuExtensions::Disabled;
     let mut std_flag="-std=c11".to_owned();
@@ -184,8 +191,12 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, Stri
         }
         if arg == "--" {
             end_options = true;
+        } else if let Some(stage) = arg.strip_prefix("--ast-stage=") {
+            if ast_stage.is_some() { return Err("duplicate --ast-stage".into()); }
+            ast_stage = Some(match stage { "syntax" => false, "checked" => true, _ => return Err("expected --ast-stage=syntax|checked".into()) });
         } else if arg == "--dump-ast" {
-            if ast_dump.is_some() { return Err("duplicate --dump-ast".into()); }
+            if ast_stage.is_some() && ast_dump.is_none() { return Err("--ast-stage requires --dump-ast".into()); }
+    if ast_dump.is_some() { return Err("duplicate --dump-ast".into()); }
             ast_dump = Some(args.next().ok_or("missing --dump-ast file")?);
         } else if let Some(value) = arg.strip_prefix("--max-errors=") {
             match value.parse::<usize>() {
@@ -218,7 +229,7 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, Stri
             return Err("--dump-ast does not yet support --cpp=internal-stream".into());
         }
     }
-    Ok(Options { cpp, max_errors, warnings, mode, paths, ast_dump })
+    Ok(Options { cpp, max_errors, warnings, mode, paths, ast_dump, ast_checked: ast_stage.unwrap_or(false) })
 }
 
 fn main() -> ExitCode {
@@ -236,7 +247,7 @@ fn main() -> ExitCode {
             .map_err(|e| format!("{output}: {e}"))
             .and_then(|file| {
                 let mut writer = BufWriter::new(file);
-                let result = dump_ast(&options.paths[0], options.cpp.as_ref(), options.mode, &mut writer);
+                let result = dump_ast(&options.paths[0], options.cpp.as_ref(), options.mode, options.ast_checked, &mut writer);
                 drop(writer);
                 if result.is_err() { let _ = fs::remove_file(output); }
                 result

@@ -2,6 +2,7 @@
 //! A caller delivers one external item at a time; completed function ASTs are
 //! never retained in the checker. No filesystem, global state or output side effects.
 pub mod types;
+pub mod ast_dump;
 pub mod const_eval;
 pub mod float_literal;
 pub mod builtins;
