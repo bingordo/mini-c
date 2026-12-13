@@ -1,5 +1,6 @@
 //! Unresolved syntax AST dump; byte spans refer to the parsed input.
 use crate::ast::*;
+use crate::stream::ExternalItem;
 use crate::tree_text::{Quoted, TreeWriter};
 use std::io::{self, Write};
 
@@ -11,11 +12,13 @@ pub fn dump_header<W: Write>(out: &mut W) -> io::Result<()> {
     writeln!(out, "ast 1 mini-c syntax")
 }
 
-pub fn dump_item<W: Write>(out: &mut W, item: &Item) -> io::Result<()> {
+pub fn dump_item<W: Write>(out: &mut W, item: &ExternalItem) -> io::Result<()> {
     let mut w = TreeWriter::new(out);
     match item {
-        Item::Global(d) => decl(&mut w, "global", d),
-        Item::Function(f) => {
+        ExternalItem::Declaration(d) => decl(&mut w, "global", d),
+        ExternalItem::Typedef(d) => decl(&mut w, "typedef", d),
+        ExternalItem::Tag(t) => { line!(w, "tag-decl")?; w.children(|w| ty(w, t)) }
+        ExternalItem::Function(f) => {
             line!(w, "function {} storage={} inline={} old-style={} @{}..{}", Quoted(&f.name), storage(f.storage), f.is_inline, f.old_style, f.span.lo, f.span.hi)?;
             w.children(|w| {
                 attrs(w, f.symbol_attributes, f.name_span)?;

@@ -6,6 +6,7 @@ use mini_c_syntax::source::SourceFile;
 use mini_c_syntax::stream::ItemSource;
 use std::env;
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -122,12 +123,32 @@ fn check_recovering_mode(path:&str,cpp:Option<&preprocess::Config>,max_errors:us
     }).collect::<Vec<_>>().join("\n"))
 }
 
+// Parse-only dump, deliberately independent of semantic checking.
+fn dump_ast(path: &str, cpp: Option<&preprocess::Config>, mode: GnuExtensions, out: &mut impl Write) -> Result<(), String> {
+    let (source, origins) = match cpp {
+        Some(config) => preprocess::file_with_origins(Path::new(path), config)
+            .map_err(|e| format!("{path}: {e}"))?,
+        None => (fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?, Default::default()),
+    };
+    let file = SourceFile::new(path, &source);
+    let map = cpp.map(|_| SourceMap::from_preprocessed(&source, path));
+    let mut parser = Parser::new_with_spans(&source).with_gnu_extensions(mode);
+    let io_error = |e: std::io::Error| format!("AST dump: {e}");
+    mini_c_syntax::ast_dump::dump_header(out).map_err(io_error)?;
+    while let Some(item) = parser.next_item().map_err(|error| {
+        render_diagnostic(&file, map.as_ref(), &origins, &error, "error", "")
+    })? {
+        mini_c_syntax::ast_dump::dump_item(out, &item).map_err(io_error)?;
+    }
+    out.flush().map_err(io_error)
+}
+
 fn usage() {
     eprintln!(
         "usage: mini-c check [--cpp=internal|--cpp=internal-stream|--cpp=cc|--cpp=none|--cpp=clang|--cpp=<path>] \
          [-I<dir>|-I <dir>] [-D<name>[=<value>]|-D <name>[=<value>]] \
          [-U<name>|-U <name>] [--cpp-arg=<arg>] \
-         [-std=c11|-std=gnu11] [--max-errors=<positive integer>] [-w|-Wall|-Wextra|-Werror|-Wno-*] [--] <file.c> [file.c ...]"
+         [-std=c11|-std=gnu11] [--dump-ast FILE] [--max-errors=<positive integer>] [-w|-Wall|-Wextra|-Werror|-Wno-*] [--] <file.c> [file.c ...]"
     );
 }
 
@@ -140,6 +161,7 @@ struct Options {
     warnings: WarningPolicy,
     mode:GnuExtensions,
     paths: Vec<String>,
+    ast_dump: Option<String>,
 }
 
 fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
@@ -150,6 +172,7 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, Stri
     let mut cpp = preprocess::driver_options::CppOptions::default();
     let mut paths = Vec::new();
     let mut max_errors = None;
+    let mut ast_dump = None;
     let mut warnings = WarningPolicy::default();
     let mut mode=GnuExtensions::Disabled;
     let mut std_flag="-std=c11".to_owned();
@@ -161,6 +184,9 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, Stri
         }
         if arg == "--" {
             end_options = true;
+        } else if arg == "--dump-ast" {
+            if ast_dump.is_some() { return Err("duplicate --dump-ast".into()); }
+            ast_dump = Some(args.next().ok_or("missing --dump-ast file")?);
         } else if let Some(value) = arg.strip_prefix("--max-errors=") {
             match value.parse::<usize>() {
                 Ok(n) if n > 0 => max_errors = Some(n),
@@ -184,7 +210,15 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, Stri
     if let Some(config)=&mut cpp {
         if config.executable!="internal" && config.executable!="internal-stream" {config.args.push(std_flag.into());}
     }
-    Ok(Options { cpp, max_errors, warnings, mode, paths })
+    if ast_dump.is_some() {
+        if paths.len() != 1 || max_errors.is_some() || warnings.any_enabled() {
+            return Err("--dump-ast requires one input and no recovery or warning options".into());
+        }
+        if cpp.as_ref().is_some_and(|c| c.executable == "internal-stream") {
+            return Err("--dump-ast does not yet support --cpp=internal-stream".into());
+        }
+    }
+    Ok(Options { cpp, max_errors, warnings, mode, paths, ast_dump })
 }
 
 fn main() -> ExitCode {
@@ -196,6 +230,22 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(output) = &options.ast_dump {
+        // create_new prevents accidental truncation of the input (including aliases).
+        let result = fs::OpenOptions::new().write(true).create_new(true).open(output)
+            .map_err(|e| format!("{output}: {e}"))
+            .and_then(|file| {
+                let mut writer = BufWriter::new(file);
+                let result = dump_ast(&options.paths[0], options.cpp.as_ref(), options.mode, &mut writer);
+                drop(writer);
+                if result.is_err() { let _ = fs::remove_file(output); }
+                result
+            });
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => { eprintln!("{error}"); ExitCode::FAILURE }
+        };
+    }
     let mut failed = false;
     for path in options.paths {
         let result = match options.max_errors {

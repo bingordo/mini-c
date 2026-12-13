@@ -1,3 +1,5 @@
 # AST text format (version 1)
 
 The first line is `ast 1 mini-c syntax`. Each subsequent line begins with two spaces per depth, a node kind, and optional space-separated attributes. Child nodes immediately follow their parent. Strings are double quoted, with backslash escaping for quote, backslash, newline, carriage return, tab and Unicode controls (\\u{hex}). Source spans are @lo..hi byte offsets in the parsed input. Node order follows the original AST, with explicit wrapper nodes where roles would be ambiguous. The syntax stage does not claim resolved types or evaluated case values. The writer streams directly from one item; no additional AST is created. The eventual EDG adapter should use the same line and quoting contract, not a shared AST. No cross-repository dependency is introduced in this pilot.
+
+Usage: `mini-c check --cpp=none -std=gnu11 --dump-ast out.ast input.c`. The output must not already exist. This mode parses only, accepts one input, and does not yet support the experimental internal-stream preprocessor or semantic warning/recovery flags. Failed dumps remove the newly created output.
