@@ -30,6 +30,7 @@ impl Temps {
         let ty = value.ty.clone();
         let name = format!(".Lmini_c_overflow_{}_{}", self.id, self.statements.len());
         self.statements.push(CheckedStmt::Decl(CheckedDecl {
+            symbol_attributes: Default::default(),
             storage: StorageClass::Default, runtime_bounds: Box::default(),
             is_inline: false, name: name.clone(), ty: ty.clone(),
             linkage: Linkage::None, asm_label: None, initializer: Some(value), span: self.span,

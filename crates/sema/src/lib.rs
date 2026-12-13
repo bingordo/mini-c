@@ -2183,7 +2183,7 @@ impl Checker {
                     self.locals.last_mut().expect("local scope").get_mut(&decl.name).expect("defined local").local_name=Some(backing.clone());
                 }
                 if ty.is_variably_modified() { self.vm_scopes.enter_declaration(); }
-                CheckedStmt::Decl(CheckedDecl{storage:decl.storage,runtime_bounds:Box::default(),is_inline:false,
+                CheckedStmt::Decl(CheckedDecl{symbol_attributes: Default::default(),storage:decl.storage,runtime_bounds:Box::default(),is_inline:false,
                     name:backing,ty,linkage:Linkage::None,asm_label:None,initializer:Some(value),span:decl.span})
             }
             Stmt::Decl(decl) => {
