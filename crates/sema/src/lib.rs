@@ -21,7 +21,7 @@ mod asm_gp_mov_tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::cell::{Cell, RefCell};
-use mini_c_syntax::ast::{BinOp, Decl, Designator, Expr, FloatRank, Function, Span, Stmt, StorageClass, TagKind, Type, UnOp};
+use mini_c_syntax::ast::{BinOp, Decl, Designator, Expr, FloatRank, Function, Span, Stmt, StorageClass, SymbolAttributes, TagKind, Type, UnOp};
 use mini_c_syntax::diag::{Diagnostic, DiagnosticCode, ReportedDiagnostic, WarningPolicy};
 
 /// Bound semantic recursion independently of parser nesting. A long
@@ -231,6 +231,7 @@ pub fn vla_bound_name(id: u64) -> String { format!(".Lmini_c_vla_bound_{id}") }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckedDecl {
+    pub symbol_attributes: SymbolAttributes,
     pub storage: StorageClass,
     /// Declaration-time evaluation of each new variable array extent.
     /// Consumers must store these in automatic, scope-local slots before
@@ -305,6 +306,7 @@ pub struct CheckedFor {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckedFunction {
+    pub symbol_attributes: SymbolAttributes,
     pub linkage: Linkage,
     /// A plain inline definition with external linkage supplies an external
     /// symbol only if another file-scope declaration requires it.
@@ -482,6 +484,7 @@ pub struct Checker {
     /// Stable definition lookup independent of currently visible shadowing tags.
     tag_definitions: RefCell<HashMap<u64, CType>>,
     globals: HashMap<String, Symbol>,
+    symbol_attributes: HashMap<String, SymbolAttributes>,
     next_vla_bound: u64,
     capturing_vla_bounds: Option<Vec<(u64, CheckedExpr)>>,
     vm_scopes: vm_scope::VmScopes,
@@ -517,7 +520,7 @@ pub struct Checker {
 
 impl Checker {
     pub fn new(target: Target) -> Result<Self, Diagnostic> {
-        Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), globals: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, expr_depth: 0, stmt_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, statement_undo: Vec::new(),
+        Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), globals: HashMap::new(), symbol_attributes: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, expr_depth: 0, stmt_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, statement_undo: Vec::new(),
             recovery_errors: None, recovery_limit: 0,
             warning_policy: WarningPolicy::default(), suppress_operator_warnings: false, emitted_warnings: Vec::new(),
             conversion_warnings: RefCell::new(Vec::new()),
@@ -1239,6 +1242,16 @@ impl Checker {
         result
     }
 
+    /// Final checked ELF metadata, including annotations on later redeclarations.
+    pub fn symbol_attributes(&self, name: &str) -> SymbolAttributes {
+        self.symbol_attributes.get(name).copied().unwrap_or_default()
+    }
+
+    fn merged_symbol_attributes(&self, name: &str, attrs: SymbolAttributes, function: bool, span: Span) -> Result<SymbolAttributes, Diagnostic> {
+        if attrs.comdat && !function { return Err(type_error(span, "compiler_comdat requires a file-scope function")); }
+        self.symbol_attributes(name).merge(attrs).map_err(|message| type_error(span, message))
+    }
+
     fn check_item_impl(&mut self, item: ExternalItem) -> Result<CheckedItem, Diagnostic> {
         match item {
             ExternalItem::Tag(ty) => {
@@ -1246,6 +1259,7 @@ impl Checker {
                 Ok(CheckedItem::Tag)
             }
             ExternalItem::Typedef(decl) => {
+                if decl.symbol_attributes != SymbolAttributes::default() { return Err(type_error(decl.span, "symbol attribute requires a non-typedef declaration")); }
                 let ty = self.resolve(&decl.ty, decl.span)?;
                 self.declare_global(&decl.name, ty.clone(), SymbolKind::Typedef, false, decl.storage,
                     decl.name_span.unwrap_or(decl.span))?;
@@ -1748,6 +1762,7 @@ impl Checker {
         let raw = self.try_complete_tag_type(raw)?;
         let ty = self.complete_string_array(raw, decl.init.as_ref(), decl.span)?;
         let kind = if matches!(ty, CType::Function { .. } | CType::VariadicFunction { .. } | CType::UnprototypedFunction { .. }) { SymbolKind::Function } else { SymbolKind::Object };
+        let symbol_attributes = self.merged_symbol_attributes(&decl.name, decl.symbol_attributes, kind == SymbolKind::Function, decl.span)?;
         if kind == SymbolKind::Object && !ty.is_object() {
             return Err(type_error(decl.span, "object cannot have void or function type"));
         }
@@ -1792,7 +1807,9 @@ impl Checker {
         let global = self.global(&decl.name).expect("registered global");
         let linkage = global.linkage;
         let asm_label = global.asm_label.clone();
+        if symbol_attributes != SymbolAttributes::default() { self.symbol_attributes.insert(decl.name.clone(), symbol_attributes); }
         Ok(CheckedDecl {
+            symbol_attributes,
             storage: decl.storage, runtime_bounds: Box::default(), is_inline: decl.is_inline, name: decl.name, ty, linkage, asm_label,
             initializer, span: decl.span,
         })
@@ -1867,6 +1884,7 @@ impl Checker {
                     }
                 }
                 params.push(CheckedDecl {
+                    symbol_attributes: SymbolAttributes::default(),
                     storage: param.storage, runtime_bounds, is_inline: false, name: param.name.clone(), ty,
                     linkage: Linkage::None, asm_label: None, initializer: None, span: param.span,
                 });
@@ -1894,6 +1912,7 @@ impl Checker {
     }
 
     fn check_function(&mut self, func: Function) -> Result<CheckedFunction, Diagnostic> {
+        let symbol_attributes = self.merged_symbol_attributes(&func.name, func.symbol_attributes, true, func.span)?;
         if func.storage == StorageClass::Register {
             return Err(type_error(func.span, "function cannot have register storage class"));
         }
@@ -2008,7 +2027,8 @@ impl Checker {
             inline.body_violation = violation;
         }
         let linkage = self.global(&func.name).expect("registered function").linkage;
-        Ok(CheckedFunction { linkage,
+        if symbol_attributes != SymbolAttributes::default() { self.symbol_attributes.insert(func.name.clone(), symbol_attributes); }
+        Ok(CheckedFunction { linkage, symbol_attributes,
             inline_only_candidate: func.is_inline && func.storage == StorageClass::Default && linkage == Linkage::External,
             name: func.name, signature, params, body, span: func.span })
     }
@@ -2231,6 +2251,7 @@ impl Checker {
                     .transpose()?;
                 if ty.is_variably_modified() { self.vm_scopes.enter_declaration(); }
                 CheckedStmt::Decl(CheckedDecl {
+                    symbol_attributes: SymbolAttributes::default(),
                     storage: decl.storage, runtime_bounds, is_inline: false, name: decl.name.clone(), ty,
                     linkage, asm_label: backing,
                     initializer, span: decl.span,

@@ -44,8 +44,29 @@ pub enum Item {
     Function(Function),
     Global(Decl),
 }
+/// ELF symbol annotations are declaration metadata, not C type qualifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolVisibility { Default, Hidden, Protected }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SymbolAttributes {
+    pub weak: bool,
+    pub visibility: Option<SymbolVisibility>,
+    pub comdat: bool,
+}
+impl SymbolAttributes {
+    pub fn merge(self, other: Self) -> Result<Self, &'static str> {
+        if self.visibility.is_some() && other.visibility.is_some() && self.visibility != other.visibility {
+            return Err("conflicting GNU symbol visibility annotations");
+        }
+        Ok(Self { weak: self.weak || other.weak, comdat: self.comdat || other.comdat,
+            visibility: other.visibility.or(self.visibility) })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
+    pub symbol_attributes: SymbolAttributes,
     pub storage: StorageClass,
     pub is_inline: bool,
     pub name: Ident,
@@ -60,6 +81,7 @@ pub struct Function {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Decl {
+    pub symbol_attributes: SymbolAttributes,
     pub storage: StorageClass,
     pub is_inline: bool,
     pub name: Ident,
