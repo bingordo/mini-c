@@ -5518,13 +5518,13 @@ fn portable_bitmanip_builtins_preserve_width_arity_and_checked_operands() {
         ("__builtin_bzhi32",Bzhi,32,2),("__builtin_bzhi64",Bzhi,64,2),
     ] {
         let args=if arity==3 {"1,2,3"} else {"1,2"};
-        let source=format!("unsigned long f(void){{return {name}({args});}}");
+        let return_ty=if bits==64 {"unsigned long"} else {"unsigned"};
+        let source=format!("{return_ty} f(void){{return {name}({args});}}");
         let items=check(&source).unwrap();
         let CheckedItem::Function(fun)=&items[0] else {panic!("function")};
         let CheckedStmt::Block(stmts)=&fun.body else {panic!("block")};
         let CheckedStmt::Return(Some(result))=&stmts[0] else {panic!("return")};
-        let CheckedExprKind::Convert(inner)=&result.kind else {panic!("return conversion")};
-        let CheckedExprKind::BuiltinBitManip(actual,width,operands)=&inner.kind else {panic!("bitmanip")};
+        let CheckedExprKind::BuiltinBitManip(actual,width,operands)=&result.kind else {panic!("bitmanip: {:?}",result.kind)};
         assert_eq!((*actual,*width,operands.len()),(kind,bits,arity));
         assert!(operands.iter().all(|op|matches!(op.ty.unqualified(),
             CType::Integer{unsigned:true,..})));

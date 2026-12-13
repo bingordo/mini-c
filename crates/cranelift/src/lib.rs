@@ -2154,8 +2154,78 @@ impl Lower<'_> {
             }
             CheckedExprKind::BuiltinAtomic(_) => Err(
                 "GNU atomic builtin requires native TypeId atomic legalization; Cranelift cannot emit an ordinary memory access or external call".into()),
-            CheckedExprKind::BuiltinBitManip(..) => Err(
-                "portable bit-manipulation builtin requires native TypeId bit-operation lowering".into()),
+            CheckedExprKind::BuiltinBitManip(kind,bits,operands) => {
+                use mini_c_sema::builtins::BitManipKind as B;
+                let ty=match bits {32=>types::I32,64=>types::I64,
+                    _=>return Err("unsupported bit manipulation width".into())};
+                let expected=if *kind==B::Bextr {3}else{2};
+                if operands.len()!=expected {
+                    return Err("invalid checked bit manipulation arity".into());
+                }
+                let mut values=Vec::with_capacity(operands.len());
+                for operand in operands {
+                    let value=self.integer_value(b,operand)?;
+                    if b.func.dfg.value_type(value)!=ty {
+                        return Err("bit manipulation operand width changed after checking".into());
+                    }
+                    values.push(value);
+                }
+                let zero=b.ins().iconst(ty,0);
+                let one=b.ins().iconst(ty,1);
+                let extract_range=|b:&mut FunctionBuilder<'_>,source,start,width| {
+                    let limit=b.ins().iconst(ty,i64::from(*bits));
+                    let in_range=b.ins().icmp(IntCC::UnsignedLessThan,start,limit);
+                    let shifted=b.ins().ushr(source,start);
+                    let remaining=b.ins().isub(limit,start);
+                    let shorter=b.ins().icmp(IntCC::UnsignedLessThan,width,remaining);
+                    let take=b.ins().select(shorter,width,remaining);
+                    let shift=b.ins().isub(limit,take);
+                    let all=b.ins().iconst(ty,-1);
+                    let candidate_mask=b.ins().ushr(all,shift);
+                    let nonzero=b.ins().icmp(IntCC::NotEqual,take,zero);
+                    let mask=b.ins().select(nonzero,candidate_mask,zero);
+                    let result=b.ins().band(shifted,mask);
+                    b.ins().select(in_range,result,zero)
+                };
+                Ok(match kind {
+                    B::Bextr=>extract_range(b,values[0],values[1],values[2]),
+                    B::Bzhi=>extract_range(b,values[0],zero,values[1]),
+                    B::Pext=>{
+                        let source=values[0];let control=values[1];
+                        let mut out=zero;let mut out_bit=one;
+                        for index in 0..*bits {
+                            let bit=b.ins().iconst(ty,(1u64<<index) as i64);
+                            let control_bit=b.ins().band(control,bit);
+                            let selected=b.ins().icmp(IntCC::NotEqual,control_bit,zero);
+                            let source_bit=b.ins().band(source,bit);
+                            let set=b.ins().icmp(IntCC::NotEqual,source_bit,zero);
+                            let contribution=b.ins().select(set,out_bit,zero);
+                            let contribution=b.ins().select(selected,contribution,zero);
+                            out=b.ins().bor(out,contribution);
+                            let advance=b.ins().select(selected,one,zero);
+                            out_bit=b.ins().ishl(out_bit,advance);
+                        }
+                        out
+                    }
+                    B::Pdep=>{
+                        let source=values[0];let control=values[1];
+                        let mut out=zero;let mut source_bit=one;
+                        for index in 0..*bits {
+                            let bit=b.ins().iconst(ty,(1u64<<index) as i64);
+                            let control_bit=b.ins().band(control,bit);
+                            let selected=b.ins().icmp(IntCC::NotEqual,control_bit,zero);
+                            let source_selected=b.ins().band(source,source_bit);
+                            let set=b.ins().icmp(IntCC::NotEqual,source_selected,zero);
+                            let contribution=b.ins().select(set,bit,zero);
+                            let contribution=b.ins().select(selected,contribution,zero);
+                            out=b.ins().bor(out,contribution);
+                            let advance=b.ins().select(selected,one,zero);
+                            source_bit=b.ins().ishl(source_bit,advance);
+                        }
+                        out
+                    }
+                })
+            },
             CheckedExprKind::BuiltinIsInfSign(_) =>
                 Err("GNU isinf_sign requires native TypeId FP predicate lowering".into()),
             CheckedExprKind::BuiltinIsNan(_) =>
