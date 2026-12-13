@@ -105,6 +105,9 @@ pub enum CheckedExprKind {
     BuiltinBitCount(builtins::BitCountKind, Box<CheckedExpr>),
     /// Byte-reverse an exact unsigned width after one source conversion.
     BuiltinByteSwap(u8, Box<CheckedExpr>),
+    /// Portable fixed-width bit manipulation. Operands are converted once to
+    /// the exact unsigned width before target-neutral TypeId lowering.
+    BuiltinBitManip(builtins::BitManipKind, u8, Vec<CheckedExpr>),
     BuiltinIsNan(Box<CheckedExpr>),
     BuiltinIsInfSign(Box<CheckedExpr>),
     /// Typed GNU atomic builtin. The operands are evaluated once, and the
@@ -349,6 +352,8 @@ impl CheckedExpr {
             K::Load(inner) | K::ArrayDecay(inner) | K::Member(inner,_) |
             K::BitFieldMember(inner,..) => inner.contains_memory_qualifier(has),
             K::BuiltinAtomic(checked) => checked.operands.iter()
+                .any(|e|e.contains_memory_qualifier(has)),
+            K::BuiltinBitManip(_,_,operands) => operands.iter()
                 .any(|e|e.contains_memory_qualifier(has)),
             K::Binary(_,a,b) | K::Comma(a,b) | K::Assign(a,b) =>
                 a.contains_memory_qualifier(has) || b.contains_memory_qualifier(has),
@@ -4740,6 +4745,23 @@ impl Checker {
                                     let ty=CType::Integer{rank,unsigned:true};
                                     let argument=self.convert(typed,&ty);
                                     return Ok(CheckedExpr::value(ty,CheckedExprKind::BuiltinByteSwap(bits,Box::new(argument))));
+                                }
+                                builtins::BuiltinId::BitManip(kind,bits) => {
+                                    let rank=[IntRank::Int,IntRank::Long,IntRank::LongLong]
+                                        .into_iter().find(|&rank| self.target.bits(rank)==u16::from(bits))
+                                        .ok_or_else(||type_error(span,format!("{name} requires an exact {bits}-bit integer type")))?;
+                                    let ty=CType::Integer{rank,unsigned:true};
+                                    let mut checked=Vec::with_capacity(args.len());
+                                    for argument in args {
+                                        let at=argument.location().unwrap_or(span);
+                                        let value=self.check_expr(argument,at)?.rvalue();
+                                        if !value.ty.is_integer() {
+                                            return Err(type_error(at,format!("{name} requires integer arguments")));
+                                        }
+                                        checked.push(self.convert(value,&ty));
+                                    }
+                                    return Ok(CheckedExpr::value(ty,
+                                        CheckedExprKind::BuiltinBitManip(kind,bits,checked)));
                                 }
                                 _ => return self.check_atomic_builtin(spec, args, span),
                             }

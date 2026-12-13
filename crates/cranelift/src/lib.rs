@@ -2154,6 +2154,8 @@ impl Lower<'_> {
             }
             CheckedExprKind::BuiltinAtomic(_) => Err(
                 "GNU atomic builtin requires native TypeId atomic legalization; Cranelift cannot emit an ordinary memory access or external call".into()),
+            CheckedExprKind::BuiltinBitManip(..) => Err(
+                "portable bit-manipulation builtin requires native TypeId bit-operation lowering".into()),
             CheckedExprKind::BuiltinIsInfSign(_) =>
                 Err("GNU isinf_sign requires native TypeId FP predicate lowering".into()),
             CheckedExprKind::BuiltinIsNan(_) =>
