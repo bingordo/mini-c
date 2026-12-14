@@ -43,14 +43,19 @@ fn atomic_and_volatile_typedefs_without_storage_or_access_emit_elf() {
 }
 
 #[test]
-fn typedef_does_not_hide_atomic_or_volatile_access() {
+fn typedef_does_not_hide_atomic_access() {
     for source in [
         "typedef _Atomic(int) AI; int f(AI *p){return *p;}",
         "typedef _Atomic(int) AI; void f(AI *p){*p=3;}",
-        "typedef volatile int VI; int f(VI *p){return *p;}",
     ] {
         assert!(compile_source(source).is_err(), "unsupported effect must reject: {source}");
     }
+}
+
+#[test]
+fn volatile_scalar_typedef_access_emits_elf() {
+    let object = compile_source("typedef volatile int VI; int f(VI *p){return *p;}").unwrap();
+    assert_eq!(&object[..4], b"\x7fELF");
 }
 
 #[test]
