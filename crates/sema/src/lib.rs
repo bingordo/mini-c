@@ -4479,12 +4479,8 @@ impl Checker {
                 if let Some(name) = direct_name {
                     self.write_warning_binding(name);
                 }
-                // C assignment returns a value, not a qualified atomic
-                // lvalue. Keep the lvalue itself qualified inside the AST
-                // for the TypeId emitter to select ordered atomic storage.
-                let result_ty=if lhs.ty.is_atomic() {
-                    lhs.ty.unqualified().clone()
-                } else {lhs.ty.clone()};
+                // Assignment yields an unqualified value; the target retains its storage qualifiers.
+                let result_ty = lhs.ty.unqualified().clone();
                 Ok(CheckedExpr::value(result_ty, CheckedExprKind::Assign(
                     Box::new(lhs),Box::new(rhs_typed))))
             }
@@ -4596,9 +4592,7 @@ impl Checker {
                     }
                 }
                 let rhs_checked = self.convert(rhs_checked, &rhs_ty);
-                let result_ty = if lhs.ty.is_atomic() {
-                    lhs.ty.unqualified().clone()
-                } else {lhs.ty.clone()};
+                let result_ty = lhs.ty.unqualified().clone();
                 Ok(CheckedExpr::value(result_ty, CheckedExprKind::CompoundAssign(
                     *op, Box::new(lhs), Box::new(rhs_checked), computation_ty)))
             }
@@ -4623,11 +4617,8 @@ impl Checker {
                 } else {
                     checked.integer_promotion_type(self.target)
                 };
-                // Prefix/postfix C atomic updates produce ordinary value
-                // types, although their target remains a qualified lvalue.
-                let ty = if checked.ty.is_atomic() {
-                    checked.ty.unqualified().clone()
-                } else {checked.ty.clone()};
+                // Prefix/postfix updates yield ordinary values; the target retains its qualifiers.
+                let ty = checked.ty.unqualified().clone();
                 Ok(CheckedExpr::value(ty, CheckedExprKind::Update {
                     target: Box::new(checked),
                     increment: *increment,
