@@ -4150,7 +4150,7 @@ int main(void) { return g(); }
             "int f(void) { int *volatile p = 0; return p != 0; }",
             "volatile int x; void f(void) { x=1; x=2; ++x; x+=3; (void)x; }",
             "int f(volatile int x) { return x++; }",
-            "int f(volatile int *p) { return (*p=1) + (*p+=2) + ++*p; }",
+            "int f(volatile int *p) { return (*p=1, *p+=2, ++*p); }",
             "int f(volatile int *p) { int a=(*p=1); int b=(*p+=2); return a+b; }",
             "int f(volatile double *p) { *p += 1.0; return *p != 0.0; }",
         ] {
