@@ -153,6 +153,56 @@ fn immediate_float_cast(inner: &CheckedExpr, dest: &CType, target: Target)
     }
 }
 
+
+/// Evaluate binary32/binary64 static arithmetic initializers separately from
+/// integer constant expressions (which have stricter C operand constraints).
+pub fn evaluate_float(expr: &CheckedExpr, target: Target) -> Result<f64, &'static str> {
+    let rank = match expr.ty.unqualified() {
+        CType::Floating(rank @ (FloatRank::Float | FloatRank::Double)) => rank,
+        _ => return Err("unsupported floating initializer type"),
+    };
+    let value = match &expr.kind {
+        CheckedExprKind::FloatLiteral(text) => match rank {
+            FloatRank::Float => f64::from(f32::from_bits(crate::float_literal::binary32_bits(text)
+                .map_err(|_| "invalid binary32 constant")?)),
+            _ => f64::from_bits(crate::float_literal::binary64_bits(text)
+                .map_err(|_| "invalid binary64 constant")?),
+        },
+        CheckedExprKind::Convert(inner) if inner.ty.is_integer() => {
+            let v = evaluate(inner, target)?;
+            if *rank == FloatRank::Float { f64::from(v as f32) } else { v as f64 }
+        }
+        CheckedExprKind::Convert(inner) => evaluate_float(inner, target)?,
+        CheckedExprKind::Unary(UnOp::Plus, inner) => evaluate_float(inner, target)?,
+        CheckedExprKind::Unary(UnOp::Neg, inner) => -evaluate_float(inner, target)?,
+        CheckedExprKind::Conditional(cond, yes, no) => {
+            evaluate_float(if evaluate(cond, target)? != 0 { yes } else { no }, target)?
+        }
+        CheckedExprKind::Binary(op, lhs, rhs) => {
+            let a = evaluate_float(lhs, target)?;
+            let b = evaluate_float(rhs, target)?;
+            if *rank == FloatRank::Float {
+                let (a,b) = (a as f32,b as f32);
+                f64::from(match op {
+                    BinOp::Add => a+b, BinOp::Sub => a-b, BinOp::Mul => a*b,
+                    BinOp::Div if b != 0.0 => a/b,
+                    _ => return Err("unsupported floating constant operation"),
+                })
+            } else {
+                match op {
+                    BinOp::Add => a+b, BinOp::Sub => a-b, BinOp::Mul => a*b,
+                    BinOp::Div if b != 0.0 => a/b,
+                    _ => return Err("unsupported floating constant operation"),
+                }
+            }
+        }
+        _ => return Err("not a supported floating constant expression"),
+    };
+    let value = if *rank == FloatRank::Float { f64::from(value as f32) } else { value };
+    if !value.is_finite() { return Err("non-finite floating initializer"); }
+    Ok(value)
+}
+
 pub fn evaluate(expr: &CheckedExpr, target: Target) -> Result<i128, &'static str> {
     match &expr.kind {
         CheckedExprKind::Literal(value) => Ok(i128::from(*value)),
@@ -278,7 +328,7 @@ pub fn evaluate(expr: &CheckedExpr, target: Target) -> Result<i128, &'static str
         CheckedExprKind::StatementExpression { .. } |
         CheckedExprKind::Assign(..) |
         CheckedExprKind::CompoundAssign(..) | CheckedExprKind::Update { .. } |
-        CheckedExprKind::Call(..) | CheckedExprKind::BuiltinCtz(_) | CheckedExprKind::BuiltinIsNan(_) | CheckedExprKind::BuiltinIsInfSign(_) |
+        CheckedExprKind::Call(..) | CheckedExprKind::BuiltinCtz(_) | CheckedExprKind::BuiltinBitManip(..) | CheckedExprKind::BuiltinIsNan(_) | CheckedExprKind::BuiltinIsInfSign(_) |
         CheckedExprKind::BuiltinAtomic(_) =>
             Err("not an integer constant expression"),
     }

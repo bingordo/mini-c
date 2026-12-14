@@ -21,7 +21,7 @@ mod asm_gp_mov_tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::cell::{Cell, RefCell};
-use mini_c_syntax::ast::{BinOp, Decl, Designator, Expr, FloatRank, Function, Span, Stmt, StorageClass, TagKind, Type, UnOp};
+use mini_c_syntax::ast::{BinOp, Decl, Designator, Expr, FloatRank, Function, Span, Stmt, StorageClass, SymbolAttributes, TagKind, Type, UnOp};
 use mini_c_syntax::diag::{Diagnostic, DiagnosticCode, ReportedDiagnostic, WarningPolicy};
 
 /// Bound semantic recursion independently of parser nesting. A long
@@ -105,6 +105,9 @@ pub enum CheckedExprKind {
     BuiltinBitCount(builtins::BitCountKind, Box<CheckedExpr>),
     /// Byte-reverse an exact unsigned width after one source conversion.
     BuiltinByteSwap(u8, Box<CheckedExpr>),
+    /// Portable fixed-width bit manipulation. Operands are converted once to
+    /// the exact unsigned width before target-neutral TypeId lowering.
+    BuiltinBitManip(builtins::BitManipKind, u8, Vec<CheckedExpr>),
     BuiltinIsNan(Box<CheckedExpr>),
     BuiltinIsInfSign(Box<CheckedExpr>),
     /// Typed GNU atomic builtin. The operands are evaluated once, and the
@@ -231,6 +234,7 @@ pub fn vla_bound_name(id: u64) -> String { format!(".Lmini_c_vla_bound_{id}") }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckedDecl {
+    pub symbol_attributes: SymbolAttributes,
     pub storage: StorageClass,
     /// Declaration-time evaluation of each new variable array extent.
     /// Consumers must store these in automatic, scope-local slots before
@@ -305,6 +309,7 @@ pub struct CheckedFor {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckedFunction {
+    pub symbol_attributes: SymbolAttributes,
     pub linkage: Linkage,
     /// A plain inline definition with external linkage supplies an external
     /// symbol only if another file-scope declaration requires it.
@@ -347,6 +352,8 @@ impl CheckedExpr {
             K::Load(inner) | K::ArrayDecay(inner) | K::Member(inner,_) |
             K::BitFieldMember(inner,..) => inner.contains_memory_qualifier(has),
             K::BuiltinAtomic(checked) => checked.operands.iter()
+                .any(|e|e.contains_memory_qualifier(has)),
+            K::BuiltinBitManip(_,_,operands) => operands.iter()
                 .any(|e|e.contains_memory_qualifier(has)),
             K::Binary(_,a,b) | K::Comma(a,b) | K::Assign(a,b) =>
                 a.contains_memory_qualifier(has) || b.contains_memory_qualifier(has),
@@ -398,7 +405,7 @@ impl CheckedStmt {
     }
 }
 impl CheckedItem {
-    fn contains_memory_qualifier(&self,has:fn(&CType)->bool)->bool {
+    pub fn contains_memory_qualifier(&self,has:fn(&CType)->bool)->bool {
         match self {
             Self::Declaration(decl) => decl.contains_memory_qualifier(has),
             Self::Typedef {ty,..} => has(ty),
@@ -482,6 +489,7 @@ pub struct Checker {
     /// Stable definition lookup independent of currently visible shadowing tags.
     tag_definitions: RefCell<HashMap<u64, CType>>,
     globals: HashMap<String, Symbol>,
+    symbol_attributes: HashMap<String, SymbolAttributes>,
     next_vla_bound: u64,
     capturing_vla_bounds: Option<Vec<(u64, CheckedExpr)>>,
     vm_scopes: vm_scope::VmScopes,
@@ -517,7 +525,7 @@ pub struct Checker {
 
 impl Checker {
     pub fn new(target: Target) -> Result<Self, Diagnostic> {
-        Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), globals: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, expr_depth: 0, stmt_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, statement_undo: Vec::new(),
+        Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), globals: HashMap::new(), symbol_attributes: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, expr_depth: 0, stmt_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, statement_undo: Vec::new(),
             recovery_errors: None, recovery_limit: 0,
             warning_policy: WarningPolicy::default(), suppress_operator_warnings: false, emitted_warnings: Vec::new(),
             conversion_warnings: RefCell::new(Vec::new()),
@@ -1239,6 +1247,16 @@ impl Checker {
         result
     }
 
+    /// Final checked ELF metadata, including annotations on later redeclarations.
+    pub fn symbol_attributes(&self, name: &str) -> SymbolAttributes {
+        self.symbol_attributes.get(name).copied().unwrap_or_default()
+    }
+
+    fn merged_symbol_attributes(&self, name: &str, attrs: SymbolAttributes, function: bool, span: Span) -> Result<SymbolAttributes, Diagnostic> {
+        if attrs.comdat && !function { return Err(type_error(span, "compiler_comdat requires a file-scope function")); }
+        self.symbol_attributes(name).merge(attrs).map_err(|message| type_error(span, message))
+    }
+
     fn check_item_impl(&mut self, item: ExternalItem) -> Result<CheckedItem, Diagnostic> {
         match item {
             ExternalItem::Tag(ty) => {
@@ -1246,6 +1264,7 @@ impl Checker {
                 Ok(CheckedItem::Tag)
             }
             ExternalItem::Typedef(decl) => {
+                if decl.symbol_attributes != SymbolAttributes::default() { return Err(type_error(decl.span, "symbol attribute requires a non-typedef declaration")); }
                 let ty = self.resolve(&decl.ty, decl.span)?;
                 self.declare_global(&decl.name, ty.clone(), SymbolKind::Typedef, false, decl.storage,
                     decl.name_span.unwrap_or(decl.span))?;
@@ -1748,6 +1767,7 @@ impl Checker {
         let raw = self.try_complete_tag_type(raw)?;
         let ty = self.complete_string_array(raw, decl.init.as_ref(), decl.span)?;
         let kind = if matches!(ty, CType::Function { .. } | CType::VariadicFunction { .. } | CType::UnprototypedFunction { .. }) { SymbolKind::Function } else { SymbolKind::Object };
+        let symbol_attributes = self.merged_symbol_attributes(&decl.name, decl.symbol_attributes, kind == SymbolKind::Function, decl.span)?;
         if kind == SymbolKind::Object && !ty.is_object() {
             return Err(type_error(decl.span, "object cannot have void or function type"));
         }
@@ -1792,7 +1812,9 @@ impl Checker {
         let global = self.global(&decl.name).expect("registered global");
         let linkage = global.linkage;
         let asm_label = global.asm_label.clone();
+        if symbol_attributes != SymbolAttributes::default() { self.symbol_attributes.insert(decl.name.clone(), symbol_attributes); }
         Ok(CheckedDecl {
+            symbol_attributes,
             storage: decl.storage, runtime_bounds: Box::default(), is_inline: decl.is_inline, name: decl.name, ty, linkage, asm_label,
             initializer, span: decl.span,
         })
@@ -1867,6 +1889,7 @@ impl Checker {
                     }
                 }
                 params.push(CheckedDecl {
+                    symbol_attributes: SymbolAttributes::default(),
                     storage: param.storage, runtime_bounds, is_inline: false, name: param.name.clone(), ty,
                     linkage: Linkage::None, asm_label: None, initializer: None, span: param.span,
                 });
@@ -1894,6 +1917,7 @@ impl Checker {
     }
 
     fn check_function(&mut self, func: Function) -> Result<CheckedFunction, Diagnostic> {
+        let symbol_attributes = self.merged_symbol_attributes(&func.name, func.symbol_attributes, true, func.span)?;
         if func.storage == StorageClass::Register {
             return Err(type_error(func.span, "function cannot have register storage class"));
         }
@@ -2008,7 +2032,8 @@ impl Checker {
             inline.body_violation = violation;
         }
         let linkage = self.global(&func.name).expect("registered function").linkage;
-        Ok(CheckedFunction { linkage,
+        if symbol_attributes != SymbolAttributes::default() { self.symbol_attributes.insert(func.name.clone(), symbol_attributes); }
+        Ok(CheckedFunction { linkage, symbol_attributes,
             inline_only_candidate: func.is_inline && func.storage == StorageClass::Default && linkage == Linkage::External,
             name: func.name, signature, params, body, span: func.span })
     }
@@ -2163,7 +2188,7 @@ impl Checker {
                     self.locals.last_mut().expect("local scope").get_mut(&decl.name).expect("defined local").local_name=Some(backing.clone());
                 }
                 if ty.is_variably_modified() { self.vm_scopes.enter_declaration(); }
-                CheckedStmt::Decl(CheckedDecl{storage:decl.storage,runtime_bounds:Box::default(),is_inline:false,
+                CheckedStmt::Decl(CheckedDecl{symbol_attributes: Default::default(),storage:decl.storage,runtime_bounds:Box::default(),is_inline:false,
                     name:backing,ty,linkage:Linkage::None,asm_label:None,initializer:Some(value),span:decl.span})
             }
             Stmt::Decl(decl) => {
@@ -2231,6 +2256,7 @@ impl Checker {
                     .transpose()?;
                 if ty.is_variably_modified() { self.vm_scopes.enter_declaration(); }
                 CheckedStmt::Decl(CheckedDecl {
+                    symbol_attributes: SymbolAttributes::default(),
                     storage: decl.storage, runtime_bounds, is_inline: false, name: decl.name.clone(), ty,
                     linkage, asm_label: backing,
                     initializer, span: decl.span,
@@ -4456,12 +4482,8 @@ impl Checker {
                 if let Some(name) = direct_name {
                     self.write_warning_binding(name);
                 }
-                // C assignment returns a value, not a qualified atomic
-                // lvalue. Keep the lvalue itself qualified inside the AST
-                // for the TypeId emitter to select ordered atomic storage.
-                let result_ty=if lhs.ty.is_atomic() {
-                    lhs.ty.unqualified().clone()
-                } else {lhs.ty.clone()};
+                // Assignment yields an unqualified value; the target retains its storage qualifiers.
+                let result_ty = lhs.ty.unqualified().clone();
                 Ok(CheckedExpr::value(result_ty, CheckedExprKind::Assign(
                     Box::new(lhs),Box::new(rhs_typed))))
             }
@@ -4573,9 +4595,7 @@ impl Checker {
                     }
                 }
                 let rhs_checked = self.convert(rhs_checked, &rhs_ty);
-                let result_ty = if lhs.ty.is_atomic() {
-                    lhs.ty.unqualified().clone()
-                } else {lhs.ty.clone()};
+                let result_ty = lhs.ty.unqualified().clone();
                 Ok(CheckedExpr::value(result_ty, CheckedExprKind::CompoundAssign(
                     *op, Box::new(lhs), Box::new(rhs_checked), computation_ty)))
             }
@@ -4600,11 +4620,8 @@ impl Checker {
                 } else {
                     checked.integer_promotion_type(self.target)
                 };
-                // Prefix/postfix C atomic updates produce ordinary value
-                // types, although their target remains a qualified lvalue.
-                let ty = if checked.ty.is_atomic() {
-                    checked.ty.unqualified().clone()
-                } else {checked.ty.clone()};
+                // Prefix/postfix updates yield ordinary values; the target retains its qualifiers.
+                let ty = checked.ty.unqualified().clone();
                 Ok(CheckedExpr::value(ty, CheckedExprKind::Update {
                     target: Box::new(checked),
                     increment: *increment,
@@ -4722,6 +4739,23 @@ impl Checker {
                                     let ty=CType::Integer{rank,unsigned:true};
                                     let argument=self.convert(typed,&ty);
                                     return Ok(CheckedExpr::value(ty,CheckedExprKind::BuiltinByteSwap(bits,Box::new(argument))));
+                                }
+                                builtins::BuiltinId::BitManip(kind,bits) => {
+                                    let rank=[IntRank::Int,IntRank::Long,IntRank::LongLong]
+                                        .into_iter().find(|&rank| self.target.bits(rank)==u16::from(bits))
+                                        .ok_or_else(||type_error(span,format!("{name} requires an exact {bits}-bit integer type")))?;
+                                    let ty=CType::Integer{rank,unsigned:true};
+                                    let mut checked=Vec::with_capacity(args.len());
+                                    for argument in args {
+                                        let at=argument.location().unwrap_or(span);
+                                        let value=self.check_expr(argument,at)?.rvalue();
+                                        if !value.ty.is_integer() {
+                                            return Err(type_error(at,format!("{name} requires integer arguments")));
+                                        }
+                                        checked.push(self.convert(value,&ty));
+                                    }
+                                    return Ok(CheckedExpr::value(ty,
+                                        CheckedExprKind::BuiltinBitManip(kind,bits,checked)));
                                 }
                                 _ => return self.check_atomic_builtin(spec, args, span),
                             }

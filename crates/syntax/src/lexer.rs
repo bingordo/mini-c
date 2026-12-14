@@ -178,7 +178,7 @@ impl<'a> Scanner<'a> {
 
     /// Observe skipped preprocessor directive lines using the same lexical
     /// rules as the parser (including comment and literal handling).
-    pub(crate) fn next_token_with_directives(
+    pub fn next_token_with_directives(
         &mut self, scopes: Option<&Scopes>, mut directive: impl FnMut(usize, &str),
     ) -> Result<Option<Token<'a>>, Diagnostic> {
         let source = self.source;
@@ -224,7 +224,8 @@ impl<'a> Scanner<'a> {
                 offset += 1;
                 while offset < source.len()
                     && (source.as_bytes()[offset].is_ascii_alphanumeric()
-                        || source.as_bytes()[offset] == b'_')
+                        // GNU C permits '$' inside identifiers; preserve mrustc hash suffixes.
+                        || matches!(source.as_bytes()[offset], b'_' | b'$'))
                 {
                     offset += 1;
                 }
@@ -422,6 +423,20 @@ mod tests {
     fn ignores_preprocessor_line_markers() {
         let tokens = scan("# 1 \"header.h\" 1\nint value;\n#line 9 \"main.c\"\nint next;").unwrap();
         assert_eq!(tokens.iter().map(|t| t.text).collect::<Vec<_>>(), ["int", "value", ";", "int", "next", ";"]);
+    }
+    #[test]
+    fn gnu_dollar_identifier_suffix_is_not_split() {
+        let source = "int mangled$123abc; mangled$123abc += 1;";
+        let tokens = scan(source).unwrap();
+        let identifiers: Vec<_> = tokens.iter()
+            .filter(|token| token.kind == TokenKind::Identifier)
+            .map(|token| token.text).collect();
+        assert_eq!(identifiers, ["int", "mangled$123abc", "mangled$123abc"]);
+        assert_eq!(tokens[1].span, Span { lo: 4, hi: 18 });
+        let mut scopes = Scopes::new();
+        scopes.declare("type$abcd", crate::scopes::Binding::Typedef);
+        assert_eq!(scan_with_scopes("type$abcd x;", Some(&scopes)).unwrap()[0].kind,
+            TokenKind::TypedefName);
     }
     #[test]
     fn invalid_utf8_character_span() {

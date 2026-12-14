@@ -451,3 +451,44 @@ fn seeded_macro_graph_generator_is_reproducible() {
     assert!(first.contains("/* seed: 305419896 */"));
     assert!(first.contains("#define ADD(x,y)"));
 }
+
+#[test]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn gcc_lp64_integer_type_predefines() {
+    // GCC and Clang differ in their fast integer type choices.
+    let dir = std::env::temp_dir().join(format!(
+        "mini-c-predefined-types-{}-{}-{}", std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("types.c");
+    let mut names = vec!["__CHAR16_TYPE__".to_string(), "__CHAR32_TYPE__".into(),
+        "__WCHAR_TYPE__".into(), "__WINT_TYPE__".into(), "__PTRDIFF_TYPE__".into(),
+        "__INTPTR_TYPE__".into(), "__UINTPTR_TYPE__".into(),
+        "__INTMAX_TYPE__".into(), "__UINTMAX_TYPE__".into()];
+    for bits in [8, 16, 32, 64] {
+        for sign in ["INT", "UINT"] {
+            for family in ["", "_LEAST", "_FAST"] {
+                names.push(format!("__{sign}{family}{bits}_TYPE__"));
+            }
+        }
+    }
+    std::fs::write(&path, names.join(";\n")).unwrap();
+    let reference = std::process::Command::new("gcc")
+        .args(["-E", "-P", "-std=c99", "-m64"]).arg(&path).output();
+    let internal = file(&path, &Config {
+        executable: OsString::from("internal"),
+        args: vec!["-E".into(), "--cpp-target=x86_64".into(), "-nostdinc".into()],
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    let internal = internal.unwrap();
+    for name in &names {
+        assert!(!internal.contains(name), "unexpanded {name}");
+    }
+    let reference = match reference {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        result => result.unwrap(),
+    };
+    assert!(reference.status.success(), "{:?}", reference.stderr);
+    assert_eq!(tokens(&internal), tokens(&String::from_utf8(reference.stdout).unwrap()));
+}

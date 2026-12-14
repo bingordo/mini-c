@@ -40,6 +40,29 @@ fn scalar_type(ty: &CType) -> Result<ir::Type> {
     }
 }
 
+/// Select memory semantics from the accessed object, not its rvalue or pointee.
+fn memory_flags(ty: &CType) -> ir::MemFlagsData {
+    ir::MemFlagsData::new().with_volatile(ty.is_volatile())
+}
+
+/// Keep aggregate volatile accesses closed until copy/bit-field lowering
+/// can preserve their individual access widths and counts.
+fn unsupported_volatile_type(ty: &CType) -> bool {
+    match ty.unqualified() {
+        CType::Struct { .. } | CType::Union { .. } => ty.contains_volatile(),
+        // Element accesses use ordinary checked scalar lvalues. Retain the
+        // guard for top-level qualified array typedefs until decay preserves
+        // their qualification, and for arrays of unsupported aggregates.
+        CType::Array(element, _) | CType::VariableArray(element, _) =>
+            ty.is_volatile() || unsupported_volatile_type(element),
+        CType::Pointer(inner) => unsupported_volatile_type(inner),
+        CType::Function { result, params } | CType::VariadicFunction { result, params } =>
+            unsupported_volatile_type(result) || params.iter().any(unsupported_volatile_type),
+        CType::UnprototypedFunction { result } => unsupported_volatile_type(result),
+        _ => false,
+    }
+}
+
 fn is_aggregate(ty: &CType) -> bool {
     matches!(ty.unqualified(), CType::Struct { .. } | CType::Union { .. })
 }
@@ -306,12 +329,10 @@ fn static_relocation_source(expr: &CheckedExpr) -> Option<RelocationSource> {
 /// are rejected explicitly. Relocations remain separate from raw bytes.
 type StaticAggregate = (Vec<u8>, Vec<(u32, RelocationSource)>);
 
-fn static_fp_literal_bytes(ty: &CType, init: &CheckedExpr) -> Result<Option<Vec<u8>>> {
-    let CheckedExprKind::FloatLiteral(text) = &init.kind else { return Ok(None); };
-    if ty.unqualified() != init.ty.unqualified() { return Ok(None); }
+fn static_fp_initializer_bytes(ty: &CType, init: &CheckedExpr) -> Result<Option<Vec<u8>>> {
     match ty.unqualified() {
-        CType::Floating(FloatRank::Float) => Ok(Some(mini_c_sema::float_literal::binary32_bits(text)?.to_le_bytes().to_vec())),
-        CType::Floating(FloatRank::Double) => Ok(Some(mini_c_sema::float_literal::binary64_bits(text)?.to_le_bytes().to_vec())),
+        CType::Floating(FloatRank::Float) => Ok(Some((mini_c_sema::const_eval::evaluate_float(init, Target::default())? as f32).to_le_bytes().to_vec())),
+        CType::Floating(FloatRank::Double) => Ok(Some(mini_c_sema::const_eval::evaluate_float(init, Target::default())?.to_le_bytes().to_vec())),
         _ => Ok(None),
     }
 }
@@ -437,7 +458,7 @@ fn static_initializer_bytes(
             _ => {
                 if let Some(string) = char_array_initializer_bytes(ty, init)? {
                     out[offset..end].copy_from_slice(&string);
-                } else if let Some(bytes) = static_fp_literal_bytes(ty, init)? {
+                } else if let Some(bytes) = static_fp_initializer_bytes(ty, init)? {
                     out[offset..end].copy_from_slice(&bytes);
                 } else if ty.is_integer() {
                     let value = mini_c_sema::const_eval::evaluate(init, Target::default())
@@ -598,6 +619,7 @@ impl Compiler {
             CheckedExprKind::StaticCompoundLiteral { symbol, initializer } => {
                 if !self.data.contains_key(symbol) {
                     self.declare_object(CheckedDecl {
+                        symbol_attributes: Default::default(),
                         runtime_bounds: Box::default(),
                         name: symbol.clone(),
                         storage: StorageClass::Static,
@@ -645,7 +667,7 @@ impl Compiler {
         let initialized = if let Some(init) = &decl.initializer {
             if let Some(bytes) = char_array_initializer_bytes(&decl.ty, init)? {
                 Some(bytes)
-            } else if let Some(bytes) = static_fp_literal_bytes(&decl.ty, init)? {
+            } else if let Some(bytes) = static_fp_initializer_bytes(&decl.ty, init)? {
                 Some(bytes)
             } else if let Some((bytes, relocations)) =
                 static_initializer_bytes(&decl.ty, init)?
@@ -764,6 +786,15 @@ impl Compiler {
 
     /// Register declarations and compile one complete checked function.
     pub fn add(&mut self, item: CheckedItem) -> Result<()> {
+        // Do not silently emit strong/default-visible symbols for unsupported ELF attributes.
+        let attributes = match &item {
+            CheckedItem::Declaration(d) => d.symbol_attributes,
+            CheckedItem::Function(f) => f.symbol_attributes,
+            _ => Default::default(),
+        };
+        if attributes != Default::default() {
+            return Err("Cranelift does not yet support GNU ELF symbol attributes".into());
+        }
         // Type-only declarations have already been checked and emit no
         // storage, ABI signature or memory operation. Keep the checker-owned
         // qualifier intact; any subsequent executable use is checked below.
@@ -780,11 +811,8 @@ impl Compiler {
                 return Ok(());
             }
         }
-        // Volatile reads and writes are observable C side effects.
-        // Never emit an ordinary load/store in lieu of a volatile operation.
-        // The canonical native TypeId IR support is compiler#1047.
-        if item.contains_volatile_type() {
-            return Err("native volatile memory accesses are unsupported until compiler IR #1047".into());
+        if item.contains_memory_qualifier(unsupported_volatile_type) {
+            return Err("volatile aggregate memory accesses are unsupported".into());
         }
         // Checked C11 atomic integer types retain their distinct storage
         // contract through semantic analysis. Do not let ordinary Cranelift
@@ -842,6 +870,7 @@ impl Compiler {
                 // have been seen; a non-inline or extern declaration makes
                 // this TU responsible for emitting the external definition.
                 self.add(CheckedItem::Declaration(CheckedDecl {
+                    symbol_attributes: function.symbol_attributes,
                     runtime_bounds: Box::default(),
                     storage: StorageClass::Default, is_inline: true,
                     name: function.name.clone(), ty: function.signature.clone(),
@@ -1005,6 +1034,7 @@ impl Compiler {
                 unsigned: !Target::default().char_is_signed }.with_const()),
             Some(bytes_len));
         self.declare_object(CheckedDecl {
+                        symbol_attributes: Default::default(),
             runtime_bounds: Box::default(),
             storage: StorageClass::Static,
             is_inline: false,
@@ -1410,8 +1440,8 @@ impl Lower<'_> {
         // edges from an earlier declaration or parameter block.
         let address = self.object_address(b, name)?;
         if let Some(value) = value {
-            b.ins().store(ir::MemFlagsData::new(), value, address, 0);
-        } else if !matches!(ty.unqualified(), CType::Array(..) | CType::Struct { .. } | CType::Union { .. }) {
+            b.ins().store(memory_flags(ty), value, address, 0);
+        } else if !ty.is_volatile() && !matches!(ty.unqualified(), CType::Array(..) | CType::Struct { .. } | CType::Union { .. }) {
             // Deterministic choice for otherwise-indeterminate scalar locals,
             // not a promise about C uninitialized reads.
             let zero = match ty.unqualified() {
@@ -1647,6 +1677,13 @@ impl Lower<'_> {
         &mut self, b: &mut FunctionBuilder<'_>, address: Value,
         ty: &CType, initializer: &CheckedExpr,
     ) -> Result<()> {
+        // The generic bulk zero/byte initializer would introduce ordinary
+        // or duplicate writes to volatile elements. Reject that path for now.
+        if matches!(ty.unqualified(), CType::Array(..) | CType::VariableArray(..))
+            && ty.contains_volatile()
+        {
+            return Err("volatile automatic array initialization is unsupported".into());
+        }
         if let Some(bytes) = char_array_initializer_bytes(ty, initializer)? {
             return Self::store_array_bytes(b, address, &bytes);
         }
@@ -1729,7 +1766,7 @@ impl Lower<'_> {
                 .ok_or("incomplete struct initializer")?;
             self.copy_bytes(b, address, value, size)
         } else {
-            b.ins().store(ir::MemFlagsData::new(), value, address, 0);
+            b.ins().store(memory_flags(ty), value, address, 0);
             Ok(())
         }
     }
@@ -2113,7 +2150,7 @@ impl Lower<'_> {
                 {
                     Ok(address)
                 } else {
-                    Ok(b.ins().load(scalar_type(&expr.ty)?, ir::MemFlagsData::new(), address, 0))
+                    Ok(b.ins().load(scalar_type(&expr.ty)?, memory_flags(&expr.ty), address, 0))
                 }
             }
             CheckedExprKind::Name(name) => self.object_address(b, name),
@@ -2127,7 +2164,7 @@ impl Lower<'_> {
                     // until the explicit copy in assignment/initialization.
                     Ok(address)
                 } else {
-                    Ok(b.ins().load(scalar_type(&expr.ty)?, ir::MemFlagsData::new(), address, 0))
+                    Ok(b.ins().load(scalar_type(&expr.ty)?, memory_flags(&inner.ty), address, 0))
                 }
             }
             CheckedExprKind::ArrayDecay(inner) => self.place(b, inner),
@@ -2144,6 +2181,78 @@ impl Lower<'_> {
             }
             CheckedExprKind::BuiltinAtomic(_) => Err(
                 "GNU atomic builtin requires native TypeId atomic legalization; Cranelift cannot emit an ordinary memory access or external call".into()),
+            CheckedExprKind::BuiltinBitManip(kind,bits,operands) => {
+                use mini_c_sema::builtins::BitManipKind as B;
+                let ty=match bits {32=>types::I32,64=>types::I64,
+                    _=>return Err("unsupported bit manipulation width".into())};
+                let expected=if *kind==B::Bextr {3}else{2};
+                if operands.len()!=expected {
+                    return Err("invalid checked bit manipulation arity".into());
+                }
+                let mut values=Vec::with_capacity(operands.len());
+                for operand in operands {
+                    let value=self.integer_value(b,operand)?;
+                    if b.func.dfg.value_type(value)!=ty {
+                        return Err("bit manipulation operand width changed after checking".into());
+                    }
+                    values.push(value);
+                }
+                let zero=b.ins().iconst(ty,0);
+                let one=b.ins().iconst(ty,1);
+                let extract_range=|b:&mut FunctionBuilder<'_>,source,start,width| {
+                    let limit=b.ins().iconst(ty,i64::from(*bits));
+                    let in_range=b.ins().icmp(IntCC::UnsignedLessThan,start,limit);
+                    let shifted=b.ins().ushr(source,start);
+                    let remaining=b.ins().isub(limit,start);
+                    let shorter=b.ins().icmp(IntCC::UnsignedLessThan,width,remaining);
+                    let take=b.ins().select(shorter,width,remaining);
+                    let shift=b.ins().isub(limit,take);
+                    let all=b.ins().iconst(ty,-1);
+                    let candidate_mask=b.ins().ushr(all,shift);
+                    let nonzero=b.ins().icmp(IntCC::NotEqual,take,zero);
+                    let mask=b.ins().select(nonzero,candidate_mask,zero);
+                    let result=b.ins().band(shifted,mask);
+                    b.ins().select(in_range,result,zero)
+                };
+                Ok(match kind {
+                    B::Bextr=>extract_range(b,values[0],values[1],values[2]),
+                    B::Bzhi=>extract_range(b,values[0],zero,values[1]),
+                    B::Pext=>{
+                        let source=values[0];let control=values[1];
+                        let mut out=zero;let mut out_bit=one;
+                        for index in 0..*bits {
+                            let bit=b.ins().iconst(ty,(1u64<<index) as i64);
+                            let control_bit=b.ins().band(control,bit);
+                            let selected=b.ins().icmp(IntCC::NotEqual,control_bit,zero);
+                            let source_bit=b.ins().band(source,bit);
+                            let set=b.ins().icmp(IntCC::NotEqual,source_bit,zero);
+                            let contribution=b.ins().select(set,out_bit,zero);
+                            let contribution=b.ins().select(selected,contribution,zero);
+                            out=b.ins().bor(out,contribution);
+                            let advance=b.ins().select(selected,one,zero);
+                            out_bit=b.ins().ishl(out_bit,advance);
+                        }
+                        out
+                    }
+                    B::Pdep=>{
+                        let source=values[0];let control=values[1];
+                        let mut out=zero;let mut source_bit=one;
+                        for index in 0..*bits {
+                            let bit=b.ins().iconst(ty,(1u64<<index) as i64);
+                            let control_bit=b.ins().band(control,bit);
+                            let selected=b.ins().icmp(IntCC::NotEqual,control_bit,zero);
+                            let source_selected=b.ins().band(source,source_bit);
+                            let set=b.ins().icmp(IntCC::NotEqual,source_selected,zero);
+                            let contribution=b.ins().select(set,bit,zero);
+                            let contribution=b.ins().select(selected,contribution,zero);
+                            out=b.ins().bor(out,contribution);
+                            let advance=b.ins().select(selected,one,zero);
+                            source_bit=b.ins().ishl(source_bit,advance);
+                        }
+                        out
+                    }
+                })
+            },
             CheckedExprKind::BuiltinIsInfSign(_) =>
                 Err("GNU isinf_sign requires native TypeId FP predicate lowering".into()),
             CheckedExprKind::BuiltinIsNan(_) =>
@@ -2278,7 +2387,7 @@ impl Lower<'_> {
                 } else if let Some((shift, width, signed, unit_bits)) = Self::bit_field_details(lhs) {
                     Ok(Self::store_bit_field(b, address, rhs_value, shift, width, signed, unit_bits))
                 } else {
-                    b.ins().store(ir::MemFlagsData::new(), rhs_value, address, 0);
+                    b.ins().store(memory_flags(&lhs.ty), rhs_value, address, 0);
                     Ok(rhs_value)
                 }
             }
@@ -2291,7 +2400,7 @@ impl Lower<'_> {
                     Self::load_bit_field(b, address, shift, width, signed, unit_bits)
                 } else {
                     b.ins().load(scalar_type(&target.ty)?,
-                        ir::MemFlagsData::new(), address, 0)
+                        memory_flags(&target.ty), address, 0)
                 };
                 let stored = if let CType::Pointer(element) = computation_ty {
                     let width = self.object_size(b, element)?;
@@ -2320,7 +2429,7 @@ impl Lower<'_> {
                 let stored = if let Some((shift, width, signed, unit_bits)) = details {
                     Self::store_bit_field(b, address, stored, shift, width, signed, unit_bits)
                 } else {
-                    b.ins().store(ir::MemFlagsData::new(), stored, address, 0);
+                    b.ins().store(memory_flags(&target.ty), stored, address, 0);
                     stored
                 };
                 Ok(if *postfix { old } else { stored })
@@ -2334,7 +2443,7 @@ impl Lower<'_> {
                     Self::load_bit_field(b, address, shift, width, signed, unit_bits)
                 } else {
                     b.ins().load(scalar_type(&lhs.ty)?,
-                        ir::MemFlagsData::new(), address, 0)
+                        memory_flags(&lhs.ty), address, 0)
                 };
                 if let CType::Pointer(element) = computation_ty {
                     // C pointer +=/-= scales by the complete element size.
@@ -2348,7 +2457,7 @@ impl Lower<'_> {
                         BinOp::Sub => b.ins().isub(old, displacement),
                         _ => return Err("invalid pointer compound operator".into()),
                     };
-                    b.ins().store(ir::MemFlagsData::new(), result, address, 0);
+                    b.ins().store(memory_flags(&lhs.ty), result, address, 0);
                     return Ok(result);
                 }
                 let left = Self::convert(b, old, &lhs.ty, computation_ty)?;
@@ -2356,7 +2465,7 @@ impl Lower<'_> {
                     let right = self.expression(b, rhs)?;
                     let computed = Self::float_binary(b, *op, left, right)?;
                     let stored = Self::convert(b, computed, computation_ty, &lhs.ty)?;
-                    b.ins().store(ir::MemFlagsData::new(), stored, address, 0);
+                    b.ins().store(memory_flags(&lhs.ty), stored, address, 0);
                     return Ok(stored);
                 }
                 let mut right = self.integer_value(b, rhs)?;
@@ -2386,7 +2495,7 @@ impl Lower<'_> {
                 let stored = if let Some((shift, width, signed, unit_bits)) = details {
                     Self::store_bit_field(b, address, stored, shift, width, signed, unit_bits)
                 } else {
-                    b.ins().store(ir::MemFlagsData::new(), stored, address, 0);
+                    b.ins().store(memory_flags(&lhs.ty), stored, address, 0);
                     stored
                 };
                 // Assignment expressions yield the value actually stored,
@@ -3296,6 +3405,48 @@ int main(void) { return g(check); }
         assert!(status.success(), "GCC variadic callee returned {status}");
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn gcc_variadic_aggregate_register_and_return_interop() {
+        use std::{fs, process::Command};
+        let dir = std::env::temp_dir().join(format!("mini-c-vararg-return-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let object = compile_source(concat!(
+            "struct M {double x; long y;}; struct B {long x[3];}; ",
+            "extern struct M mixed(int,...); extern struct B big(int,...); ",
+            "int g(void) {struct M m={1.25,42}; struct M r=mixed(7,m,2.5); ",
+            "struct B b=big(9,m); ",
+            "return !(r.x==3.75 && r.y==49 && b.x[0]==9 && b.x[1]==42 && b.x[2]==125);}"
+        )).unwrap();
+        fs::write(dir.join("caller.o"), object).unwrap();
+        fs::write(dir.join("callee.c"), r#"
+#include <stdarg.h>
+struct M { double x; long y; };
+struct B { long x[3]; };
+struct M mixed(int n, ...) {
+    va_list ap; va_start(ap,n);
+    struct M m=va_arg(ap,struct M);
+    double d=va_arg(ap,double);
+    va_end(ap);
+    return (struct M){m.x+d,m.y+n};
+}
+struct B big(int n, ...) {
+    va_list ap; va_start(ap,n);
+    struct M m=va_arg(ap,struct M);
+    va_end(ap);
+    return (struct B){{n,m.y,(long)(m.x*100)}};
+}
+extern int g(void);
+int main(void) { return g(); }
+"#).unwrap();
+        let link = Command::new("gcc").current_dir(&dir)
+            .args(["caller.o", "callee.c", "-o", "check"]).output().unwrap();
+        assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+        let status = Command::new(dir.join("check")).status().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(status.success(), "GCC aggregate ABI returned {status}");
+    }
+
     #[test]
     fn c99_inline_external_definition_depends_on_all_file_declarations() {
         use object::{Object, ObjectSymbol};
@@ -3572,6 +3723,7 @@ int main(void) { return g(check); }
 
     #[test]
     fn emits_static_fp_literals() {
+        compile_source("static float f=-1.5f+2.0f; static double d=3*2.5; struct S {double x;}; static struct S s={1.0/2.0}; int g(void){return f==0.5f && d==7.5 && s.x==0.5;}").unwrap();
         for source in [
             "float x = 1.25f; double y = 2.5; int main(void) { return x != 1.25f || y != 2.5; }",
             "struct S { float x; double y; }; struct S s = {1.25f, 2.5}; int main(void) { return s.x != 1.25f || s.y != 2.5; }",
@@ -3998,26 +4150,93 @@ int main(void) { return g(check); }
                 .unwrap_or_else(|why| panic!("{source}: {why}"));
             assert_eq!(&elf[..4], b"\x7fELF", "{source}");
         }
-        // Executable volatile accesses must still fail closed, even when
-        // their values are discarded by a legitimate C99 void cast.
-        let error = compile_source("volatile int x; void f(void){(void)x;}")
-            .expect_err("volatile codegen must not silently discard a read");
-        assert!(error.contains("native volatile memory accesses are unsupported"), "{error}");
+        assert!(compile_source("volatile int x; void f(void){(void)x;}").is_ok());
     }
 
     #[test]
-    fn c99_volatile_objects_fail_closed_before_native_output() {
+    fn c99_volatile_scalar_objects() {
         for source in [
             "volatile int x; int f(void) { return x + x; }",
             "int f(volatile int *p) { return *p; }",
             "int f(void) { int *volatile p = 0; return p != 0; }",
-            "struct S { int x; }; volatile struct S s; int f(void) { return s.x; }",
+            "volatile int x; void f(void) { x=1; x=2; ++x; x+=3; (void)x; }",
+            "int f(volatile int x) { return x++; }",
+            "int f(volatile int *p) { return (*p=1, *p+=2, ++*p); }",
+            "int f(volatile int *p) { int a=(*p=1); int b=(*p+=2); return a+b; }",
+            "int f(volatile double *p) { *p += 1.0; return *p != 0.0; }",
         ] {
-            let err = compile_source(source).expect_err("volatile native code must reject");
-            assert!(err.contains("native volatile memory accesses are unsupported"),
-                "{source}: {err}");
+            let elf = compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert_eq!(&elf[..4], b"\x7fELF", "{source}");
         }
-        assert!(compile_source("int f(int x) { return x + 1; }").is_ok());
+        let err = compile_source("struct S { int x; }; volatile struct S s; int f(void) { return s.x; }")
+            .expect_err("volatile aggregate remains unsupported");
+        assert!(err.contains("volatile aggregate memory accesses"), "{err}");
+        let plain = CType::Integer { rank: IntRank::Int, unsigned: false };
+        let qualified = CType::Volatile(Box::new(plain.clone()));
+        assert!(memory_flags(&qualified).volatile());
+        assert!(!memory_flags(&CType::Pointer(Box::new(qualified))).volatile());
+        assert!(!memory_flags(&plain).volatile());
+    }
+
+    #[test]
+    fn volatile_array_elements() {
+        for source in [
+            "volatile int a[4]; int f(int i){ a[i]=42; return a[i]; }",
+            "int f(void){ volatile int a[2]; a[0]=3; return ++a[0]; }",
+            "int f(int i){ volatile int a[2][3]; a[i][1]=7; return a[i][1]; }",
+        ] {
+            let elf = compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert_eq!(&elf[..4], b"\x7fELF");
+        }
+        let error = compile_source("int f(void){ volatile int a[2]={1,2}; return a[0]; }")
+            .expect_err("bulk initialization must not lose volatile effects");
+        assert!(error.contains("volatile automatic array initialization"), "{error}");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn volatile_accesses_survive_codegen() {
+        use std::{fs, process::Command};
+        let dir = std::env::temp_dir().join(format!("mini-c-volatile-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let object = compile_source(concat!(
+            "void read_twice(volatile int *p){(void)*p; (void)*p;} ",
+            "void write_twice(volatile int *p){*p=1; *p=2;} ",
+            "int update(volatile int *p){int old=(*p)++; *p+=3; return old;} ",
+            "volatile int a[2]; int array_update(void){a[1]=6; return ++a[1];}"
+        )).unwrap();
+        let path = dir.join("volatile.o");
+        fs::write(&path, object).unwrap();
+        // Inspect both otherwise-dead accesses. Ignore pointer spill/reload
+        // traffic: the pointed-to objects are 32-bit, not pointer-sized.
+        for name in ["read_twice", "write_twice"] {
+            let output = Command::new("objdump").args(["-d", "-M", "intel"])
+                .arg(format!("--disassemble={name}")).arg(&path).output().unwrap();
+            assert!(output.status.success());
+            let asm = String::from_utf8_lossy(&output.stdout);
+            let accesses = asm.lines().filter(|line| line.contains("DWORD PTR [")
+                && !line.contains("rsp") && !line.contains("rbp")).count();
+            assert_eq!(accesses, 2, "{name}: {asm}");
+        }
+        fs::write(dir.join("check.c"), r#"
+extern void read_twice(volatile int *);
+extern void write_twice(volatile int *);
+extern int update(volatile int *);
+extern int array_update(void);
+int main(void) {
+    volatile int x = 9;
+    read_twice(&x);
+    write_twice(&x);
+    if (x != 2 || update(&x) != 2 || x != 6) return 1;
+    return array_update() != 7;
+}
+"#).unwrap();
+        let link = Command::new("gcc").current_dir(&dir)
+            .args(["volatile.o", "check.c", "-o", "check"]).output().unwrap();
+        assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+        let status = Command::new(dir.join("check")).status().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(status.success(), "volatile executable returned {status}");
     }
 
     #[test]

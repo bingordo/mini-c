@@ -71,6 +71,8 @@ pub enum DiagnosticPragmaEvent {
 pub struct Preprocessor<'a> {
     /// Compilation session (source map, diagnostics, options).
     pub session: &'a mut Session,
+    /// Explicit restricted integer-source preview policy, independent of target macros.
+    restricted_directives: bool,
     /// All known macros.
     pub macros: MacroTable,
     /// Include-guard cache: file -> guard symbol.
@@ -190,6 +192,7 @@ impl<'a> Preprocessor<'a> {
         let diagnostic_warning_config = session.opts.warning_config.clone();
         Self {
             session,
+            restricted_directives: false,
             macros: MacroTable::default(),
             include_guards: FxHashMap::default(),
             guard_scanned: FxHashMap::default(),
@@ -226,6 +229,23 @@ impl<'a> Preprocessor<'a> {
             track_expansions: false,
             output_traces: Vec::new(),
         }
+    }
+
+    /// Opt into the compiler's restricted integer-source directive policy.
+    /// Unsupported directives are errors, but ordinary preprocessing (even
+    /// with RV64 target macros) retains its full directive semantics.
+    pub fn restrict_preview_directives(&mut self) {
+        self.restricted_directives = true;
+    }
+
+    /// Report a preview admission error without treating it as a C #error.
+    fn reject_preview_directive(&mut self, span: Span, name: &str) {
+        let mut diagnostic = error_directive(span,
+            &format!("RV64 Mini-C preprocessing rejects unsupported directive #{name}"));
+        diagnostic.code = None;
+        diagnostic.message = format!("RV64 Mini-C preprocessing rejects unsupported directive #{name}");
+        diagnostic.notes.clear();
+        self.session.handler.emit(&diagnostic);
     }
 
     /// Increase the cumulative resource ceilings for the opt-in bounded
@@ -1013,12 +1033,12 @@ impl<'a> Preprocessor<'a> {
         // These preprocessing-only triples carry the selected RV64 ISA.
         // The placeholder Arch is not a native code-generation target.
         let rv64 = target.triple.as_str().split('-').next().unwrap_or("");
-        if matches!(rv64, "rv64i" | "rv64izmmul" | "rv64im") {
+        if matches!(rv64, "rv64i" | "rv64izmmul" | "rv64im" | "rv64izba") {
             self.install_static_predefined("__riscv", "1");
             self.install_static_predefined("__riscv_xlen", "64");
             self.install_static_predefined("__riscv_float_abi_soft", "1");
             self.install_static_predefined("__riscv_i", "2001000");
-            if rv64 != "rv64i" {
+            if matches!(rv64, "rv64im" | "rv64izmmul") {
                 self.install_static_predefined("__riscv_mul", "1");
             }
             if rv64 == "rv64im" {
@@ -1027,6 +1047,8 @@ impl<'a> Preprocessor<'a> {
                 self.install_static_predefined("__riscv_muldiv", "1");
             } else if rv64 == "rv64izmmul" {
                 self.install_static_predefined("__riscv_zmmul", "1000000");
+            } else if rv64 == "rv64izba" {
+                self.install_static_predefined("__riscv_zba", "1000000");
             }
         } else { match target.arch {
             Arch::X86_64 => {
@@ -1103,6 +1125,39 @@ impl<'a> Preprocessor<'a> {
             "unsigned int"
         };
         self.install_static_predefined("__SIZE_TYPE__", size_type);
+        // GCC x86-64 Linux LP64 integer ABI facts, independent of builtin
+        // call support. Other ABIs require their own verified type choices.
+        if target.data_model == DataModel::Lp64
+            && target.os == Os::Linux && target.arch == Arch::X86_64
+        {
+            for (name, value) in [
+                ("__CHAR16_TYPE__", "short unsigned int"),
+                ("__CHAR32_TYPE__", "unsigned int"),
+                ("__WCHAR_TYPE__", "int"),
+                ("__WINT_TYPE__", "unsigned int"),
+                ("__PTRDIFF_TYPE__", "long int"),
+                ("__INTPTR_TYPE__", "long int"),
+                ("__UINTPTR_TYPE__", "long unsigned int"),
+                ("__INTMAX_TYPE__", "long int"),
+                ("__UINTMAX_TYPE__", "long unsigned int"),
+            ] {
+                self.install_static_predefined(name, value);
+            }
+            for (bits, signed, unsigned) in [
+                (8, "signed char", "unsigned char"),
+                (16, "short int", "short unsigned int"),
+                (32, "int", "unsigned int"),
+                (64, "long int", "long unsigned int"),
+            ] {
+                for family in ["", "_LEAST", "_FAST"] {
+                    let (signed, unsigned) = if family == "_FAST" && bits != 8 {
+                        ("long int", "long unsigned int")
+                    } else { (signed, unsigned) };
+                    self.install_static_predefined(&format!("__INT{family}{bits}_TYPE__"), signed);
+                    self.install_static_predefined(&format!("__UINT{family}{bits}_TYPE__"), unsigned);
+                }
+            }
+        }
         self.install_static_predefined("__ORDER_LITTLE_ENDIAN__", "1234");
         self.install_static_predefined("__ORDER_BIG_ENDIAN__", "4321");
         self.install_static_predefined("__ORDER_PDP_ENDIAN__", "3412");
@@ -1307,6 +1362,9 @@ impl<'a> Preprocessor<'a> {
                     &header, is_system, span, line[0].span.file, emitted_tokens, sink,
                 );
             }
+            Ok(directive::Directive::IncludeNext { span, .. }) if self.restricted_directives => {
+                self.reject_preview_directive(span, "include_next");
+            }
             Ok(directive::Directive::IncludeNext { span, is_system, header }) => {
                 self.process_include_next_with_sink(
                     &header, is_system, span, line[0].span.file, emitted_tokens, sink,
@@ -1332,6 +1390,9 @@ impl<'a> Preprocessor<'a> {
             }
             Ok(directive::Directive::Error { span, message }) => {
                 self.dispatch_error_directive(span, &message);
+            }
+            Ok(directive::Directive::Warning { span, .. }) if self.restricted_directives => {
+                self.reject_preview_directive(span, "warning");
             }
             Ok(directive::Directive::Warning { span, message }) => {
                 self.dispatch_warning_directive(span, &message);
@@ -1418,6 +1479,16 @@ impl<'a> Preprocessor<'a> {
             PpTokenKind::Ident => Some(&src[tok.span.lo.0 as usize..tok.span.hi.0 as usize]),
             _ => None,
         });
+        // Preserve token-only pragma semantics, including include guards and
+        // macro snapshots and known diagnostic pragmas. Reject unmodeled layout directives
+        // before they can silently change the restricted RV64 preview.
+        if self.restricted_directives && !tokens.is_empty()
+            && !matches!(first_name, Some("once" | "STDC" | "push_macro" | "pop_macro"))
+            && !(first_name == Some("GCC") && is_gcc_diagnostic_candidate(tokens, src))
+        {
+            self.reject_preview_directive(span, "pragma");
+            return;
+        }
         match first_name {
             // Bare `#pragma` (no body) — silently ignored, matching
             // gcc/clang. Nothing to warn about.
