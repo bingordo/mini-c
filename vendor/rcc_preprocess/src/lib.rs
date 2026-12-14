@@ -1125,6 +1125,39 @@ impl<'a> Preprocessor<'a> {
             "unsigned int"
         };
         self.install_static_predefined("__SIZE_TYPE__", size_type);
+        // GCC x86-64 Linux LP64 integer ABI facts, independent of builtin
+        // call support. Other ABIs require their own verified type choices.
+        if target.data_model == DataModel::Lp64
+            && target.os == Os::Linux && target.arch == Arch::X86_64
+        {
+            for (name, value) in [
+                ("__CHAR16_TYPE__", "short unsigned int"),
+                ("__CHAR32_TYPE__", "unsigned int"),
+                ("__WCHAR_TYPE__", "int"),
+                ("__WINT_TYPE__", "unsigned int"),
+                ("__PTRDIFF_TYPE__", "long int"),
+                ("__INTPTR_TYPE__", "long int"),
+                ("__UINTPTR_TYPE__", "long unsigned int"),
+                ("__INTMAX_TYPE__", "long int"),
+                ("__UINTMAX_TYPE__", "long unsigned int"),
+            ] {
+                self.install_static_predefined(name, value);
+            }
+            for (bits, signed, unsigned) in [
+                (8, "signed char", "unsigned char"),
+                (16, "short int", "short unsigned int"),
+                (32, "int", "unsigned int"),
+                (64, "long int", "long unsigned int"),
+            ] {
+                for family in ["", "_LEAST", "_FAST"] {
+                    let (signed, unsigned) = if family == "_FAST" && bits != 8 {
+                        ("long int", "long unsigned int")
+                    } else { (signed, unsigned) };
+                    self.install_static_predefined(&format!("__INT{family}{bits}_TYPE__"), signed);
+                    self.install_static_predefined(&format!("__UINT{family}{bits}_TYPE__"), unsigned);
+                }
+            }
+        }
         self.install_static_predefined("__ORDER_LITTLE_ENDIAN__", "1234");
         self.install_static_predefined("__ORDER_BIG_ENDIAN__", "4321");
         self.install_static_predefined("__ORDER_PDP_ENDIAN__", "3412");
