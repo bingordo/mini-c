@@ -29,11 +29,18 @@ pub struct OwnedPpToken {
     pub expansion: Option<Arc<MacroOrigin>>,
 }
 
+/// Physical header dependency, independent of logical #line names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceDependency {
+    pub path: std::path::PathBuf,
+    pub system: bool,
+}
+
 enum Message {
     Tokens(Vec<OwnedPpToken>),
     Diagnostic(rcc_preprocess::DiagnosticPragmaEvent),
     Error(String),
-    Complete,
+    Complete(Vec<SourceDependency>),
 }
 
 /// One-shot bounded stream of independently owned expanded tokens.
@@ -46,10 +53,16 @@ pub struct TokenStream {
     pending: VecDeque<OwnedPpToken>,
     worker: Option<JoinHandle<()>>,
     finished: bool,
+    dependencies: Option<Vec<SourceDependency>>,
     diagnostic_events: Vec<rcc_preprocess::DiagnosticPragmaEvent>,
 }
 
 impl TokenStream {
+    /// Available only after successful EOF, never after a partial or failed stream.
+    pub fn take_dependencies(&mut self) -> Option<Vec<SourceDependency>> {
+        self.dependencies.take()
+    }
+
     /// Take events preceding the most recently delivered token (or EOF).
     pub(crate) fn take_diagnostic_events(&mut self) -> Vec<rcc_preprocess::DiagnosticPragmaEvent> {
         std::mem::take(&mut self.diagnostic_events)
@@ -84,7 +97,8 @@ impl Iterator for TokenStream {
                     self.receiver.take();
                     return Some(Err(message));
                 }
-                Message::Complete => {
+                Message::Complete(dependencies) => {
+                    self.dependencies = Some(dependencies);
                     self.finished = true;
                     self.receiver.take();
                     return None;
@@ -109,6 +123,15 @@ impl Drop for TokenStream {
 /// Start bounded, pull-consumable preprocessing. The only permitted worker
 /// is a per-invocation OS thread; dropping the iterator stops it.
 pub fn start(path: &Path, args: &[OsString]) -> Result<TokenStream, String> {
+    start_impl(path, args, false)
+}
+
+/// Start preprocessing with physical include dependencies delivered at EOF.
+pub fn start_with_dependencies(path: &Path, args: &[OsString]) -> Result<TokenStream, String> {
+    start_impl(path, args, true)
+}
+
+fn start_impl(path: &Path, args: &[OsString], collect_dependencies: bool) -> Result<TokenStream, String> {
     let path = path.to_path_buf();
     let args = args.to_vec();
     let (sender, receiver) = mpsc::sync_channel(CHANNEL_BATCHES);
@@ -117,8 +140,8 @@ pub fn start(path: &Path, args: &[OsString]) -> Result<TokenStream, String> {
         .spawn(move || {
             // Keep one sender alive until the worker has reported a final
             // failure (or dropped it on success).
-            match produce(&path, &args, &sender) {
-                Ok(()) => { let _ = sender.send(Message::Complete); }
+            match produce(&path, &args, &sender, collect_dependencies) {
+                Ok(dependencies) => { let _ = sender.send(Message::Complete(dependencies)); }
                 Err(error) => { let _ = sender.send(Message::Error(error)); }
             }
         })
@@ -128,12 +151,13 @@ pub fn start(path: &Path, args: &[OsString]) -> Result<TokenStream, String> {
         pending: VecDeque::new(),
         worker: Some(worker),
         finished: false,
+            dependencies: None,
         diagnostic_events: Vec::new(),
     })
 }
 
-fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
-    -> Result<(), String>
+fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>, collect_dependencies: bool)
+    -> Result<Vec<SourceDependency>, String>
 {
     let restricted = args.iter().any(|arg| arg == "--cpp-restricted-preview");
     let cpp_args: Vec<_> = args.iter().filter(|arg| *arg != "--cpp-restricted-preview").cloned().collect();
@@ -247,7 +271,7 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
     });
     if disconnected {
         // The parser has been dropped (possibly after a syntax error).
-        return Ok(());
+        return Ok(Vec::new());
     }
     if let Some(error) = output_error {
         return Err(error);
@@ -279,7 +303,11 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
     if !buffered.is_empty() {
         let _ = sender.send(Message::Tokens(buffered));
     }
-    Ok(())
+    Ok(if collect_dependencies {
+        pp.session.source_dependencies().iter().map(|dep| SourceDependency {
+            path: dep.path.clone(), system: dep.system,
+        }).collect()
+    } else { Vec::new() })
 }
 
 #[cfg(test)]
@@ -361,6 +389,26 @@ mod tests {
     }
 
     #[test]
+    fn dependencies_arrive_only_at_successful_eof() {
+        let dir = directory();
+        let root = dir.join("root.c");
+        let header = dir.join("local.h");
+        std::fs::write(&header, "#define VALUE 1\n").unwrap();
+        std::fs::write(&root, "#include \"local.h\"\nint x=VALUE;\n").unwrap();
+        let args = [OsString::from("-nostdinc")];
+        let mut stream = start_with_dependencies(&root, &args).unwrap();
+        assert!(stream.take_dependencies().is_none());
+        for token in &mut stream { token.unwrap(); }
+        let dependencies = stream.take_dependencies().unwrap();
+        assert!(dependencies.iter().any(|d| d.path == header && !d.system));
+        std::fs::write(&root, "#include \"local.h\"\n#error failure\n").unwrap();
+        let mut stream = start_with_dependencies(&root, &args).unwrap();
+        assert!((&mut stream).collect::<Result<Vec<_>, _>>().is_err());
+        assert!(stream.take_dependencies().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn late_error_fails_even_after_valid_tokens_were_delivered() {
         let dir = directory();
         let root = dir.join("late.c");
@@ -388,6 +436,7 @@ mod tests {
             pending: VecDeque::new(),
             worker: None,
             finished: false,
+            dependencies: None,
         diagnostic_events: Vec::new(),
         };
         let error = stream.next().unwrap().unwrap_err();
