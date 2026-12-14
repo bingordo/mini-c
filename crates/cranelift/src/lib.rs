@@ -63,6 +63,57 @@ fn unsupported_volatile_type(ty: &CType) -> bool {
     }
 }
 
+/// Volatile storage in an array, excluding qualifiers on pointer pointees.
+fn volatile_array_element(ty: &CType) -> bool {
+    match ty.unqualified() {
+        CType::Array(element, _) | CType::VariableArray(element, _) =>
+            volatile_array_element(element),
+        _ => ty.is_volatile(),
+    }
+}
+
+enum ArrayInitValue<'a> {
+    Expr(&'a CheckedExpr),
+    Byte(u8),
+}
+
+/// Normalize checked dense, sparse and deep array initializers into scalar
+/// stores. A later designator may replace a byte of an earlier string.
+fn collect_array_init<'a>(
+    ty: &CType, init: &'a CheckedExpr, offset: u64,
+    entries: &mut std::collections::BTreeMap<u64, ArrayInitValue<'a>>,
+) -> Result<()> {
+    if let Some(bytes) = char_array_initializer_bytes(ty, init)? {
+        for (i, byte) in bytes.into_iter().enumerate() {
+            let at = offset.checked_add(i as u64).ok_or("array initializer offset overflow")?;
+            entries.insert(at, ArrayInitValue::Byte(byte));
+        }
+        return Ok(());
+    }
+    let mut child = |path: &[usize], value: &'a CheckedExpr| -> Result<()> {
+        let (element, delta, bits) = initializer_subobject(ty, path)?;
+        if bits.is_some() { return Err("volatile array bit-field initializer unsupported".into()); }
+        collect_array_init(&element, value,
+            offset.checked_add(delta).ok_or("array initializer offset overflow")?, entries)
+    };
+    match &init.kind {
+        CheckedExprKind::Initializer(values) => {
+            for (index, value) in values.iter().enumerate() { child(&[index], value)?; }
+        }
+        CheckedExprKind::SparseInitializer(values) => {
+            for (index, value) in values { child(&[*index], value)?; }
+        }
+        CheckedExprKind::DeepInitializer(values) => {
+            for (path, value) in values { child(path, value)?; }
+        }
+        _ => {
+            scalar_type(ty)?;
+            entries.insert(offset, ArrayInitValue::Expr(init));
+        }
+    }
+    Ok(())
+}
+
 fn is_aggregate(ty: &CType) -> bool {
     matches!(ty.unqualified(), CType::Struct { .. } | CType::Union { .. })
 }
@@ -1677,12 +1728,10 @@ impl Lower<'_> {
         &mut self, b: &mut FunctionBuilder<'_>, address: Value,
         ty: &CType, initializer: &CheckedExpr,
     ) -> Result<()> {
-        // The generic bulk zero/byte initializer would introduce ordinary
-        // or duplicate writes to volatile elements. Reject that path for now.
         if matches!(ty.unqualified(), CType::Array(..) | CType::VariableArray(..))
-            && ty.contains_volatile()
+            && volatile_array_element(ty)
         {
-            return Err("volatile automatic array initialization is unsupported".into());
+            return self.initialize_volatile_array(b, address, ty, initializer);
         }
         if let Some(bytes) = char_array_initializer_bytes(ty, initializer)? {
             return Self::store_array_bytes(b, address, &bytes);
@@ -1769,6 +1818,75 @@ impl Lower<'_> {
             b.ins().store(memory_flags(ty), value, address, 0);
             Ok(())
         }
+    }
+
+    /// Store each scalar element exactly once, including implicit zeros.
+    /// Zero runs are emitted as loops rather than unrolling large arrays.
+    fn initialize_volatile_array(
+        &mut self, b: &mut FunctionBuilder<'_>, address: Value,
+        ty: &CType, init: &CheckedExpr,
+    ) -> Result<()> {
+        let mut leaf = ty;
+        while let CType::Array(element, _) = leaf.unqualified() { leaf = element; }
+        let machine_ty = scalar_type(leaf)?;
+        let width = leaf.size_bytes(Target::default()).ok_or("incomplete array element")?;
+        let size = ty.size_bytes(Target::default()).ok_or("incomplete volatile array")?;
+        let flags = memory_flags(leaf);
+        let mut entries = std::collections::BTreeMap::new();
+        collect_array_init(ty, init, 0, &mut entries)?;
+        let mut cursor = 0u64;
+        for (offset, entry) in entries {
+            if offset < cursor || offset % width != 0 ||
+                offset.checked_add(width).is_none_or(|end| end > size)
+            {
+                return Err("invalid volatile array initializer offset".into());
+            }
+            Self::zero_volatile_elements(b, address, cursor, offset, width, machine_ty, flags)?;
+            let value = match entry {
+                ArrayInitValue::Expr(expr) => self.expression(b, expr)?,
+                ArrayInitValue::Byte(byte) => b.ins().iconst(machine_ty, i64::from(byte)),
+            };
+            let at = b.ins().iadd_imm_s(address,
+                i64::try_from(offset).map_err(|_| "array offset exceeds i64")?);
+            b.ins().store(flags, value, at, 0);
+            cursor = offset + width;
+        }
+        Self::zero_volatile_elements(b, address, cursor, size, width, machine_ty, flags)
+    }
+
+    fn zero_volatile_elements(
+        b: &mut FunctionBuilder<'_>, address: Value, start: u64, end: u64,
+        width: u64, ty: ir::Type, flags: ir::MemFlagsData,
+    ) -> Result<()> {
+        if start == end { return Ok(()); }
+        let start = i64::try_from(start).map_err(|_| "array offset exceeds i64")?;
+        let end = i64::try_from(end).map_err(|_| "array offset exceeds i64")?;
+        let zero = match ty {
+            types::F32 => b.ins().f32const(ir::immediates::Ieee32::with_bits(0)),
+            types::F64 => b.ins().f64const(ir::immediates::Ieee64::with_bits(0)),
+            _ => b.ins().iconst(ty, 0),
+        };
+        let offset = b.ins().iconst(types::I64, start);
+        if end - start == width as i64 {
+            let at = b.ins().iadd(address, offset);
+            b.ins().store(flags, zero, at, 0);
+            return Ok(());
+        }
+        let cursor = b.declare_var(types::I64);
+        b.def_var(cursor, offset);
+        let body = b.create_block();
+        let done = b.create_block();
+        b.ins().jump(body, &[]);
+        b.switch_to_block(body);
+        let offset = b.use_var(cursor);
+        let at = b.ins().iadd(address, offset);
+        b.ins().store(flags, zero, at, 0);
+        let next = b.ins().iadd_imm_s(offset, width as i64);
+        b.def_var(cursor, next);
+        let more = b.ins().icmp_imm_s(IntCC::UnsignedLessThan, next, end);
+        b.ins().brif(more, body, &[], done, &[]);
+        b.switch_to_block(done);
+        Ok(())
     }
 
     fn store_array_bytes(
@@ -4188,9 +4306,16 @@ int main(void) { return g(); }
             let elf = compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
             assert_eq!(&elf[..4], b"\x7fELF");
         }
-        let error = compile_source("int f(void){ volatile int a[2]={1,2}; return a[0]; }")
-            .expect_err("bulk initialization must not lose volatile effects");
-        assert!(error.contains("volatile automatic array initialization"), "{error}");
+        for source in [
+            "int f(void){ volatile int a[2]={1,2}; return a[0]; }",
+            "int f(void){ volatile int a[8]={[3]=9}; return a[0]+a[3]+a[7]; }",
+            "int f(void){ volatile int a[2][3]={[1][1]=5}; return a[1][1]; }",
+            "int f(void){ volatile char a[5]=\"hi\"; return a[2]; }",
+            "int f(void){ volatile double a[4]={2.0}; return a[3]!=0.0; }",
+        ] {
+            let elf = compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert_eq!(&elf[..4], b"\x7fELF");
+        }
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -4203,7 +4328,9 @@ int main(void) { return g(); }
             "void read_twice(volatile int *p){(void)*p; (void)*p;} ",
             "void write_twice(volatile int *p){*p=1; *p=2;} ",
             "int update(volatile int *p){int old=(*p)++; *p+=3; return old;} ",
-            "volatile int a[2]; int array_update(void){a[1]=6; return ++a[1];}"
+            "volatile int a[2]; int array_update(void){a[1]=6; return ++a[1];} ",
+            "int array_init(void){volatile int a[8]={[3]=9}; return a[0]+a[3]+a[7];} ",
+            "int array_dense(void){volatile int a[2][3]={{1,2},{3}}; return a[0][1]+a[1][0]+a[1][2];}"
         )).unwrap();
         let path = dir.join("volatile.o");
         fs::write(&path, object).unwrap();
@@ -4223,12 +4350,14 @@ extern void read_twice(volatile int *);
 extern void write_twice(volatile int *);
 extern int update(volatile int *);
 extern int array_update(void);
+extern int array_init(void);
+extern int array_dense(void);
 int main(void) {
     volatile int x = 9;
     read_twice(&x);
     write_twice(&x);
     if (x != 2 || update(&x) != 2 || x != 6) return 1;
-    return array_update() != 7;
+    return array_update() != 7 || array_init() != 9 || array_dense() != 5;
 }
 "#).unwrap();
         let link = Command::new("gcc").current_dir(&dir)
