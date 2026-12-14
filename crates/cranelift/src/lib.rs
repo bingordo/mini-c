@@ -49,8 +49,12 @@ fn memory_flags(ty: &CType) -> ir::MemFlagsData {
 /// can preserve their individual access widths and counts.
 fn unsupported_volatile_type(ty: &CType) -> bool {
     match ty.unqualified() {
-        CType::Struct { .. } | CType::Union { .. } |
-        CType::Array(..) | CType::VariableArray(..) => ty.contains_volatile(),
+        CType::Struct { .. } | CType::Union { .. } => ty.contains_volatile(),
+        // Element accesses use ordinary checked scalar lvalues. Retain the
+        // guard for top-level qualified array typedefs until decay preserves
+        // their qualification, and for arrays of unsupported aggregates.
+        CType::Array(element, _) | CType::VariableArray(element, _) =>
+            ty.is_volatile() || unsupported_volatile_type(element),
         CType::Pointer(inner) => unsupported_volatile_type(inner),
         CType::Function { result, params } | CType::VariadicFunction { result, params } =>
             unsupported_volatile_type(result) || params.iter().any(unsupported_volatile_type),
@@ -1673,6 +1677,13 @@ impl Lower<'_> {
         &mut self, b: &mut FunctionBuilder<'_>, address: Value,
         ty: &CType, initializer: &CheckedExpr,
     ) -> Result<()> {
+        // The generic bulk zero/byte initializer would introduce ordinary
+        // or duplicate writes to volatile elements. Reject that path for now.
+        if matches!(ty.unqualified(), CType::Array(..) | CType::VariableArray(..))
+            && ty.contains_volatile()
+        {
+            return Err("volatile automatic array initialization is unsupported".into());
+        }
         if let Some(bytes) = char_array_initializer_bytes(ty, initializer)? {
             return Self::store_array_bytes(b, address, &bytes);
         }
@@ -4165,6 +4176,67 @@ int main(void) { return g(); }
         assert!(memory_flags(&qualified).volatile());
         assert!(!memory_flags(&CType::Pointer(Box::new(qualified))).volatile());
         assert!(!memory_flags(&plain).volatile());
+    }
+
+    #[test]
+    fn volatile_array_elements() {
+        for source in [
+            "volatile int a[4]; int f(int i){ a[i]=42; return a[i]; }",
+            "int f(void){ volatile int a[2]; a[0]=3; return ++a[0]; }",
+            "int f(int i){ volatile int a[2][3]; a[i][1]=7; return a[i][1]; }",
+        ] {
+            let elf = compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert_eq!(&elf[..4], b"\x7fELF");
+        }
+        let error = compile_source("int f(void){ volatile int a[2]={1,2}; return a[0]; }")
+            .expect_err("bulk initialization must not lose volatile effects");
+        assert!(error.contains("volatile automatic array initialization"), "{error}");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn volatile_accesses_survive_codegen() {
+        use std::{fs, process::Command};
+        let dir = std::env::temp_dir().join(format!("mini-c-volatile-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let object = compile_source(concat!(
+            "void read_twice(volatile int *p){(void)*p; (void)*p;} ",
+            "void write_twice(volatile int *p){*p=1; *p=2;} ",
+            "int update(volatile int *p){int old=(*p)++; *p+=3; return old;} ",
+            "volatile int a[2]; int array_update(void){a[1]=6; return ++a[1];}"
+        )).unwrap();
+        let path = dir.join("volatile.o");
+        fs::write(&path, object).unwrap();
+        // Inspect both otherwise-dead accesses. Ignore pointer spill/reload
+        // traffic: the pointed-to objects are 32-bit, not pointer-sized.
+        for name in ["read_twice", "write_twice"] {
+            let output = Command::new("objdump").args(["-d", "-M", "intel"])
+                .arg(format!("--disassemble={name}")).arg(&path).output().unwrap();
+            assert!(output.status.success());
+            let asm = String::from_utf8_lossy(&output.stdout);
+            let accesses = asm.lines().filter(|line| line.contains("DWORD PTR [")
+                && !line.contains("rsp") && !line.contains("rbp")).count();
+            assert_eq!(accesses, 2, "{name}: {asm}");
+        }
+        fs::write(dir.join("check.c"), r#"
+extern void read_twice(volatile int *);
+extern void write_twice(volatile int *);
+extern int update(volatile int *);
+extern int array_update(void);
+int main(void) {
+    volatile int x = 9;
+    read_twice(&x);
+    write_twice(&x);
+    if (x != 2 || update(&x) != 2 || x != 6) return 1;
+    return array_update() != 7;
+}
+"#).unwrap();
+        let link = Command::new("gcc").current_dir(&dir)
+            .args(["volatile.o", "check.c", "-o", "check"]).output().unwrap();
+        assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+        let status = Command::new(dir.join("check")).status().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(status.success(), "volatile executable returned {status}");
     }
 
     #[test]
