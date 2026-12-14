@@ -1,5 +1,5 @@
 //! Shared streaming CPP adapter for the syntax parser, without expanded text buffering.
-use crate::internal_rcc::stream::TokenStream;
+use crate::internal_rcc::stream::{SourceDependency, TokenStream};
 use crate::token_origins::{TokenOrigin, TokenOrigins};
 use mini_c_syntax::{
     ast::Span,
@@ -16,12 +16,19 @@ pub struct CppTokens {
     offset: usize,
     origins: Rc<RefCell<TokenOrigins>>,
     warning_policy: Option<Rc<RefCell<SourceWarningPolicy>>>,
+    dependencies: Option<Rc<RefCell<Option<Vec<SourceDependency>>>>>,
 }
 
 impl CppTokens {
     /// Construct the adapter and share the incrementally populated origin map.
     pub fn new(stream: TokenStream, origins: Rc<RefCell<TokenOrigins>>) -> Self {
-        Self { stream, pending: VecDeque::new(), offset: 0, origins, warning_policy: None }
+        Self { stream, pending: VecDeque::new(), offset: 0, origins, warning_policy: None, dependencies: None }
+    }
+    /// Publish physical include dependencies only when the parser reaches successful EOF.
+    /// Construct the stream with start_with_dependencies when using this sink.
+    pub fn with_dependencies(mut self, sink: Rc<RefCell<Option<Vec<SourceDependency>>>>) -> Self {
+        self.dependencies = Some(sink);
+        self
     }
     /// Share source-local warning policy indexed by virtual parser offsets.
     pub fn with_warning_policy(mut self, policy: Rc<RefCell<SourceWarningPolicy>>) -> Self {
@@ -55,7 +62,14 @@ impl ParserTokenSource<'static> for CppTokens {
                         format!("internal CPP: {message}"),
                     ));
                 }
-                None => return Ok(None),
+                None => {
+                    if let Some(sink) = &self.dependencies {
+                        if let Some(dependencies) = self.stream.take_dependencies() {
+                            *sink.borrow_mut() = Some(dependencies);
+                        }
+                    }
+                    return Ok(None);
+                },
             };
             let start = self.offset;
             // One artificial separator between expanded pp-tokens prevents
