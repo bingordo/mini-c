@@ -45,11 +45,30 @@ fn memory_flags(ty: &CType) -> ir::MemFlagsData {
     ir::MemFlagsData::new().with_volatile(ty.is_volatile())
 }
 
-/// Keep aggregate volatile accesses closed until copy/bit-field lowering
-/// can preserve their individual access widths and counts.
+/// Detect volatile storage within an object, not within pointer pointees.
+fn has_volatile_storage(ty: &CType) -> bool {
+    ty.is_volatile() || match ty.unqualified() {
+        CType::Array(element, _) | CType::VariableArray(element, _) =>
+            has_volatile_storage(element),
+        CType::Struct { members, .. } | CType::Union { members, .. } =>
+            members.iter().any(|field| has_volatile_storage(&field.ty)),
+        _ => false,
+    }
+}
+
+/// Reject whole-object accesses until aggregate copy lowering preserves
+/// volatile member access widths and counts.
+fn check_aggregate_access(ty: &CType) -> Result<()> {
+    if is_aggregate(ty) && has_volatile_storage(ty) {
+        return Err("volatile aggregate memory accesses are unsupported".into());
+    }
+    Ok(())
+}
+
 fn unsupported_volatile_type(ty: &CType) -> bool {
     match ty.unqualified() {
-        CType::Struct { .. } | CType::Union { .. } => ty.contains_volatile(),
+        CType::Struct { members, .. } | CType::Union { members, .. } =>
+            members.iter().any(|field| unsupported_volatile_type(&field.ty)),
         // Element accesses use ordinary checked scalar lvalues. Retain the
         // guard for top-level qualified array typedefs until decay preserves
         // their qualification, and for arrays of unsupported aggregates.
@@ -121,6 +140,7 @@ fn is_aggregate(ty: &CType) -> bool {
 /// An aggregate's ABI class, independent of whether it is returned or passed.
 /// Large objects and unaligned fields must use the MEMORY class.
 fn aggregate_class(ty: &CType) -> Result<sysv_aggregate::AggregateAbi> {
+    check_aggregate_access(ty)?;
     sysv_aggregate::classify_aggregate(ty)
 }
 
@@ -1728,6 +1748,12 @@ impl Lower<'_> {
         &mut self, b: &mut FunctionBuilder<'_>, address: Value,
         ty: &CType, initializer: &CheckedExpr,
     ) -> Result<()> {
+        check_aggregate_access(ty)?;
+        if matches!(ty.unqualified(), CType::Array(..) | CType::VariableArray(..))
+            && has_volatile_storage(ty) && !volatile_array_element(ty)
+        {
+            return Err("volatile aggregate memory accesses are unsupported".into());
+        }
         if matches!(ty.unqualified(), CType::Array(..) | CType::VariableArray(..))
             && volatile_array_element(ty)
         {
@@ -1994,6 +2020,9 @@ impl Lower<'_> {
     }
 
     fn place(&mut self, b: &mut FunctionBuilder<'_>, expr: &CheckedExpr) -> Result<Value> {
+        if matches!(&expr.kind, CheckedExprKind::BitFieldMember(..)) && expr.ty.is_volatile() {
+            return Err("volatile bit-field accesses are unsupported".into());
+        }
         match &expr.kind {
             CheckedExprKind::Name(name) => self.object_address(b, name),
             CheckedExprKind::StaticCompoundLiteral { .. } =>
@@ -2273,6 +2302,7 @@ impl Lower<'_> {
             }
             CheckedExprKind::Name(name) => self.object_address(b, name),
             CheckedExprKind::Load(inner) => {
+                check_aggregate_access(&inner.ty)?;
                 let address = self.place(b, inner)?;
                 if let Some((shift, width, signed, unit_bits)) = Self::bit_field_details(inner) {
                     return Ok(Self::load_bit_field(b, address, shift, width, signed, unit_bits));
@@ -2495,9 +2525,10 @@ impl Lower<'_> {
                 self.expression(b, right)
             }
             CheckedExprKind::Assign(lhs, rhs) => {
+                check_aggregate_access(&lhs.ty)?;
                 let address = self.place(b, lhs)?;
                 let rhs_value = self.expression(b, rhs)?;
-                if matches!(&lhs.ty, CType::Struct { .. } | CType::Union { .. }) {
+                if is_aggregate(&lhs.ty) {
                     let size = lhs.ty.size_bytes(Target::default())
                         .ok_or("incomplete struct assignment")?;
                     self.copy_bytes(b, address, rhs_value, size)?;
@@ -4286,9 +4317,29 @@ int main(void) { return g(); }
             let elf = compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
             assert_eq!(&elf[..4], b"\x7fELF", "{source}");
         }
-        let err = compile_source("struct S { int x; }; volatile struct S s; int f(void) { return s.x; }")
-            .expect_err("volatile aggregate remains unsupported");
-        assert!(err.contains("volatile aggregate memory accesses"), "{err}");
+        for source in [
+            "struct S { int x; }; volatile struct S s; int f(void) { return s.x; }",
+            "struct S { volatile int x; int y; }; struct S s; int f(void) { s.x=2; return ++s.x+s.y; }",
+            "union U {int x; double y;}; volatile union U u; int f(void){u.x=1; return u.x;}",
+            "struct S {int a[2];}; volatile struct S s; int f(void){s.a[0]=2; return s.a[0];}",
+            "struct S {int x;}; int f(volatile struct S *p){return p->x++;}",
+            "struct S {volatile int *p;}; int f(void){int x=2; struct S s={&x}; return *s.p;}",
+        ] {
+            let elf = compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert_eq!(&elf[..4], b"\x7fELF");
+        }
+        for source in [
+            "struct S {int x;}; volatile struct S s; void f(void){(void)s;}",
+            "struct S {int x;}; volatile struct S s; void f(void){struct S t={1}; s=t;}",
+            "struct S {volatile int x;}; void f(void){struct S s={1};}",
+            "struct S {volatile int x;}; int f(struct S s){return s.x;}",
+        ] {
+            let err = compile_source(source).expect_err("volatile aggregate remains unsupported");
+            assert!(err.contains("volatile aggregate memory accesses"), "{source}: {err}");
+        }
+        let err = compile_source("struct S {volatile unsigned x:3;}; struct S s; int f(void){return s.x;}")
+            .expect_err("volatile bit-field remains unsupported");
+        assert!(err.contains("volatile bit-field accesses"), "{err}");
         let plain = CType::Integer { rank: IntRank::Int, unsigned: false };
         let qualified = CType::Volatile(Box::new(plain.clone()));
         assert!(memory_flags(&qualified).volatile());
