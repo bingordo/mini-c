@@ -221,6 +221,50 @@ use crate::token_origins::{MacroOrigin, SourceSite, TokenOrigin, TokenOrigins};
 use mini_c_syntax::diag::{SourceWarningPolicy, SourceWarningSetting};
 use rcc_preprocess::DiagnosticPragmaEvent;
 
+/// Dump the actual initial macro inventory without reading a translation unit.
+/// Dynamic builtins use an explicit sentinel rather than a fabricated value.
+pub fn predefined_macro_dump(args: &[std::ffi::OsString]) -> Result<String, String> {
+    use rcc_preprocess::macros::MacroKind;
+    let (mut session, _) = Session::for_test();
+    session.opts = options_from_args(args)?;
+    let mut pp = rcc_preprocess::Preprocessor::new(&mut session);
+    pp.install_cli_defines();
+    pp.install_predefined();
+    pp.install_cli_undefines();
+    let map = pp.session.source_map.read().map_err(|_| "internal source map lock poisoned")?;
+    let mut lines = BTreeMap::new();
+    for def in pp.macros.iter() {
+        let name = pp.session.interner.get(def.name);
+        let signature = match &def.kind {
+            MacroKind::ObjectLike | MacroKind::Builtin(_) => name.to_owned(),
+            MacroKind::FunctionLike { params, variadic, named_variadic } => {
+                let mut parameters: Vec<String> = params.iter()
+                    .map(|param| pp.session.interner.get(*param).to_owned()).collect();
+                if *variadic {
+                    parameters.push(match named_variadic {
+                        Some(param) => format!("{}...", pp.session.interner.get(*param)),
+                        None => "...".into(),
+                    });
+                }
+                format!("{name}({})", parameters.join(","))
+            }
+        };
+        let replacement = if matches!(&def.kind, MacroKind::Builtin(_)) {
+            "<dynamic>".to_owned()
+        } else {
+            let mut replacement = String::new();
+            for token in &def.body {
+                if !replacement.is_empty() && token.leading_ws { replacement.push(' '); }
+                let file = map.file(token.span.file);
+                replacement.push_str(&file.src[token.span.lo.0 as usize..token.span.hi.0 as usize]);
+            }
+            replacement
+        };
+        lines.insert(name.to_owned(), format!("#define {signature} {replacement}\n"));
+    }
+    Ok(lines.into_values().collect::<Vec<_>>().concat())
+}
+
 pub fn file(path: &Path, args: &[std::ffi::OsString]) -> Result<String, String> {
     run_file(path, args, false, false).map(|(text, _, _)| text)
 }
