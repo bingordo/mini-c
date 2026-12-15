@@ -1735,7 +1735,7 @@ impl Lower<'_> {
                         .map_err(|_| "bit-field allocation unit too wide")?,
                 _ => return Err("bit-field requires an integer base type".into()),
             };
-            Self::store_bit_field(b, address, value, info.shift, info.width, signed, unit_bits);
+            Self::store_bit_field(b, address, value, info.shift, info.width, signed, unit_bits, memory_flags(ty), None);
             Ok(())
         } else {
             self.initialize_object(b, address, ty, init)
@@ -1964,9 +1964,17 @@ impl Lower<'_> {
     fn load_bit_field(
         b: &mut FunctionBuilder<'_>, address: Value,
         shift: u8, width: u8, signed: bool, unit_bits: u8,
+        flags: ir::MemFlagsData,
     ) -> Value {
         let unit = Self::bit_field_unit(unit_bits);
-        let raw = b.ins().load(unit, ir::MemFlagsData::new(), address, 0);
+        let raw = b.ins().load(unit, flags, address, 0);
+        Self::extract_bit_field(b, raw, shift, width, signed, unit_bits)
+    }
+
+    fn extract_bit_field(
+        b: &mut FunctionBuilder<'_>, raw: Value,
+        shift: u8, width: u8, signed: bool, unit_bits: u8,
+    ) -> Value {
         let shifted = if shift == 0 { raw } else {
             b.ins().ushr_imm_s(raw, i64::from(shift))
         };
@@ -1986,18 +1994,19 @@ impl Lower<'_> {
     fn store_bit_field(
         b: &mut FunctionBuilder<'_>, address: Value, value: Value,
         shift: u8, width: u8, signed: bool, unit_bits: u8,
+        flags: ir::MemFlagsData, prior: Option<Value>,
     ) -> Value {
         let unit = Self::bit_field_unit(unit_bits);
         let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
         let word_mask = mask << shift;
-        let old = b.ins().load(unit, ir::MemFlagsData::new(), address, 0);
+        let old = prior.unwrap_or_else(|| b.ins().load(unit, flags, address, 0));
         let cleared = b.ins().band_imm_s(old, (!word_mask) as i64);
         let truncated = b.ins().band_imm_s(value, mask as i64);
         let shifted = if shift == 0 { truncated } else {
             b.ins().ishl_imm_s(truncated, i64::from(shift))
         };
         let packed = b.ins().bor(cleared, shifted);
-        b.ins().store(ir::MemFlagsData::new(), packed, address, 0);
+        b.ins().store(flags, packed, address, 0);
         if signed && width < unit_bits {
             let pad = i64::from(unit_bits - width);
             let high = b.ins().ishl_imm_s(truncated, pad);
@@ -2020,8 +2029,23 @@ impl Lower<'_> {
     }
 
     fn place(&mut self, b: &mut FunctionBuilder<'_>, expr: &CheckedExpr) -> Result<Value> {
-        if matches!(&expr.kind, CheckedExprKind::BitFieldMember(..)) && expr.ty.is_volatile() {
-            return Err("volatile bit-field accesses are unsupported".into());
+        // For volatile bit-fields use the checked base-type allocation unit.
+        // A unit that overlaps an ordinary struct member needs narrower
+        // access lowering, not a read/write of the neighboring object.
+        if let CheckedExprKind::BitFieldMember(base, offset, ..) = &expr.kind {
+            if expr.ty.is_volatile() {
+                if let CType::Struct { members, .. } = base.ty.unqualified() {
+                    let bytes = expr.ty.size_bytes(Target::default())
+                        .ok_or("incomplete volatile bit-field unit")?;
+                    let end = offset.checked_add(bytes).ok_or("bit-field offset overflow")?;
+                    if members.iter().any(|m| m.bit_field.is_none() &&
+                        m.offset < end && m.offset.saturating_add(
+                            m.ty.size_bytes(Target::default()).unwrap_or(0)) > *offset)
+                    {
+                        return Err("volatile bit-field unit overlaps an ordinary member".into());
+                    }
+                }
+            }
         }
         match &expr.kind {
             CheckedExprKind::Name(name) => self.object_address(b, name),
@@ -2305,7 +2329,7 @@ impl Lower<'_> {
                 check_aggregate_access(&inner.ty)?;
                 let address = self.place(b, inner)?;
                 if let Some((shift, width, signed, unit_bits)) = Self::bit_field_details(inner) {
-                    return Ok(Self::load_bit_field(b, address, shift, width, signed, unit_bits));
+                    return Ok(Self::load_bit_field(b, address, shift, width, signed, unit_bits, memory_flags(&inner.ty)));
                 }
                 if matches!(&expr.ty, CType::Struct { .. } | CType::Union { .. }) {
                     // Aggregate values are represented by their source address
@@ -2534,7 +2558,7 @@ impl Lower<'_> {
                     self.copy_bytes(b, address, rhs_value, size)?;
                     Ok(address)
                 } else if let Some((shift, width, signed, unit_bits)) = Self::bit_field_details(lhs) {
-                    Ok(Self::store_bit_field(b, address, rhs_value, shift, width, signed, unit_bits))
+                    Ok(Self::store_bit_field(b, address, rhs_value, shift, width, signed, unit_bits, memory_flags(&lhs.ty), None))
                 } else {
                     b.ins().store(memory_flags(&lhs.ty), rhs_value, address, 0);
                     Ok(rhs_value)
@@ -2545,8 +2569,11 @@ impl Lower<'_> {
                 // Postfix yields the loaded old value; prefix the stored new one.
                 let address = self.place(b, target)?;
                 let details = Self::bit_field_details(target);
+                let mut prior = None;
                 let old = if let Some((shift, width, signed, unit_bits)) = details {
-                    Self::load_bit_field(b, address, shift, width, signed, unit_bits)
+                    let raw = b.ins().load(Self::bit_field_unit(unit_bits), memory_flags(&target.ty), address, 0);
+                    prior = Some(raw);
+                    Self::extract_bit_field(b, raw, shift, width, signed, unit_bits)
                 } else {
                     b.ins().load(scalar_type(&target.ty)?,
                         memory_flags(&target.ty), address, 0)
@@ -2576,7 +2603,7 @@ impl Lower<'_> {
                     Self::convert(b, computed, computation_ty, &target.ty)?
                 };
                 let stored = if let Some((shift, width, signed, unit_bits)) = details {
-                    Self::store_bit_field(b, address, stored, shift, width, signed, unit_bits)
+                    Self::store_bit_field(b, address, stored, shift, width, signed, unit_bits, memory_flags(&target.ty), prior)
                 } else {
                     b.ins().store(memory_flags(&target.ty), stored, address, 0);
                     stored
@@ -2588,8 +2615,14 @@ impl Lower<'_> {
                 // or member expression may compute an address with side effects.
                 let address = self.place(b, lhs)?;
                 let details = Self::bit_field_details(lhs);
+                // Evaluate the RHS before reading the shared storage unit:
+                // it may modify a neighboring bit-field in that same unit.
+                let bit_rhs = if details.is_some() { Some(self.expression(b, rhs)?) } else { None };
+                let mut prior = None;
                 let old = if let Some((shift, width, signed, unit_bits)) = details {
-                    Self::load_bit_field(b, address, shift, width, signed, unit_bits)
+                    let raw = b.ins().load(Self::bit_field_unit(unit_bits), memory_flags(&lhs.ty), address, 0);
+                    prior = Some(raw);
+                    Self::extract_bit_field(b, raw, shift, width, signed, unit_bits)
                 } else {
                     b.ins().load(scalar_type(&lhs.ty)?,
                         memory_flags(&lhs.ty), address, 0)
@@ -2611,13 +2644,17 @@ impl Lower<'_> {
                 }
                 let left = Self::convert(b, old, &lhs.ty, computation_ty)?;
                 if matches!(computation_ty.unqualified(), CType::Floating(_)) {
-                    let right = self.expression(b, rhs)?;
+                    let right = match bit_rhs { Some(v) => v, None => self.expression(b, rhs)? };
                     let computed = Self::float_binary(b, *op, left, right)?;
                     let stored = Self::convert(b, computed, computation_ty, &lhs.ty)?;
-                    b.ins().store(memory_flags(&lhs.ty), stored, address, 0);
-                    return Ok(stored);
+                    return Ok(if let Some((shift, width, signed, unit_bits)) = details {
+                        Self::store_bit_field(b, address, stored, shift, width, signed, unit_bits, memory_flags(&lhs.ty), prior)
+                    } else {
+                        b.ins().store(memory_flags(&lhs.ty), stored, address, 0);
+                        stored
+                    });
                 }
-                let mut right = self.integer_value(b, rhs)?;
+                let mut right = match bit_rhs { Some(v) => v, None => self.integer_value(b, rhs)? };
                 if matches!(op, BinOp::Shl | BinOp::Shr) &&
                     b.func.dfg.value_type(right) != b.func.dfg.value_type(left)
                 {
@@ -2642,7 +2679,7 @@ impl Lower<'_> {
                 };
                 let stored = Self::convert(b, computed, computation_ty, &lhs.ty)?;
                 let stored = if let Some((shift, width, signed, unit_bits)) = details {
-                    Self::store_bit_field(b, address, stored, shift, width, signed, unit_bits)
+                    Self::store_bit_field(b, address, stored, shift, width, signed, unit_bits, memory_flags(&lhs.ty), prior)
                 } else {
                     b.ins().store(memory_flags(&lhs.ty), stored, address, 0);
                     stored
@@ -4337,9 +4374,18 @@ int main(void) { return g(); }
             let err = compile_source(source).expect_err("volatile aggregate remains unsupported");
             assert!(err.contains("volatile aggregate memory accesses"), "{source}: {err}");
         }
-        let err = compile_source("struct S {volatile unsigned x:3;}; struct S s; int f(void){return s.x;}")
-            .expect_err("volatile bit-field remains unsupported");
-        assert!(err.contains("volatile bit-field accesses"), "{err}");
+        for source in [
+            "struct S {volatile unsigned x:3;}; struct S s; int f(void){return s.x;}",
+            "struct S {unsigned x:3,y:5;}; volatile struct S s; int f(void){s.x=2; return ++s.x;}",
+            "struct S {volatile signed x:5; unsigned y:4;}; struct S s; int f(void){s.x=-3; return s.x++;}",
+            "struct S {volatile unsigned x:4; unsigned y:4;}; struct S s; int f(void){s.x+=2.0; return s.x;}",
+        ] {
+            let elf = compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert_eq!(&elf[..4], b"\x7fELF");
+        }
+        let err = compile_source("struct S {char c; volatile unsigned x:3;}; struct S s; int f(void){return s.x;}")
+            .expect_err("overlapping ordinary member must not be accessed");
+        assert!(err.contains("volatile bit-field unit overlaps"), "{err}");
         let plain = CType::Integer { rank: IntRank::Int, unsigned: false };
         let qualified = CType::Volatile(Box::new(plain.clone()));
         assert!(memory_flags(&qualified).volatile());
@@ -4376,6 +4422,8 @@ int main(void) { return g(); }
         let dir = std::env::temp_dir().join(format!("mini-c-volatile-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let object = compile_source(concat!(
+            "struct Bits {unsigned x:4,y:4;}; ",
+            "int bit_update(volatile struct Bits *p){return ++p->x;} ",
             "void read_twice(volatile int *p){(void)*p; (void)*p;} ",
             "void write_twice(volatile int *p){*p=1; *p=2;} ",
             "int update(volatile int *p){int old=(*p)++; *p+=3; return old;} ",
@@ -4387,7 +4435,7 @@ int main(void) { return g(); }
         fs::write(&path, object).unwrap();
         // Inspect both otherwise-dead accesses. Ignore pointer spill/reload
         // traffic: the pointed-to objects are 32-bit, not pointer-sized.
-        for name in ["read_twice", "write_twice"] {
+        for name in ["read_twice", "write_twice", "bit_update"] {
             let output = Command::new("objdump").args(["-d", "-M", "intel"])
                 .arg(format!("--disassemble={name}")).arg(&path).output().unwrap();
             assert!(output.status.success());
@@ -4397,6 +4445,8 @@ int main(void) { return g(); }
             assert_eq!(accesses, 2, "{name}: {asm}");
         }
         fs::write(dir.join("check.c"), r#"
+struct Bits {unsigned x:4,y:4;};
+extern int bit_update(volatile struct Bits *);
 extern void read_twice(volatile int *);
 extern void write_twice(volatile int *);
 extern int update(volatile int *);
@@ -4404,6 +4454,8 @@ extern int array_update(void);
 extern int array_init(void);
 extern int array_dense(void);
 int main(void) {
+    volatile struct Bits bits = {7,11};
+    if (bit_update(&bits) != 8 || bits.x != 8 || bits.y != 11) return 2;
     volatile int x = 9;
     read_twice(&x);
     write_twice(&x);
