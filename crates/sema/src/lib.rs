@@ -3127,24 +3127,22 @@ impl Checker {
     /// type; each anonymous definition must have a fresh nominal identity.
     /// Declared member types are recursively resolved and *completed* before
     /// layout, while pointers to the tag under construction stay nominal.
-    /// A GNU aligned member request is a minimum alignment. Accept only
-    /// requests proven not to change the natural layout for now; actual
-    /// over-alignment also needs storage and ABI guarantees in both backends.
+    /// Resolve a GNU member alignment minimum without changing its type.
     fn check_member_alignment(
         &mut self, alignment: Option<&mini_c_syntax::ast::MemberAlignment>,
         ty: &CType, bit_field: bool, span: Span,
-    ) -> Result<(), Diagnostic> {
-        let Some(alignment) = alignment else { return Ok(()); };
+    ) -> Result<u64, Diagnostic> {
+        let Some(alignment) = alignment else { return Ok(1); };
         if bit_field {
             return Err(type_error(span, "aligned bit-fields are unsupported"));
         }
         let requested = self.requested_alignment(alignment, span)?;
         let natural = ty.align_bytes(self.target).ok_or_else(||
             type_error(span, "aligned member requires complete layout"))?;
-        if requested > natural {
+        if requested > natural && requested > 8 {
             return Err(type_error(span, "over-aligned member requires backend layout support"));
         }
-        Ok(())
+        Ok(requested)
     }
 
     /// Resolve a type-name and obtain its target alignment for both source
@@ -3286,13 +3284,13 @@ impl Checker {
             let width = bit_width.map(|width| {
                 self.check_bit_width(width, &resolved, member.name.is_empty(), member.span)
             }).transpose()?;
-            self.check_member_alignment(alignment, &resolved, width.is_some(), member.span)?;
-            fields.push((member.name.clone(), resolved, width));
+            let minimum = self.check_member_alignment(alignment, &resolved, width.is_some(), member.span)?;
+            fields.push((member.name.clone(), resolved, width, minimum));
         }
         let mut complete = if kind == TagKind::Union {
-            types::layout_union_with_bits(tag.clone(), fields, self.target)
+            types::layout_union_with_alignment(tag.clone(), fields, self.target)
         } else {
-            types::layout_struct_with_bits(tag.clone(), fields, self.target)
+            types::layout_struct_with_alignment(tag.clone(), fields, self.target)
         }.map_err(|reason| type_error(span, reason))?;
         // GNU aggregate alignment is a minimum. Validate every request
         // before publishing the completed tag; never silently substitute
@@ -3302,13 +3300,18 @@ impl Checker {
         for alignment in alignments {
             minimum = minimum.max(self.requested_alignment(alignment, span)?);
         }
-        if minimum != natural {
+        if minimum > natural && minimum > 8 {
             return Err(type_error(span,
                 "over-aligned aggregate requires backend layout support"));
         }
         match &mut complete {
-            CType::Struct { identity: id, .. } |
-            CType::Union { identity: id, .. } => *id = identity,
+            CType::Struct { identity: id, size, align, .. } |
+            CType::Union { identity: id, size, align, .. } => {
+                *size = types::align_up(*size, minimum)
+                    .ok_or_else(|| type_error(span, "aggregate size overflow"))?;
+                *align = minimum;
+                *id = identity;
+            }
             _ => unreachable!(),
         }
         if let Some(name) = tag {

@@ -5401,6 +5401,16 @@ fn aggregate_alignment_uses_shared_tag_and_typename_layout() {
             }
         }
     }
+    for (kind, members, requested, size) in [
+        ("struct", "char c;", 2, 2),
+        ("struct", "char c; int x;", 8, 8),
+        ("struct", "char c; char d;", 8, 8),
+        ("union", "char c; int x;", 8, 8),
+    ] {
+        let source = format!("typedef {kind} R {{ {members} }} __attribute__((aligned({requested}))) R_t; typedef char a[(_Alignof(R_t)=={requested})?1:-1]; typedef char b[(sizeof(R_t)=={size})?1:-1]; typedef char c[(sizeof(R_t[3])==3*{size})?1:-1];");
+        check(&source).unwrap();
+    }
+    check("struct R { char c; } __attribute__((aligned(8))); struct Outer { char c; struct R r; char d; }; typedef char a[(_Alignof(struct Outer)==8)?1:-1]; typedef char b[(sizeof(struct Outer)==24)?1:-1];").unwrap();
     for invalid in [
         "struct R { int x; } __attribute__((aligned(3)));",
         "union R { long x; } __attribute__((aligned(0)));",
@@ -5506,6 +5516,13 @@ fn enum_unsigned_64bit_boundaries() {
     check("enum U { A=18446744073709551615ULL, B=A-1 }; enum U x=B;").unwrap();
     reject("enum U { A=18446744073709551615ULL, B };", "enumerator value out of range");
     reject("enum U { A=-1, B=18446744073709551615ULL };", "enum range has no compatible integer type");
+}
+
+#[test]
+fn gnu_increased_member_alignment_preserves_member_type_and_layout() {
+    check("struct A { unsigned char a __attribute__((aligned(8))); }; typedef char s[sizeof(struct A)==8?1:-1]; typedef char a[_Alignof(struct A)==8?1:-1];").unwrap();
+    check("struct B { _Bool a; signed char b __attribute__((aligned(8))); }; typedef char s[sizeof(struct B)==16?1:-1]; typedef char a[_Alignof(struct B)==8?1:-1];").unwrap();
+    check("union U { char c __attribute__((aligned(8))); }; typedef char s[sizeof(union U)==8?1:-1];").unwrap();
 }
 
 #[test]
