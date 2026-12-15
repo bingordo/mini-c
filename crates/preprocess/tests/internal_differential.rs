@@ -492,3 +492,14 @@ fn gcc_lp64_integer_type_predefines() {
     assert!(reference.status.success(), "{:?}", reference.stderr);
     assert_eq!(tokens(&internal), tokens(&String::from_utf8(reference.stdout).unwrap()));
 }
+
+#[test]
+fn predefined_dump_uses_real_macro_table_and_cli_undefines() {
+    let args = ["--cpp-target=x86_64", "-nostdinc", "-DTEST_DUMP=17", "-U__LP64__"]
+        .map(OsString::from);
+    let dump = mini_c_preprocess::internal_rcc::predefined_macro_dump(&args).unwrap();
+    assert!(dump.lines().any(|line| line == "#define TEST_DUMP 17"));
+    assert!(dump.lines().any(|line| line == "#define __CHAR16_TYPE__ short unsigned int"));
+    assert!(dump.lines().any(|line| line == "#define __LINE__ <dynamic>"));
+    assert!(!dump.lines().any(|line| line.starts_with("#define __LP64__ ")));
+}

@@ -188,6 +188,22 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, Stri
 }
 
 fn main() -> ExitCode {
+    // Diagnostic-only command: no source input, parsing, or external CPP.
+    if env::args().nth(1).as_deref() == Some("dump-predefined") {
+        #[cfg(feature = "internal-cpp")]
+        {
+            let args: Vec<_> = env::args_os().skip(2).collect();
+            return match preprocess::internal_rcc::predefined_macro_dump(&args) {
+                Ok(dump) => { print!("{dump}"); ExitCode::SUCCESS }
+                Err(error) => { eprintln!("{error}"); ExitCode::FAILURE }
+            };
+        }
+        #[cfg(not(feature = "internal-cpp"))]
+        {
+            eprintln!("dump-predefined requires --features internal-cpp");
+            return ExitCode::FAILURE;
+        }
+    }
     let options = match parse_options(env::args().skip(1)) {
         Ok(options) => options,
         Err(error) => {
