@@ -4563,6 +4563,11 @@ impl Checker {
                     computation_ty.clone()
                 };
                 self.warn_constant_operator(*op, &computation_ty, &rhs_checked, rhs_span);
+                // -Woverflow checks constant expressions, not runtime values.
+                // A compound assignment reads a modifiable lvalue, which is
+                // not an integer constant expression. An overflowing constant
+                // RHS subexpression is already diagnosed by check_expr.
+                // Proving the value loaded from the LHS needs data-flow analysis.
                 // Compound assignment first converts the RHS for arithmetic,
                 // then converts the computed value back to the LHS type.
                 // Check both implicit conversions without counting the
