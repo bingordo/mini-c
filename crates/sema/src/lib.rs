@@ -4035,7 +4035,9 @@ impl Checker {
         let left = self.convert(left, &common);
         let right = self.convert(right, &common);
         let result = if relation { CType::int() } else { common };
-        Ok(CheckedExpr::value(result, CheckedExprKind::Binary(*op, Box::new(left), Box::new(right))))
+        let checked = CheckedExpr::value(result, CheckedExprKind::Binary(*op, Box::new(left), Box::new(right)));
+        self.warn_signed_overflow(&checked, span);
+        Ok(checked)
     }
 
     #[inline(never)]
@@ -4319,7 +4321,9 @@ impl Checker {
                         }
                         let ty = if floating { typed.ty.unqualified().clone() }
                             else { typed.integer_promotion_type(self.target) };
-                        Ok(CheckedExpr::value(ty.clone(), CheckedExprKind::Unary(*op, Box::new(self.convert(typed, &ty)))))
+                        let checked = CheckedExpr::value(ty.clone(), CheckedExprKind::Unary(*op, Box::new(self.convert(typed, &ty))));
+                        self.warn_signed_overflow(&checked, span);
+                        Ok(checked)
                     }
                 }
             }
