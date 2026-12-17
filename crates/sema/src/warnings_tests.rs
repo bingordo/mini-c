@@ -720,3 +720,30 @@ fn signed_overflow_ignores_defined_arithmetic_and_unevaluated_operands() {
     let source = "int f(void) { return 2147483647 + 1; }";
     assert!(warning_names(source, &["-Woverflow", "-Wno-overflow"]).is_empty());
 }
+
+#[test]
+fn signed_overflow_compound_assignment_requires_constant_operands() {
+    // Like GCC -Woverflow, this warning does not propagate values through
+    // local variables, even if the initializer happens to be a constant.
+    for source in [
+        "int f(void) { int x = 2147483647; x += 1; return x; }",
+        "int f(int x) { x += 2147483647; return x; }",
+        "int f(int x) { x *= 2; x -= 1; x /= -1; x %= -1; return x; }",
+    ] {
+        assert!(warning_names(source, &["-Woverflow"]).is_empty(), "{source}");
+    }
+    let reports = warning_names(
+        "int f(int x) { x += (2147483647 + 1); return x; }",
+        &["-Woverflow"]);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].1, "overflow");
+}
+
+#[test]
+fn signed_overflow_respects_target_long_width() {
+    let source = "long f(void) { return 2147483647L + 1L; }";
+    assert!(sign_compare_warnings(source, Target::default(), &["-Woverflow"]).is_empty());
+    let reports = sign_compare_warnings(source, Target::wasm32(), &["-Woverflow"]);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].warning_group, Some("overflow"));
+}
