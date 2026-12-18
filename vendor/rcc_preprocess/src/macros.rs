@@ -173,11 +173,8 @@ pub fn define_macro(
             // implementation-supplied target definition. Hosted headers
             // may repeat the latter verbatim (e.g. integer constructors).
             // Accept only an identical static definition and keep its
-            // predefined flag; do not allow changing or removing it.
-            let name = interner.get(def.name);
-            let protected = name.starts_with("__STDC")
-                || matches!(name, "__DATE__" | "__TIME__")
-                || matches!(&existing.kind, MacroKind::Builtin(_));
+            // predefined flag; explicit undef permits a later definition.
+            let protected = protected_predefined(existing, interner);
             if !protected && definitions_equivalent(existing, &def, source_map) {
                 return Ok(None);
             }
@@ -212,9 +209,16 @@ enum PredefinedOp {
     Undef,
 }
 
-/// Remove a user-defined macro, honouring C99 §6.10.8p2: predefined
-/// macros (those with [`MacroDef::is_predefined`] set) may not be the
-/// subject of `#undef` and yield E0027 if attempted. Returns
+fn protected_predefined(def: &MacroDef, interner: &Interner) -> bool {
+    let name = interner.get(def.name);
+    def.is_predefined && (name.starts_with("__STDC")
+        || matches!(name, "__DATE__" | "__TIME__")
+        || matches!(&def.kind, MacroKind::Builtin(_)))
+}
+
+/// Remove a macro, protecting standard and dynamic predefined names
+/// under C99 §6.10.8p2. Implementation-defined static target macros
+/// may be explicitly undefined and subsequently redefined. Returns
 /// `Ok(true)` when the entry existed and was removed, `Ok(false)` for
 /// `#undef` of a name that is not currently defined (which is
 /// explicitly legal per §6.10.5p2).
@@ -225,7 +229,7 @@ pub fn undef_user(
     interner: &Interner,
 ) -> Result<bool, Diagnostic> {
     if let Some(existing) = macros.get(name) {
-        if existing.is_predefined {
+        if protected_predefined(existing, interner) {
             return Err(predefined_tamper_diagnostic(
                 existing,
                 directive_span,

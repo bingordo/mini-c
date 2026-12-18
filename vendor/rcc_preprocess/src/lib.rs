@@ -1465,7 +1465,7 @@ impl<'a> Preprocessor<'a> {
                 // `#undef` of an undefined macro is a no-op per C99
                 // §6.10.5p2; the `bool` return from `undef_user` is
                 // intentionally ignored here. Attempting to `#undef`
-                // a predefined macro is a constraint violation per
+                // a protected standard or dynamic macro is a constraint violation per
                 // §6.10.8p2 and yields E0027.
                 match macros::undef_user(name, span, &mut self.macros, &self.session.interner) {
                     Ok(true) => self.bump_macro_revision(),
@@ -3445,6 +3445,16 @@ mod run_tests {
         let diags = cap.diagnostics();
         assert_eq!(diags.len(), 2, "{diags:?}");
         assert!(diags.iter().all(|diag| diag.code == Some(E0027)));
+    }
+
+    #[test]
+    fn hosted_header_can_undef_and_replace_target_constructor() {
+        let (mut sess, id, cap) = seed(
+            "#undef __INT64_C\n#ifdef __INT64_C\n#error still defined\n#endif\n#define __INT64_C(c) c ## L\n__INT64_C(7)\n#undef __SIZEOF_POINTER__\n#ifdef __SIZEOF_POINTER__\n#error still defined\n#endif\n");
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        assert_eq!(joined_text(&pp, &out), "7L");
+        assert!(cap.diagnostics().is_empty(), "{:?}", cap.diagnostics());
     }
 
     #[test]
