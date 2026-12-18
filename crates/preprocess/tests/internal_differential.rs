@@ -506,71 +506,100 @@ fn predefined_dump_uses_real_macro_table_and_cli_undefines() {
 
 #[test]
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-fn gcc_lp64_integer_limits_and_widths() {
+fn gcc_lp64_integer_and_floating_abi_predefines() {
     let dump = mini_c_preprocess::internal_rcc::predefined_macro_dump(
         &["--cpp-target=x86_64".into(), "-nostdinc".into()]).unwrap();
-    for (name, value) in [
-        ("__INT8_MAX__", "127"),
-        ("__UINT8_MAX__", "255"),
-        ("__INT_LEAST8_MAX__", "127"),
-        ("__UINT_LEAST8_MAX__", "255"),
-        ("__INT_LEAST8_WIDTH__", "8"),
-        ("__INT_FAST8_MAX__", "127"),
-        ("__UINT_FAST8_MAX__", "255"),
-        ("__INT_FAST8_WIDTH__", "8"),
-        ("__INT16_MAX__", "32767"),
-        ("__UINT16_MAX__", "65535"),
-        ("__INT_LEAST16_MAX__", "32767"),
-        ("__UINT_LEAST16_MAX__", "65535"),
-        ("__INT_LEAST16_WIDTH__", "16"),
-        ("__INT_FAST16_MAX__", "9223372036854775807L"),
-        ("__UINT_FAST16_MAX__", "18446744073709551615UL"),
-        ("__INT_FAST16_WIDTH__", "64"),
-        ("__INT32_MAX__", "2147483647"),
-        ("__UINT32_MAX__", "4294967295U"),
-        ("__INT_LEAST32_MAX__", "2147483647"),
-        ("__UINT_LEAST32_MAX__", "4294967295U"),
-        ("__INT_LEAST32_WIDTH__", "32"),
-        ("__INT_FAST32_MAX__", "9223372036854775807L"),
-        ("__UINT_FAST32_MAX__", "18446744073709551615UL"),
-        ("__INT_FAST32_WIDTH__", "64"),
-        ("__INT64_MAX__", "9223372036854775807L"),
-        ("__UINT64_MAX__", "18446744073709551615UL"),
-        ("__INT_LEAST64_MAX__", "9223372036854775807L"),
-        ("__UINT_LEAST64_MAX__", "18446744073709551615UL"),
-        ("__INT_LEAST64_WIDTH__", "64"),
-        ("__INT_FAST64_MAX__", "9223372036854775807L"),
-        ("__UINT_FAST64_MAX__", "18446744073709551615UL"),
-        ("__INT_FAST64_WIDTH__", "64"),
-        ("__SCHAR_MAX__", "127"),
-        ("__SHRT_MAX__", "32767"),
-        ("__WCHAR_MAX__", "0x7fffffff"),
-        ("__WCHAR_MIN__", "(-__WCHAR_MAX__ - 1)"),
-        ("__WINT_MAX__", "0xffffffffU"),
-        ("__WINT_MIN__", "0U"),
-        ("__SIZE_MAX__", "0xffffffffffffffffUL"),
-        ("__PTRDIFF_MAX__", "0x7fffffffffffffffL"),
-        ("__INTPTR_MAX__", "0x7fffffffffffffffL"),
-        ("__UINTPTR_MAX__", "0xffffffffffffffffUL"),
-        ("__INTMAX_MAX__", "0x7fffffffffffffffL"),
-        ("__UINTMAX_MAX__", "0xffffffffffffffffUL"),
-        ("__SIZEOF_SHORT__", "2"),
-        ("__SIZEOF_SIZE_T__", "8"),
-        ("__SIZEOF_PTRDIFF_T__", "8"),
-        ("__SIZEOF_WCHAR_T__", "4"),
-        ("__SIZEOF_WINT_T__", "4"),
-        ("__SCHAR_WIDTH__", "8"),
-        ("__SHRT_WIDTH__", "16"),
-        ("__INT_WIDTH__", "32"),
-        ("__LONG_WIDTH__", "64"),
-        ("__LONG_LONG_WIDTH__", "64"),
-        ("__SIZE_WIDTH__", "64"),
-        ("__PTRDIFF_WIDTH__", "64"),
-        ("__INTPTR_WIDTH__", "64"),
-        ("__INTMAX_WIDTH__", "64"),
-        ("__WCHAR_WIDTH__", "32"),
-        ("__WINT_WIDTH__", "32"),
-    ] {
-        assert!(dump.lines().any(|line| line == format!("#define {name} {value}")), "missing or incorrect {name}");
+    let mut names: Vec<String> = [
+        "__SCHAR_MAX__",
+        "__SHRT_MAX__",
+        "__WCHAR_MAX__",
+        "__WCHAR_MIN__",
+        "__WINT_MAX__",
+        "__WINT_MIN__",
+        "__SIZE_MAX__",
+        "__PTRDIFF_MAX__",
+        "__INTPTR_MAX__",
+        "__UINTPTR_MAX__",
+        "__INTMAX_MAX__",
+        "__UINTMAX_MAX__",
+        "__SIZEOF_SHORT__",
+        "__SIZEOF_SIZE_T__",
+        "__SIZEOF_PTRDIFF_T__",
+        "__SIZEOF_WCHAR_T__",
+        "__SIZEOF_WINT_T__",
+        "__SCHAR_WIDTH__",
+        "__SHRT_WIDTH__",
+        "__INT_WIDTH__",
+        "__LONG_WIDTH__",
+        "__LONG_LONG_WIDTH__",
+        "__SIZE_WIDTH__",
+        "__PTRDIFF_WIDTH__",
+        "__INTPTR_WIDTH__",
+        "__INTMAX_WIDTH__",
+        "__WCHAR_WIDTH__",
+        "__WINT_WIDTH__",
+        "__INT_MAX__",
+        "__LONG_MAX__",
+        "__LONG_LONG_MAX__",
+        "__BYTE_ORDER__",
+        "__FLT_RADIX__",
+        "__DECIMAL_DIG__",
+        "__FLOAT_WORD_ORDER__",
+        "__SIZEOF_FLOAT__",
+        "__SIZEOF_DOUBLE__",
+        "__SIZEOF_LONG_DOUBLE__",
+    ].into_iter().map(String::from).collect();
+    for bits in [8, 16, 32, 64] {
+        for family in ["", "_LEAST", "_FAST"] {
+            for signedness in ["INT", "UINT"] {
+                names.push(format!("__{signedness}{family}{bits}_MAX__"));
+            }
+            if !family.is_empty() {
+                names.push(format!("__INT{family}{bits}_WIDTH__"));
+            }
+        }
+    }
+    for format in ["FLT", "DBL", "LDBL"] {
+        for property in ["DIG", "MANT_DIG", "DECIMAL_DIG", "MIN_EXP", "MAX_EXP",
+                         "MIN_10_EXP", "MAX_10_EXP", "MIN", "MAX", "EPSILON",
+                         "DENORM_MIN", "NORM_MAX"] {
+            names.push(format!("__{format}_{property}__"));
+        }
+    }
+
+    // Presence is tested even if GCC is not installed. When available,
+    // compare against GCC's independently initialized macro table rather
+    // than duplicating the production constants in this regression.
+    let gcc = std::process::Command::new("gcc")
+        .args(["-std=c99", "-m64", "-dM", "-E", "-x", "c", "/dev/null"]).output();
+    let reference = match gcc {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        result => {
+            let output = result.unwrap();
+            assert!(output.status.success(), "{:?}", output.stderr);
+            Some(String::from_utf8(output.stdout).unwrap())
+        }
+    };
+    for name in names {
+        let prefix = format!("#define {name} ");
+        let actual = dump.lines().find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("missing {name}"));
+        if let Some(reference) = &reference {
+            let expected = reference.lines().find_map(|line| line.strip_prefix(&prefix))
+                .unwrap_or_else(|| panic!("GCC missing {name}"));
+            assert_eq!(tokens(actual), tokens(expected), "{name}");
+        }
+    }
+}
+
+#[test]
+fn x86_lp64_float_predefines_do_not_leak_to_other_targets() {
+    for target in ["aarch64", "rv64im", "wasm32"] {
+        let dump = mini_c_preprocess::internal_rcc::predefined_macro_dump(
+            &[format!("--cpp-target={target}").into(), "-nostdinc".into()]).unwrap();
+        for name in ["__LDBL_MANT_DIG__", "__LDBL_MAX__", "__SIZEOF_LONG_DOUBLE__"] {
+            assert!(!dump.lines().any(|line| line.starts_with(&format!("#define {name} "))),
+                    "x86-only {name} leaked into {target}");
+        }
     }
 }
