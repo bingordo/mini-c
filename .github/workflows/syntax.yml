@@ -6,6 +6,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'crates/**'
+      - 'vendor/**'
       - '!crates/cranelift/**'
       - 'tools/**'
       # Only native executable harness changes should trigger the native job.
@@ -17,6 +18,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'crates/**'
+      - 'vendor/**'
       - '!crates/cranelift/**'
       - 'tools/**'
       # Only native executable harness changes should trigger the native job.
