@@ -1109,13 +1109,13 @@ impl<'a> Preprocessor<'a> {
         );
         let signed_max = |bytes: u64| (1_u128 << (bytes * 8 - 1) as u32) - 1;
         self.install_static_predefined(
-            "__INT_MAX__", &signed_max(target.layouts.int.size).to_string(),
+            "__INT_MAX__", &format!("0x{:x}", signed_max(target.layouts.int.size)),
         );
         self.install_static_predefined(
-            "__LONG_MAX__", &format!("{}L", signed_max(target.layouts.long.size)),
+            "__LONG_MAX__", &format!("0x{:x}L", signed_max(target.layouts.long.size)),
         );
         self.install_static_predefined(
-            "__LONG_LONG_MAX__", &format!("{}LL", signed_max(target.layouts.long_long.size)),
+            "__LONG_LONG_MAX__", &format!("0x{:x}LL", signed_max(target.layouts.long_long.size)),
         );
         let size_type = if target.layouts.pointer.size == target.layouts.long.size {
             "long unsigned int"
@@ -1145,40 +1145,8 @@ impl<'a> Preprocessor<'a> {
             }
             // Integer limits and widths for the same verified LP64 ABI.
             for (name, value) in [
-                ("__INT8_MAX__", "127"),
-                ("__UINT8_MAX__", "255"),
-                ("__INT_LEAST8_MAX__", "127"),
-                ("__UINT_LEAST8_MAX__", "255"),
-                ("__INT_LEAST8_WIDTH__", "8"),
-                ("__INT_FAST8_MAX__", "127"),
-                ("__UINT_FAST8_MAX__", "255"),
-                ("__INT_FAST8_WIDTH__", "8"),
-                ("__INT16_MAX__", "32767"),
-                ("__UINT16_MAX__", "65535"),
-                ("__INT_LEAST16_MAX__", "32767"),
-                ("__UINT_LEAST16_MAX__", "65535"),
-                ("__INT_LEAST16_WIDTH__", "16"),
-                ("__INT_FAST16_MAX__", "9223372036854775807L"),
-                ("__UINT_FAST16_MAX__", "18446744073709551615UL"),
-                ("__INT_FAST16_WIDTH__", "64"),
-                ("__INT32_MAX__", "2147483647"),
-                ("__UINT32_MAX__", "4294967295U"),
-                ("__INT_LEAST32_MAX__", "2147483647"),
-                ("__UINT_LEAST32_MAX__", "4294967295U"),
-                ("__INT_LEAST32_WIDTH__", "32"),
-                ("__INT_FAST32_MAX__", "9223372036854775807L"),
-                ("__UINT_FAST32_MAX__", "18446744073709551615UL"),
-                ("__INT_FAST32_WIDTH__", "64"),
-                ("__INT64_MAX__", "9223372036854775807L"),
-                ("__UINT64_MAX__", "18446744073709551615UL"),
-                ("__INT_LEAST64_MAX__", "9223372036854775807L"),
-                ("__UINT_LEAST64_MAX__", "18446744073709551615UL"),
-                ("__INT_LEAST64_WIDTH__", "64"),
-                ("__INT_FAST64_MAX__", "9223372036854775807L"),
-                ("__UINT_FAST64_MAX__", "18446744073709551615UL"),
-                ("__INT_FAST64_WIDTH__", "64"),
-                ("__SCHAR_MAX__", "127"),
-                ("__SHRT_MAX__", "32767"),
+                ("__SCHAR_MAX__", "0x7f"),
+                ("__SHRT_MAX__", "0x7fff"),
                 ("__WCHAR_MAX__", "0x7fffffff"),
                 ("__WCHAR_MIN__", "(-__WCHAR_MAX__ - 1)"),
                 ("__WINT_MAX__", "0xffffffffU"),
@@ -1208,27 +1176,89 @@ impl<'a> Preprocessor<'a> {
             ] {
                 self.install_static_predefined(name, value);
             }
-            for (bits, signed, unsigned) in [
-                (8, "signed char", "unsigned char"),
-                (16, "short int", "short unsigned int"),
-                (32, "int", "unsigned int"),
-                (64, "long int", "long unsigned int"),
+            // Exact, minimum-width and fastest types have the same ABI
+            // source of truth for their limits and widths. GCC uses hex
+            // integer literals with the appropriate promoted type suffix.
+            for (bits, signed, unsigned, signed_max, unsigned_max) in [
+                (8, "signed char", "unsigned char", "0x7f", "0xff"),
+                (16, "short int", "short unsigned int", "0x7fff", "0xffff"),
+                (32, "int", "unsigned int", "0x7fffffff", "0xffffffffU"),
+                (64, "long int", "long unsigned int", "0x7fffffffffffffffL", "0xffffffffffffffffUL"),
             ] {
                 for family in ["", "_LEAST", "_FAST"] {
-                    let (signed, unsigned) = if family == "_FAST" && bits != 8 {
-                        ("long int", "long unsigned int")
-                    } else { (signed, unsigned) };
+                    let (width, signed, unsigned, signed_max, unsigned_max) =
+                        if family == "_FAST" && bits != 8 {
+                            (64, "long int", "long unsigned int",
+                             "0x7fffffffffffffffL", "0xffffffffffffffffUL")
+                        } else {
+                            (bits, signed, unsigned, signed_max, unsigned_max)
+                        };
                     self.install_static_predefined(&format!("__INT{family}{bits}_TYPE__"), signed);
                     self.install_static_predefined(&format!("__UINT{family}{bits}_TYPE__"), unsigned);
+                    self.install_static_predefined(&format!("__INT{family}{bits}_MAX__"), signed_max);
+                    self.install_static_predefined(&format!("__UINT{family}{bits}_MAX__"), unsigned_max);
+                    if !family.is_empty() {
+                        self.install_static_predefined(
+                            &format!("__INT{family}{bits}_WIDTH__"), &width.to_string());
+                    }
                 }
+            }
+            // SysV x86-64 formats: binary32, binary64, padded x87 extended.
+            // These describe representations, not compiler IEC 60559,
+            // additional floating-type, or arithmetic capability claims.
+            for (name, value) in [
+                ("__DBL_DECIMAL_DIG__", "17"),
+                ("__DBL_DENORM_MIN__", "((double)4.94065645841246544176568792868221372e-324L)"),
+                ("__DBL_DIG__", "15"),
+                ("__DBL_EPSILON__", "((double)2.22044604925031308084726333618164062e-16L)"),
+                ("__DBL_MANT_DIG__", "53"),
+                ("__DBL_MAX_10_EXP__", "308"),
+                ("__DBL_MAX_EXP__", "1024"),
+                ("__DBL_MAX__", "((double)1.79769313486231570814527423731704357e+308L)"),
+                ("__DBL_MIN_10_EXP__", "(-307)"),
+                ("__DBL_MIN_EXP__", "(-1021)"),
+                ("__DBL_MIN__", "((double)2.22507385850720138309023271733240406e-308L)"),
+                ("__DBL_NORM_MAX__", "((double)1.79769313486231570814527423731704357e+308L)"),
+                ("__DECIMAL_DIG__", "21"),
+                ("__FLOAT_WORD_ORDER__", "__ORDER_LITTLE_ENDIAN__"),
+                ("__FLT_DECIMAL_DIG__", "9"),
+                ("__FLT_DENORM_MIN__", "1.40129846432481707092372958328991613e-45F"),
+                ("__FLT_DIG__", "6"),
+                ("__FLT_EPSILON__", "1.19209289550781250000000000000000000e-7F"),
+                ("__FLT_MANT_DIG__", "24"),
+                ("__FLT_MAX_10_EXP__", "38"),
+                ("__FLT_MAX_EXP__", "128"),
+                ("__FLT_MAX__", "3.40282346638528859811704183484516925e+38F"),
+                ("__FLT_MIN_10_EXP__", "(-37)"),
+                ("__FLT_MIN_EXP__", "(-125)"),
+                ("__FLT_MIN__", "1.17549435082228750796873653722224568e-38F"),
+                ("__FLT_NORM_MAX__", "3.40282346638528859811704183484516925e+38F"),
+                ("__FLT_RADIX__", "2"),
+                ("__LDBL_DECIMAL_DIG__", "21"),
+                ("__LDBL_DENORM_MIN__", "3.64519953188247460252840593361941982e-4951L"),
+                ("__LDBL_DIG__", "18"),
+                ("__LDBL_EPSILON__", "1.08420217248550443400745280086994171e-19L"),
+                ("__LDBL_MANT_DIG__", "64"),
+                ("__LDBL_MAX_10_EXP__", "4932"),
+                ("__LDBL_MAX_EXP__", "16384"),
+                ("__LDBL_MAX__", "1.18973149535723176502126385303097021e+4932L"),
+                ("__LDBL_MIN_10_EXP__", "(-4931)"),
+                ("__LDBL_MIN_EXP__", "(-16381)"),
+                ("__LDBL_MIN__", "3.36210314311209350626267781732175260e-4932L"),
+                ("__LDBL_NORM_MAX__", "1.18973149535723176502126385303097021e+4932L"),
+                ("__SIZEOF_DOUBLE__", "8"),
+                ("__SIZEOF_FLOAT__", "4"),
+                ("__SIZEOF_LONG_DOUBLE__", "16"),
+            ] {
+                self.install_static_predefined(name, value);
             }
         }
         self.install_static_predefined("__ORDER_LITTLE_ENDIAN__", "1234");
         self.install_static_predefined("__ORDER_BIG_ENDIAN__", "4321");
         self.install_static_predefined("__ORDER_PDP_ENDIAN__", "3412");
         let byte_order = match target.endianness {
-            Endianness::Little => "1234",
-            Endianness::Big => "4321",
+            Endianness::Little => "__ORDER_LITTLE_ENDIAN__",
+            Endianness::Big => "__ORDER_BIG_ENDIAN__",
         };
         self.install_static_predefined("__BYTE_ORDER__", byte_order);
     }
