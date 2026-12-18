@@ -78,10 +78,11 @@ pub struct MacroDef {
     /// Where it was defined.
     pub def_span: Span,
     /// True for C99 §6.10.8 predefined macros (and any implementation-
-    /// supplied ones); such entries are protected from user `#define`
-    /// or `#undef` redefinition per §6.10.8p2 — attempting either is
-    /// diagnosed as E0027. CLI `-D` flags and user `#define`s install
-    /// entries with this flag cleared.
+    /// supplied ones); such entries reject `#undef` or a changed
+    /// definition. Identical implementation-defined static macros can
+    /// be repeated by hosted headers, unlike the protected standard
+    /// predefined names of §6.10.8p2. CLI `-D` flags and user
+    /// `#define`s install entries with this flag cleared.
     pub is_predefined: bool,
 }
 
@@ -168,6 +169,18 @@ pub fn define_macro(
 ) -> Result<Option<Diagnostic>, Diagnostic> {
     if let Some(existing) = macros.get(def.name) {
         if existing.is_predefined {
+            // C99 protects the standard-defined names, not every
+            // implementation-supplied target definition. Hosted headers
+            // may repeat the latter verbatim (e.g. integer constructors).
+            // Accept only an identical static definition and keep its
+            // predefined flag; do not allow changing or removing it.
+            let name = interner.get(def.name);
+            let protected = name.starts_with("__STDC")
+                || matches!(name, "__DATE__" | "__TIME__")
+                || matches!(&existing.kind, MacroKind::Builtin(_));
+            if !protected && definitions_equivalent(existing, &def, source_map) {
+                return Ok(None);
+            }
             return Err(predefined_tamper_diagnostic(
                 existing,
                 def.def_span,
@@ -261,11 +274,13 @@ fn bodies_equivalent(a: &[PpToken], b: &[PpToken], source_map: &SourceMap) -> bo
     if a.len() != b.len() {
         return false;
     }
-    for (x, y) in a.iter().zip(b.iter()) {
+    for (index, (x, y)) in a.iter().zip(b.iter()).enumerate() {
         if x.kind != y.kind {
             return false;
         }
-        if x.leading_ws != y.leading_ws {
+        // Only whitespace between replacement-list tokens matters;
+        // whitespace before the first token is outside that separation.
+        if index != 0 && x.leading_ws != y.leading_ws {
             return false;
         }
         if token_text(x, source_map) != token_text(y, source_map) {

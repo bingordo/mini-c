@@ -3423,6 +3423,31 @@ mod run_tests {
     }
 
     #[test]
+    fn equivalent_implementation_predefined_repetition_is_benign() {
+        let (mut sess, id, cap) = seed(
+            "#define __INT64_C(c) c ## L\n#define __SIZEOF_POINTER__ 8\n__INT64_C(7)\n");
+        let constructor = sess.interner.intern("__INT64_C");
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        assert_eq!(joined_text(&pp, &out), "7L");
+        assert!(pp.macros.get(constructor).unwrap().is_predefined);
+        assert!(cap.diagnostics().is_empty(), "{:?}", cap.diagnostics());
+    }
+
+    #[test]
+    fn changed_target_or_identical_standard_predefined_is_rejected() {
+        use rcc_errors::codes::E0027;
+        let (mut sess, id, cap) = seed(
+            "#define __INT64_C(c) c ## LL\n#define __STDC__ 1\n__INT64_C(7)\n");
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        assert_eq!(joined_text(&pp, &out), "7L");
+        let diags = cap.diagnostics();
+        assert_eq!(diags.len(), 2, "{diags:?}");
+        assert!(diags.iter().all(|diag| diag.code == Some(E0027)));
+    }
+
+    #[test]
     fn user_undef_of_stdc_emits_e0027() {
         use rcc_errors::codes::E0027;
         let (mut sess, id, cap) = seed("#undef __STDC__\n");

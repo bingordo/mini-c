@@ -478,7 +478,11 @@ fn gcc_lp64_integer_type_and_constant_predefines() {
             names.push(format!("__{sign}{width}_C(0x2a)"));
         }
     }
-    std::fs::write(&path, names.join(";\n")).unwrap();
+    // glibc's stdint.h repeats the GCC LP64 constructor definitions.
+    // Accept identical replacement lists while retaining predefined state.
+    let source = format!("#define __INT64_C(c) c ## L\n#define __UINT64_C(c) c ## UL\n{}",
+                         names.join(";\n"));
+    std::fs::write(&path, source).unwrap();
     let reference = std::process::Command::new("gcc")
         .args(["-E", "-P", "-std=c99", "-m64"]).arg(&path).output();
     let internal = file(&path, &Config {
