@@ -992,13 +992,21 @@ impl<'a> Parser<'a> {
                         self.expect(")")?;
                     }
                 }
-                // noreturn is a promise about control flow; cold only
-                // suggests unlikely execution and size-oriented optimization.
-                // Neither changes the calling convention or object layout.
-                // The frontend does not exploit either annotation, keeping
-                // ordinary call and return lowering conservative. Unlike
-                // returns_twice, these need no special control-flow edges.
-                "nothrow" | "leaf" | "pure" | "const" | "noreturn" | "cold"
+                // Preserve file-scope noreturn as a declaration fact, not a
+                // function type qualifier. Keep other declarator contexts
+                // conservative until they have a checked metadata owner.
+                "noreturn" => {
+                    if self.peek()?.is_some_and(|t| t.text.as_ref() == "(") {
+                        return Err(Diagnostic::coded(token.span,
+                            DiagnosticCode::SyntaxInvalidDeclaration,
+                            "noreturn attribute takes no arguments"));
+                    }
+                    if let Some(attrs) = symbol_attributes.as_deref_mut() {
+                        attrs.noreturn = true;
+                    }
+                }
+                // Other advisory annotations remain conservative.
+                "nothrow" | "leaf" | "pure" | "const" | "cold"
                 | "warn_unused_result" | "unused" | "deprecated"
                 | "returns_nonnull" => {
                     if self.peek()?.is_some_and(|t| t.text.as_ref() == "(") {
@@ -1222,7 +1230,8 @@ impl<'a> Parser<'a> {
                     format!("unsupported GNU attribute '{}' (possible ABI or semantic effect)",
                         token.text.as_ref()))),
             }
-            if !function && !matches!(name,"mode"|"aligned"|"weak"|"visibility"|"compiler_comdat") {
+            if !function && !matches!(name,"mode"|"aligned"|"weak"|"visibility"|"compiler_comdat")
+                && !(name == "noreturn" && symbol_attributes.is_some()) {
                 return Err(Diagnostic::coded(token.span,
                     DiagnosticCode::SyntaxInvalidDeclaration,
                     "GNU function attribute requires a function declarator"));
@@ -1293,7 +1302,7 @@ impl<'a> Parser<'a> {
             matches!(token.kind, TokenKind::Identifier | TokenKind::TypedefName)
                 && !matches!(token.text.as_ref(), "int" | "_Bool" | "char" | "short" | "long" | "_Float128" | "typeof" | "__typeof" | "__typeof__" | "float" | "double" | "void"
                     | "unsigned" | "signed" | "const" | "volatile" | "restrict" | "__restrict" | "__restrict__"
-                    | "typedef" | "static" | "extern" | "register"
+                    | "typedef" | "static" | "extern" | "register" | "_Noreturn"
                     | "struct" | "union" | "enum" | "if" | "else" | "while" | "do" | "for" | "switch" | "case" | "default" | "return" | "break" | "continue")
         }) {
             self.take()?;
@@ -2430,6 +2439,45 @@ impl ItemSource for Parser<'_> {
 }
 
 impl Parser<'_> {
+    // File-level function specifiers may occur on either side of storage
+    // and the complete return type. GNU prefix attributes share the same
+    // declaration metadata as the equivalent trailing spelling.
+    fn parse_file_function_specifiers(&mut self, is_inline: &mut bool,
+        attributes: &mut SymbolAttributes) -> Result<(), Diagnostic>
+    {
+        loop {
+            match self.peek()?.map(|t| t.text).as_deref() {
+                Some("inline" | "__inline" | "__inline__") => {
+                    self.take()?;
+                    *is_inline = true;
+                }
+                Some("_Noreturn") => {
+                    self.take()?;
+                    attributes.noreturn = true;
+                }
+                Some("__attribute__" | "__attribute") => {
+                    self.parse_gnu_attributes(None, None, None, Some(attributes))?;
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn validate_noreturn_declarator(attrs: SymbolAttributes, ty: &Type, is_typedef: bool,
+        span: Span) -> Result<(), Diagnostic>
+    {
+        // A typedef-name type must be resolved by the checker before its
+        // function/object classification is known.
+        if attrs.noreturn && (is_typedef || !matches!(ty,
+            Type::Function { .. } | Type::VariadicFunction { .. } |
+            Type::UnprototypedFunction { .. } | Type::Alias(_)))
+        {
+            return Err(Diagnostic::coded(span, DiagnosticCode::SyntaxInvalidDeclaration,
+                "noreturn requires a non-typedef function declaration"));
+        }
+        Ok(())
+    }
+
     fn next_item_inner(&mut self) -> Result<Option<ExternalItem>, Diagnostic> {
         self.pending_file_binding = None;
         // A file-scope comma list has a common base/storage but individual
@@ -2459,6 +2507,8 @@ impl Parser<'_> {
                 };
                 self.parse_gnu_attributes(signature, Some(&mut ty), None, Some(&mut symbol_attributes))?;
             }
+            Self::validate_noreturn_declarator(symbol_attributes, &ty, is_typedef,
+                name_span.unwrap_or(Span { lo: start, hi: start }))?;
             if asm_label.is_some() &&
                 (!matches!(ty, Type::Function { .. } | Type::VariadicFunction { .. } | Type::UnprototypedFunction { .. }) || is_typedef)
             {
@@ -2514,9 +2564,8 @@ impl Parser<'_> {
         if is_typedef { self.take()?; }
         let storage_span = self.peek()?.map_or(self.eof_span(), |t| t.span);
         // Inline and storage-class specifiers may appear in either order.
-        let leading_inline = self.peek()?.is_some_and(|t|
-            matches!(t.text.as_ref(), "inline" | "__inline" | "__inline__"));
-        if leading_inline { self.take()?; }
+        let mut is_inline = false;
+        self.parse_file_function_specifiers(&mut is_inline, &mut prefix_attributes)?;
         let leading_tls = self.peek()?.is_some_and(|t|
             matches!(t.text.as_ref(), "__thread" | "_Thread_local"));
         if leading_tls { let tok=self.take()?.expect("peeked TLS"); if tok.text.as_ref()=="__thread" {self.require_gnu(tok.span,"__thread")?;} }
@@ -2551,13 +2600,7 @@ impl Parser<'_> {
                 "register storage class is not allowed at file scope"));
         }
         // Keep the inline specifier for translation-unit linkage selection.
-        let mut is_inline = leading_inline;
-        while self.peek()?.is_some_and(|t|
-            matches!(t.text.as_ref(), "inline" | "__inline" | "__inline__"))
-        {
-            self.take()?;
-            is_inline = true;
-        }
+        self.parse_file_function_specifiers(&mut is_inline, &mut prefix_attributes)?;
         if is_inline && is_typedef {
             return Err(Diagnostic::coded(storage_span, DiagnosticCode::SyntaxInvalidDeclaration,
                 "inline cannot be combined with typedef"));
@@ -2569,13 +2612,8 @@ impl Parser<'_> {
             }
             return Ok(None);
         };
-        // Also accept inline after the complete return type, before the declarator.
-        while self.peek()?.is_some_and(|t|
-            matches!(t.text.as_ref(), "inline" | "__inline" | "__inline__"))
-        {
-            self.take()?;
-            is_inline = true;
-        }
+        // Also accept function specifiers after the complete return type.
+        self.parse_file_function_specifiers(&mut is_inline, &mut prefix_attributes)?;
         if is_inline && is_typedef {
             return Err(Diagnostic::coded(storage_span, DiagnosticCode::SyntaxInvalidDeclaration,
                 "inline cannot be combined with typedef"));
@@ -2622,6 +2660,8 @@ impl Parser<'_> {
             };
             self.parse_gnu_attributes(signature, Some(&mut ty), None, Some(&mut symbol_attributes))?;
         }
+        Self::validate_noreturn_declarator(symbol_attributes, &ty, is_typedef,
+            name_span.unwrap_or(storage_span))?;
         if asm_label.is_some() &&
             (!matches!(ty, Type::Function { .. } | Type::VariadicFunction { .. } | Type::UnprototypedFunction { .. }) || is_typedef)
         {
@@ -3427,21 +3467,34 @@ mod tests {
     #[test]
     fn m10_glibc_noreturn_advisory_is_not_an_abi_or_control_flow_assumption() {
         // The exact GNU spelling in the Csmith-preprocessed glibc assert.h.
-        // We accept the attribute as advisory and deliberately do not rewrite
-        // function signatures or infer that callsites are unreachable.
+        // Keep the declaration promise without rewriting function types or
+        // changing call lowering in the parser.
         for source in [
             "extern void __assert_fail (const char *__assertion) __attribute__ ((__nothrow__,__leaf__)) __attribute__ ((__noreturn__));",
             "extern void fatal(void) __attribute__((noreturn));",
             "extern int x(int n) __attribute__((__noreturn__,__unused__));",
+            "__attribute__((noreturn)) void fatal(void);",
+            "extern __attribute__((__noreturn__)) void fatal(void);",
+            "_Noreturn extern void fatal(void);",
+            "extern _Noreturn void fatal(void);",
+            "extern void _Noreturn fatal(void);",
+            "void __attribute__((noreturn)) fatal(void);",
         ] {
             let mut parser = Parser::new(source);
-            assert!(parser.next_item().is_ok(), "valid GNU declaration: {source}");
+            let Some(ExternalItem::Declaration(decl)) = parser.next_item().unwrap() else {
+                panic!("expected function declaration: {source}");
+            };
+            assert!(decl.symbol_attributes.noreturn, "{source}");
         }
         // No arguments, never on a data object; unsafe call/ABI-changing
         // attributes remain unsupported rather than silently discarded.
         for source in [
             "extern void bad(void) __attribute__((__noreturn__(1)));",
             "int object __attribute__((__noreturn__));",
+            "__attribute__((noreturn)) int object;",
+            "_Noreturn int object;",
+            "_Noreturn int (*ptr)(void);",
+            "typedef _Noreturn void T(void);",
             "extern void bad(void) __attribute__((__returns_twice__));",
             "extern void bad(void) __attribute__((__ms_abi__));",
         ] {

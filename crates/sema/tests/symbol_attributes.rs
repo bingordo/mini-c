@@ -35,3 +35,57 @@ fn reject_invalid_symbol_attributes() {
         assert!(!result, "{source}");
     }
 }
+
+#[test]
+fn noreturn_metadata_merges_and_only_applies_to_resolved_direct_designators() {
+    use mini_c_sema::{CheckedExprKind, CheckedStmt};
+
+    let mut parser = Parser::new(concat!(
+        "extern void fatal(void);",
+        "extern _Noreturn void fatal(void);",
+        "extern void fatal(void);",
+        "extern void ordinary(void);",
+        "void f(void) { fatal(); ordinary(); }",
+        "void g(void (*fatal)(void)) { fatal(); }",
+        "void (*pointer)(void);",
+        "void h(void) { pointer(); }",
+        "void doomed(void) __attribute__((__noreturn__));",
+        "void doomed(void) { for (;;) {} }",
+        "_Noreturn void first(void), second(void);",
+        "void plain(void), last(void) __attribute__((noreturn));",
+    ));
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let mut functions = Vec::new();
+    while let Some(item) = parser.next_item().unwrap() {
+        if let CheckedItem::Function(f) = checker.check_item(item).unwrap() {
+            functions.push(f);
+        }
+    }
+    let direct_calls = |name: &str| {
+        let function = functions.iter().find(|f| f.name == name).unwrap();
+        let CheckedStmt::Block(stmts) = &function.body else { panic!("expected block") };
+        stmts.iter().map(|stmt| {
+            let CheckedStmt::Expr(Some(expr)) = stmt else { panic!("expected call statement") };
+            let CheckedExprKind::Call(callee, _) = &expr.kind else { panic!("expected call") };
+            checker.direct_callee_noreturn(callee)
+        }).collect::<Vec<_>>()
+    };
+    assert_eq!(direct_calls("f"), vec![true, false]);
+    assert_eq!(direct_calls("g"), vec![false]);
+    assert_eq!(direct_calls("h"), vec![false]);
+    assert!(functions.iter().find(|f| f.name == "doomed").unwrap().symbol_attributes.noreturn);
+    for name in ["fatal", "doomed", "first", "second", "last"] {
+        assert!(checker.symbol_attributes(name).noreturn, "{name}");
+    }
+    for name in ["ordinary", "plain", "pointer"] {
+        assert!(!checker.symbol_attributes(name).noreturn, "{name}");
+    }
+}
+
+#[test]
+fn noreturn_rejects_object_typedef_alias() {
+    let mut parser = Parser::new("typedef int T; _Noreturn T object;");
+    let mut checker = Checker::new(Target::default()).unwrap();
+    checker.check_item(parser.next_item().unwrap().unwrap()).unwrap();
+    assert!(checker.check_item(parser.next_item().unwrap().unwrap()).is_err());
+}

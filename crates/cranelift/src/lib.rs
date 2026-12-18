@@ -863,7 +863,7 @@ impl Compiler {
             CheckedItem::Function(f) => f.symbol_attributes,
             _ => Default::default(),
         };
-        if attributes != Default::default() {
+        if attributes.has_elf_annotations() {
             return Err("Cranelift does not yet support GNU ELF symbol attributes".into());
         }
         // Type-only declarations have already been checked and emit no

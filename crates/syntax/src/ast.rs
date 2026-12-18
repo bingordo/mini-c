@@ -44,7 +44,7 @@ pub enum Item {
     Function(Function),
     Global(Decl),
 }
-/// ELF symbol annotations are declaration metadata, not C type qualifiers.
+/// Declaration annotations (including ELF symbol annotations) are not C type qualifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolVisibility { Default, Hidden, Protected }
 
@@ -53,14 +53,23 @@ pub struct SymbolAttributes {
     pub weak: bool,
     pub visibility: Option<SymbolVisibility>,
     pub comdat: bool,
+    /// A checked function declaration promises not to return normally.
+    /// This fact is independent of the function's ABI signature.
+    pub noreturn: bool,
 }
 impl SymbolAttributes {
+    /// Whether native symbol emission needs non-default ELF annotations.
+    /// A declaration-only control-flow promise has no ELF encoding.
+    pub fn has_elf_annotations(self) -> bool {
+        self.weak || self.visibility.is_some() || self.comdat
+    }
+
     pub fn merge(self, other: Self) -> Result<Self, &'static str> {
         if self.visibility.is_some() && other.visibility.is_some() && self.visibility != other.visibility {
             return Err("conflicting GNU symbol visibility annotations");
         }
         Ok(Self { weak: self.weak || other.weak, comdat: self.comdat || other.comdat,
-            visibility: other.visibility.or(self.visibility) })
+            visibility: other.visibility.or(self.visibility), noreturn: self.noreturn || other.noreturn })
     }
 }
 
