@@ -1247,12 +1247,27 @@ impl Checker {
         result
     }
 
-    /// Final checked ELF metadata, including annotations on later redeclarations.
+    /// Final checked declaration metadata, including annotations on later redeclarations.
     pub fn symbol_attributes(&self, name: &str) -> SymbolAttributes {
         self.symbol_attributes.get(name).copied().unwrap_or_default()
     }
 
+    /// Query the checked declaration promise for a resolved direct function
+    /// designator, after successful item/translation-unit checking. Do not
+    /// infer this fact from a pointer-valued object, even if its source name
+    /// shadows a file-scope noreturn function. Indirect calls remain unknown.
+    pub fn direct_callee_noreturn(&self, callee: &CheckedExpr) -> bool {
+        if callee.category != Category::Function {
+            return false;
+        }
+        match &callee.kind {
+            CheckedExprKind::Name(name) => self.symbol_attributes(name).noreturn,
+            _ => false,
+        }
+    }
+
     fn merged_symbol_attributes(&self, name: &str, attrs: SymbolAttributes, function: bool, span: Span) -> Result<SymbolAttributes, Diagnostic> {
+        if attrs.noreturn && !function { return Err(type_error(span, "noreturn requires a function declaration")); }
         if attrs.comdat && !function { return Err(type_error(span, "compiler_comdat requires a file-scope function")); }
         self.symbol_attributes(name).merge(attrs).map_err(|message| type_error(span, message))
     }
