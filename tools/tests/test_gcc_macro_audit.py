@@ -29,3 +29,29 @@ class MacroAuditTests(unittest.TestCase):
         for text in ["invalid", "#define X 1\n#define X 2"]:
             with self.assertRaises(ValueError):
                 audit.parse_dump(text)
+
+    def test_categories_distinguish_abi_facts_from_capability_claims(self):
+        names = {
+            "__UINT64_C": "target-abi",
+            "__SIG_ATOMIC_TYPE__": "target-abi",
+            "__ELF__": "target-abi",
+            "__FLT128X_MAX__": "optional-floating-type",
+            "__BFLT16_DIG__": "optional-floating-type",
+            "__GCC_ATOMIC_POINTER_LOCK_FREE": "atomic-capability",
+            "__FLT_HAS_DENORM__": "floating-capability",
+            "__STDC_IEC_559__": "floating-capability",
+            "__STRICT_ANSI__": "compiler-mode",
+            "__SSE2__": "target-isa",
+            "__STDC_ISO_10646__": "character-encoding",
+            "__GCC_ASM_FLAG_OUTPUTS__": "compiler-capability",
+            "__GNUC__": "compiler-identity",
+            "__DATE__": "context-dependent",
+            "_STDC_PREDEF_H": "implicit-system-header",
+            "__UNKNOWN_FUTURE_MACRO__": "needs-review",
+        }
+        for name, category in names.items():
+            with self.subTest(name=name):
+                self.assertEqual(audit.category(name), category)
+        report = audit.compare({name: {"parameters": None, "body": "1"} for name in names}, {})
+        self.assertEqual(sum(report["categories"].values()), len(names))
+        self.assertEqual(report["categories"]["target-abi"], 3)

@@ -1140,6 +1140,16 @@ impl<'a> Preprocessor<'a> {
                 ("__UINTPTR_TYPE__", "long unsigned int"),
                 ("__INTMAX_TYPE__", "long int"),
                 ("__UINTMAX_TYPE__", "long unsigned int"),
+                ("__SIG_ATOMIC_TYPE__", "int"),
+                ("__SIG_ATOMIC_MAX__", "0x7fffffff"),
+                ("__SIG_ATOMIC_MIN__", "(-__SIG_ATOMIC_MAX__ - 1)"),
+                ("__SIG_ATOMIC_WIDTH__", "32"),
+                ("__ELF__", "1"),
+                ("__x86_64", "1"),
+                ("__amd64", "1"),
+                ("__linux", "1"),
+                ("__unix", "1"),
+                ("__unix__", "1"),
             ] {
                 self.install_static_predefined(name, value);
             }
@@ -1202,6 +1212,17 @@ impl<'a> Preprocessor<'a> {
                             &format!("__INT{family}{bits}_WIDTH__"), &width.to_string());
                     }
                 }
+            }
+            // GCC's integer constant constructors use token pasting where
+            // the LP64 C type needs a suffix, otherwise the promoted int.
+            for (name, body) in [
+                ("__INT8_C", "c"), ("__UINT8_C", "c"),
+                ("__INT16_C", "c"), ("__UINT16_C", "c"),
+                ("__INT32_C", "c"), ("__UINT32_C", "c ## U"),
+                ("__INT64_C", "c ## L"), ("__UINT64_C", "c ## UL"),
+                ("__INTMAX_C", "c ## L"), ("__UINTMAX_C", "c ## UL"),
+            ] {
+                self.install_function_predefined(name, &["c"], false, body);
             }
             // SysV x86-64 formats: binary32, binary64, padded x87 extended.
             // These describe representations, not compiler IEC 60559,
@@ -1280,7 +1301,7 @@ impl<'a> Preprocessor<'a> {
         self.install_static_predefined("__builtin_strncpy", "strncpy");
         self.install_static_predefined("__builtin_strchr", "strchr");
         self.install_static_predefined("__builtin_strlen", "strlen");
-        self.install_variadic_predefined("__builtin_prefetch", &["addr"], "((void)(addr))");
+        self.install_function_predefined("__builtin_prefetch", &["addr"], true, "((void)(addr))");
     }
 
     fn install_static_predefined(&mut self, name: &str, body_src: &str) {
@@ -1305,7 +1326,7 @@ impl<'a> Preprocessor<'a> {
         });
     }
 
-    fn install_variadic_predefined(&mut self, name: &str, params: &[&str], body_src: &str) {
+    fn install_function_predefined(&mut self, name: &str, params: &[&str], variadic: bool, body_src: &str) {
         let file_label = format!("<predefined:{name}>");
         let file_id = {
             let mut sm = self.session.source_map.write().unwrap();
@@ -1323,7 +1344,7 @@ impl<'a> Preprocessor<'a> {
             name: name_sym,
             kind: MacroKind::FunctionLike {
                 params: param_syms,
-                variadic: true,
+                variadic,
                 named_variadic: None,
             },
             body,
@@ -3399,6 +3420,31 @@ mod run_tests {
         let diags = cap.diagnostics();
         assert_eq!(diags.len(), 1, "exactly one E0027 expected, got {diags:?}");
         assert_eq!(diags[0].code, Some(E0027));
+    }
+
+    #[test]
+    fn equivalent_implementation_predefined_repetition_is_benign() {
+        let (mut sess, id, cap) = seed(
+            "#define __INT64_C(c) c ## L\n#define __SIZEOF_POINTER__ 8\n__INT64_C(7)\n");
+        let constructor = sess.interner.intern("__INT64_C");
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        assert_eq!(joined_text(&pp, &out), "7L");
+        assert!(pp.macros.get(constructor).unwrap().is_predefined);
+        assert!(cap.diagnostics().is_empty(), "{:?}", cap.diagnostics());
+    }
+
+    #[test]
+    fn changed_target_or_identical_standard_predefined_is_rejected() {
+        use rcc_errors::codes::E0027;
+        let (mut sess, id, cap) = seed(
+            "#define __INT64_C(c) c ## LL\n#define __STDC__ 1\n__INT64_C(7)\n");
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        assert_eq!(joined_text(&pp, &out), "7L");
+        let diags = cap.diagnostics();
+        assert_eq!(diags.len(), 2, "{diags:?}");
+        assert!(diags.iter().all(|diag| diag.code == Some(E0027)));
     }
 
     #[test]

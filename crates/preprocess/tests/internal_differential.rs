@@ -454,7 +454,7 @@ fn seeded_macro_graph_generator_is_reproducible() {
 
 #[test]
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-fn gcc_lp64_integer_type_predefines() {
+fn gcc_lp64_integer_type_and_constant_predefines() {
     // GCC and Clang differ in their fast integer type choices.
     let dir = std::env::temp_dir().join(format!(
         "mini-c-predefined-types-{}-{}-{}", std::process::id(),
@@ -465,7 +465,7 @@ fn gcc_lp64_integer_type_predefines() {
     let mut names = vec!["__CHAR16_TYPE__".to_string(), "__CHAR32_TYPE__".into(),
         "__WCHAR_TYPE__".into(), "__WINT_TYPE__".into(), "__PTRDIFF_TYPE__".into(),
         "__INTPTR_TYPE__".into(), "__UINTPTR_TYPE__".into(),
-        "__INTMAX_TYPE__".into(), "__UINTMAX_TYPE__".into()];
+        "__INTMAX_TYPE__".into(), "__UINTMAX_TYPE__".into(), "__SIG_ATOMIC_TYPE__".into()];
     for bits in [8, 16, 32, 64] {
         for sign in ["INT", "UINT"] {
             for family in ["", "_LEAST", "_FAST"] {
@@ -473,7 +473,16 @@ fn gcc_lp64_integer_type_predefines() {
             }
         }
     }
-    std::fs::write(&path, names.join(";\n")).unwrap();
+    for sign in ["INT", "UINT"] {
+        for width in ["8", "16", "32", "64", "MAX"] {
+            names.push(format!("__{sign}{width}_C(0x2a)"));
+        }
+    }
+    // glibc's stdint.h repeats the GCC LP64 constructor definitions.
+    // Accept identical replacement lists while retaining predefined state.
+    let source = format!("#define __INT64_C(c) c ## L\n#define __UINT64_C(c) c ## UL\n{}",
+                         names.join(";\n"));
+    std::fs::write(&path, source).unwrap();
     let reference = std::process::Command::new("gcc")
         .args(["-E", "-P", "-std=c99", "-m64"]).arg(&path).output();
     let internal = file(&path, &Config {
@@ -483,7 +492,7 @@ fn gcc_lp64_integer_type_predefines() {
     std::fs::remove_dir_all(&dir).unwrap();
     let internal = internal.unwrap();
     for name in &names {
-        assert!(!internal.contains(name), "unexpanded {name}");
+        assert!(!internal.contains(name.split('(').next().unwrap()), "unexpanded {name}");
     }
     let reference = match reference {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -502,6 +511,8 @@ fn predefined_dump_uses_real_macro_table_and_cli_undefines() {
     assert!(dump.lines().any(|line| line == "#define __CHAR16_TYPE__ short unsigned int"));
     assert!(dump.lines().any(|line| line == "#define __LINE__ <dynamic>"));
     assert!(!dump.lines().any(|line| line.starts_with("#define __LP64__ ")));
+    assert!(dump.lines().any(|line| line == "#define __INT64_C(c) c ## L"));
+    assert!(dump.lines().any(|line| line == "#define __UINT8_C(c) c"));
 }
 
 #[test]
@@ -542,6 +553,16 @@ fn gcc_lp64_integer_and_floating_abi_predefines() {
         "__LONG_MAX__",
         "__LONG_LONG_MAX__",
         "__BYTE_ORDER__",
+        "__SIG_ATOMIC_TYPE__",
+        "__SIG_ATOMIC_MAX__",
+        "__SIG_ATOMIC_MIN__",
+        "__SIG_ATOMIC_WIDTH__",
+        "__ELF__",
+        "__x86_64",
+        "__amd64",
+        "__linux",
+        "__unix",
+        "__unix__",
         "__FLT_RADIX__",
         "__DECIMAL_DIG__",
         "__FLOAT_WORD_ORDER__",
