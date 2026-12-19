@@ -3,7 +3,7 @@
 //! nearest binding rather than an unrelated declaration with the same spelling.
 //! Tracking is opt-in and never changes the checked representation or codegen.
 
-use super::{Checker, Diagnostic, ReportedDiagnostic, Span, CheckedExpr, CType, Expr, BinOp, const_eval};
+use super::{Checker, Diagnostic, ReportedDiagnostic, Span, CheckedExpr, CType, Expr, BinOp, UnOp, CheckedExprKind, const_eval};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -23,7 +23,8 @@ impl Checker {
     pub(super) fn operator_warnings_enabled(&self) -> bool {
         !self.suppress_operator_warnings && (self.warning_policy.enabled("div-by-zero")
             || self.warning_policy.enabled("shift-count-negative")
-            || self.warning_policy.enabled("shift-count-overflow"))
+            || self.warning_policy.enabled("shift-count-overflow")
+            || self.warning_policy.enabled("overflow"))
     }
 
     /// Type-check an operand even when its runtime operation cannot execute.
@@ -67,6 +68,47 @@ impl Checker {
         } else { return; };
         if self.warning_policy.enabled(group) {
             self.emitted_warnings.push(ReportedDiagnostic::warning(Diagnostic::semantic(span, message), group));
+        }
+    }
+
+    /// Warn only for signed arithmetic whose operands are individually constant.
+    /// An invalid inner expression is diagnosed at its own operator, not again here.
+    pub(super) fn warn_signed_overflow(&mut self, expr: &CheckedExpr, span: Span) {
+        if self.suppress_operator_warnings || !self.warning_policy.enabled("overflow") {
+            return;
+        }
+        let CType::Integer { rank, unsigned: false } = expr.ty.unqualified() else { return; };
+        let bits = self.target.bits(*rank);
+        let bound = 1i128 << (bits - 1);
+        let constant = |operand: &CheckedExpr| {
+            const_eval::evaluate(operand, self.target).ok()
+                .filter(|value| (-bound..bound).contains(value))
+        };
+        let result = match &expr.kind {
+            CheckedExprKind::Unary(UnOp::Neg, operand) => {
+                let Some(value) = constant(operand) else { return; };
+                value.checked_neg()
+            }
+            CheckedExprKind::Binary(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod), lhs, rhs) => {
+                let Some(b) = constant(rhs) else { return; };
+                let Some(a) = constant(lhs) else { return; };
+                match op {
+                    BinOp::Add => a.checked_add(b),
+                    BinOp::Sub => a.checked_sub(b),
+                    BinOp::Mul => a.checked_mul(b),
+                    // Both division and remainder are undefined when the
+                    // mathematical quotient cannot fit the promoted type.
+                    BinOp::Div | BinOp::Mod if a == -bound && b == -1 => Some(bound),
+                    BinOp::Div | BinOp::Mod => return,
+                    _ => unreachable!(),
+                }
+            }
+            _ => return,
+        };
+        if result.is_none_or(|value| !(-bound..bound).contains(&value)) {
+            self.emitted_warnings.push(ReportedDiagnostic::warning(
+                Diagnostic::semantic(span, format!("signed integer overflow in {bits}-bit expression")), "overflow",
+            ));
         }
     }
 

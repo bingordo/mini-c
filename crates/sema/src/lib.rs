@@ -4050,7 +4050,9 @@ impl Checker {
         let left = self.convert(left, &common);
         let right = self.convert(right, &common);
         let result = if relation { CType::int() } else { common };
-        Ok(CheckedExpr::value(result, CheckedExprKind::Binary(*op, Box::new(left), Box::new(right))))
+        let checked = CheckedExpr::value(result, CheckedExprKind::Binary(*op, Box::new(left), Box::new(right)));
+        self.warn_signed_overflow(&checked, span);
+        Ok(checked)
     }
 
     #[inline(never)]
@@ -4334,7 +4336,9 @@ impl Checker {
                         }
                         let ty = if floating { typed.ty.unqualified().clone() }
                             else { typed.integer_promotion_type(self.target) };
-                        Ok(CheckedExpr::value(ty.clone(), CheckedExprKind::Unary(*op, Box::new(self.convert(typed, &ty)))))
+                        let checked = CheckedExpr::value(ty.clone(), CheckedExprKind::Unary(*op, Box::new(self.convert(typed, &ty))));
+                        self.warn_signed_overflow(&checked, span);
+                        Ok(checked)
                     }
                 }
             }
@@ -4574,6 +4578,11 @@ impl Checker {
                     computation_ty.clone()
                 };
                 self.warn_constant_operator(*op, &computation_ty, &rhs_checked, rhs_span);
+                // -Woverflow checks constant expressions, not runtime values.
+                // A compound assignment reads a modifiable lvalue, which is
+                // not an integer constant expression. An overflowing constant
+                // RHS subexpression is already diagnosed by check_expr.
+                // Proving the value loaded from the LHS needs data-flow analysis.
                 // Compound assignment first converts the RHS for arithmetic,
                 // then converts the computed value back to the LHS type.
                 // Check both implicit conversions without counting the

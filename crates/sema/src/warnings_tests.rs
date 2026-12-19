@@ -685,3 +685,65 @@ fn constant_operator_warnings_compound_division_and_unsigned_shift() {
     assert_eq!(warning_names(source, &["-Wdiv-by-zero", "-Wshift-count-overflow", "-Wshift-count-negative"])
         .iter().map(|(_, group)| *group).collect::<Vec<_>>(), vec!["div-by-zero", "div-by-zero", "shift-count-overflow"]);
 }
+
+#[test]
+fn signed_constant_overflow_warns_at_the_invalid_operator() {
+    for source in [
+        "int f(void) { return 2147483647 + 1; }",
+        "int f(void) { return (-2147483647 - 1) - 1; }",
+        "int f(void) { return 1073741824 * 2; }",
+        "int f(void) { return -(-2147483647 - 1); }",
+        "int f(void) { return (-2147483647 - 1) / -1; }",
+        "int f(void) { return (-2147483647 - 1) % -1; }",
+        "int f(void) { return (2147483647 + 1) + 1; }",
+    ] {
+        let reports = warning_names(source, &["-Woverflow"]);
+        assert_eq!(reports.len(), 1, "{source}: {reports:?}");
+        assert_eq!(reports[0].1, "overflow");
+    }
+}
+
+#[test]
+fn signed_overflow_ignores_defined_arithmetic_and_unevaluated_operands() {
+    for source in [
+        "unsigned f(void) { return 4294967295U + 1U; }",
+        "long long f(void) { return 2147483647LL + 1; }",
+        "int f(int x) { return x + 1; }",
+        "int f(void) { return (-2147483647 - 1); }",
+        "int f(void) { return sizeof(2147483647 + 1); }",
+        "int f(void) { return 0 && (2147483647 + 1); }",
+        "int f(void) { return 1 ? 0 : (2147483647 + 1); }",
+        "int f(void) { return 1 / 0; }",
+    ] {
+        assert!(warning_names(source, &["-Woverflow"]).is_empty(), "{source}");
+    }
+    let source = "int f(void) { return 2147483647 + 1; }";
+    assert!(warning_names(source, &["-Woverflow", "-Wno-overflow"]).is_empty());
+}
+
+#[test]
+fn signed_overflow_compound_assignment_requires_constant_operands() {
+    // Like GCC -Woverflow, this warning does not propagate values through
+    // local variables, even if the initializer happens to be a constant.
+    for source in [
+        "int f(void) { int x = 2147483647; x += 1; return x; }",
+        "int f(int x) { x += 2147483647; return x; }",
+        "int f(int x) { x *= 2; x -= 1; x /= -1; x %= -1; return x; }",
+    ] {
+        assert!(warning_names(source, &["-Woverflow"]).is_empty(), "{source}");
+    }
+    let reports = warning_names(
+        "int f(int x) { x += (2147483647 + 1); return x; }",
+        &["-Woverflow"]);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].1, "overflow");
+}
+
+#[test]
+fn signed_overflow_respects_target_long_width() {
+    let source = "long f(void) { return 2147483647L + 1L; }";
+    assert!(sign_compare_warnings(source, Target::default(), &["-Woverflow"]).is_empty());
+    let reports = sign_compare_warnings(source, Target::wasm32(), &["-Woverflow"]);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].warning_group, Some("overflow"));
+}
