@@ -4,8 +4,7 @@ use mini_c_syntax::ast::{FloatRank, Span, TagKind};
 use mini_c_syntax::diag::Diagnostic;
 use mini_c_syntax::integer_literal::IntegerLiteral;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum IntRank { Bool, Char, Short, Int, Long, LongLong }
+pub use c_builtin_contracts::IntRank;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitField {
