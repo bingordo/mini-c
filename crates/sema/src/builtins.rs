@@ -22,6 +22,8 @@ pub enum BuiltinId {
     Nan(u8),
     IsNan,
     IsInfSign,
+    BuiltinVaStart,
+    BuiltinVaEnd,
     AtomicLoadN,
     AtomicStoreN,
     AtomicExchangeN,
@@ -47,6 +49,8 @@ pub enum LoweringClass {
     FloatClassify,
     /// Source contract is recognized, but must not use generic call lowering.
     AtomicIrRequired,
+    /// Variadic-frame setup/teardown is checked but requires explicit lowering.
+    VarArgsIrRequired,
     /// Checked native capability query, not a memory operation.
     AtomicCapabilityQuery,
 }
@@ -75,7 +79,7 @@ const fn atomic(id: BuiltinId, name: &'static str, count: usize, order: usize,
 
 /// Fixed scalar-value spellings and signatures. By-address GNU spellings
 /// share the same canonical operation IDs in ADDRESS_REGISTRY below.
-pub const REGISTRY: [BuiltinSpec; 38] = [
+pub const REGISTRY: [BuiltinSpec; 40] = [
     BuiltinSpec {
         id: BuiltinId::Ctz32, name: "__builtin_ctz", argument_count: 1,
         memory_order_argument: None, failure_order_argument: None,
@@ -148,6 +152,16 @@ pub const REGISTRY: [BuiltinSpec; 38] = [
         memory_order_argument: None, failure_order_argument: None,
         weak_argument: None, lowering: LoweringClass::FloatClassify,
     },
+    BuiltinSpec {
+        id: BuiltinId::BuiltinVaStart, name: "__builtin_va_start", argument_count: 2,
+        memory_order_argument: None, failure_order_argument: None,
+        weak_argument: None, lowering: LoweringClass::VarArgsIrRequired,
+    },
+    BuiltinSpec {
+        id: BuiltinId::BuiltinVaEnd, name: "__builtin_va_end", argument_count: 1,
+        memory_order_argument: None, failure_order_argument: None,
+        weak_argument: None, lowering: LoweringClass::VarArgsIrRequired,
+    },
     atomic(BuiltinId::AtomicLoadN, "__atomic_load_n", 2, 1, None, None),
     atomic(BuiltinId::AtomicStoreN, "__atomic_store_n", 3, 2, None, None),
     atomic(BuiltinId::AtomicExchangeN, "__atomic_exchange_n", 3, 2, None, None),
@@ -174,7 +188,7 @@ pub const REGISTRY: [BuiltinSpec; 38] = [
 pub fn valid_atomic_orders(id: BuiltinId, success: u8, failure: Option<u8>) -> bool {
     if success > 5 { return false; }
     match id {
-        BuiltinId::Ctz32 | BuiltinId::ByteSwap(_) | BuiltinId::BitCount(..) | BuiltinId::BitManip(..) | BuiltinId::Nan(_) | BuiltinId::IsNan | BuiltinId::IsInfSign | BuiltinId::AtomicIsLockFree => false,
+        BuiltinId::Ctz32 | BuiltinId::ByteSwap(_) | BuiltinId::BitCount(..) | BuiltinId::BitManip(..) | BuiltinId::Nan(_) | BuiltinId::IsNan | BuiltinId::IsInfSign | BuiltinId::BuiltinVaStart | BuiltinId::BuiltinVaEnd | BuiltinId::AtomicIsLockFree => false,
         BuiltinId::AtomicLoadN => failure.is_none() && matches!(success, 0|1|2|5),
         BuiltinId::AtomicStoreN => failure.is_none() && matches!(success, 0|3|5),
         BuiltinId::AtomicCompareExchangeN => {
@@ -318,6 +332,14 @@ mod tests {
                 assert_eq!(spec.argument_count,1);
                 assert_eq!(spec.memory_order_argument,None);
                 assert_eq!(spec.lowering,LoweringClass::AtomicCapabilityQuery);
+            } else if spec.id==BuiltinId::BuiltinVaStart {
+                assert_eq!(spec.argument_count,2);
+                assert_eq!(spec.memory_order_argument,None);
+                assert_eq!(spec.lowering,LoweringClass::VarArgsIrRequired);
+            } else if spec.id==BuiltinId::BuiltinVaEnd {
+                assert_eq!(spec.argument_count,1);
+                assert_eq!(spec.memory_order_argument,None);
+                assert_eq!(spec.lowering,LoweringClass::VarArgsIrRequired);
             } else {
                 assert!(spec.name.starts_with("__atomic_"));
                 assert!(spec.memory_order_argument.is_some());

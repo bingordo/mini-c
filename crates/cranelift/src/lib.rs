@@ -2329,6 +2329,9 @@ impl Lower<'_> {
             }
             CheckedExprKind::BuiltinAtomic(_) => Err(
                 "GNU atomic builtin requires native TypeId atomic legalization; Cranelift cannot emit an ordinary memory access or external call".into()),
+            CheckedExprKind::BuiltinVaStart(_) | CheckedExprKind::BuiltinVaArg { .. }
+            | CheckedExprKind::BuiltinVaEnd(_) => Err(
+                "GNU variadic builtin requires explicit native variadic-frame lowering; Cranelift cannot emit an ordinary call or memory access".into()),
             CheckedExprKind::BuiltinBitManip(kind,bits,operands) => {
                 use mini_c_sema::builtins::BitManipKind as B;
                 let ty=match bits {32=>types::I32,64=>types::I64,

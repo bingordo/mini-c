@@ -75,6 +75,8 @@ pub struct Function {
     pub result: Type,
     /// An identifier-list or empty-list definition, rather than a prototype.
     pub old_style: bool,
+    /// A prototype definition ending in `...`; named parameters stay in `params`.
+    pub variadic: bool,
     pub params: Vec<Decl>,
     pub body: Stmt,
     pub span: Span,
@@ -273,6 +275,9 @@ pub enum Expr {
     Name(Ident),
     /// C sizeof(type-name): operand is a type, never evaluated at runtime.
     SizeofType(Type),
+    /// GNU `__builtin_va_arg(list, type-name)`: the second operand is a type,
+    /// never a runtime expression.
+    BuiltinVaArg { list: Box<Expr>, ty: Type },
     /// C11 _Alignof(type-name) and GNU __alignof__(type-name).
     AlignofType(Type),
     /// ISO C99 sizeof unary-expression: type-check but never evaluate operand.

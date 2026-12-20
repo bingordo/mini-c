@@ -110,6 +110,13 @@ pub enum CheckedExprKind {
     BuiltinBitManip(builtins::BitManipKind, u8, Vec<CheckedExpr>),
     BuiltinIsNan(Box<CheckedExpr>),
     BuiltinIsInfSign(Box<CheckedExpr>),
+    /// GNU `__builtin_va_start(list, last)`: `list` is an rvalue pointer to
+    /// the SysV `__va_list_tag`; the second source argument is not retained.
+    BuiltinVaStart(Box<CheckedExpr>),
+    /// GNU `__builtin_va_arg(list, type)`: checked requested type is `ty`.
+    BuiltinVaArg { list: Box<CheckedExpr> },
+    /// GNU `__builtin_va_end(list)` for an rvalue pointer to `__va_list_tag`.
+    BuiltinVaEnd(Box<CheckedExpr>),
     /// Typed GNU atomic builtin. The operands are evaluated once, and the
     /// memory order/weak flag are checked source constants, not runtime
     /// arguments. Native TypeId lowering must be explicit; Cranelift rejects
@@ -348,7 +355,8 @@ impl CheckedExpr {
             K::DeepInitializer(values) => values.iter()
                 .any(|(_,e)|e.contains_memory_qualifier(has)),
             K::CompoundLiteral(inner) | K::StaticCompoundLiteral {initializer:inner,..} |
-            K::Unary(_,inner) | K::BuiltinCtz(inner) | K::BuiltinBitCount(_,inner) | K::BuiltinByteSwap(_,inner) | K::BuiltinIsNan(inner) | K::BuiltinIsInfSign(inner) | K::Convert(inner) |
+            K::Unary(_,inner) | K::BuiltinCtz(inner) | K::BuiltinBitCount(_,inner) | K::BuiltinByteSwap(_,inner) | K::BuiltinIsNan(inner) | K::BuiltinIsInfSign(inner) |
+            K::BuiltinVaStart(inner) | K::BuiltinVaArg { list: inner } | K::BuiltinVaEnd(inner) | K::Convert(inner) |
             K::Load(inner) | K::ArrayDecay(inner) | K::Member(inner,_) |
             K::BitFieldMember(inner,..) => inner.contains_memory_qualifier(has),
             K::BuiltinAtomic(checked) => checked.operands.iter()
@@ -1930,15 +1938,23 @@ impl Checker {
             return Err(type_error(func.span, "function cannot return an array"));
         }
         let params = self.resolve_definition_parameters(&func)?;
-        let signature = CType::Function {
-            result: Box::new(result.clone()),
-            params: params.iter().map(|p| {
-                let ty = p.ty.unqualified();
-                if !func.old_style { return Self::parameter_signature_type(ty); }
-                if matches!(ty, CType::Floating(mini_c_syntax::ast::FloatRank::Float)) {
-                    CType::Floating(mini_c_syntax::ast::FloatRank::Double)
-                } else { self.target.promote(ty) }
-            }).collect(),
+        let parameter_types = params.iter().map(|p| {
+            let ty = p.ty.unqualified();
+            if !func.old_style { return Self::parameter_signature_type(ty); }
+            if matches!(ty, CType::Floating(mini_c_syntax::ast::FloatRank::Float)) {
+                CType::Floating(mini_c_syntax::ast::FloatRank::Double)
+            } else { self.target.promote(ty) }
+        }).collect();
+        let signature = if func.variadic {
+            CType::VariadicFunction {
+                result: Box::new(result.clone()),
+                params: parameter_types,
+            }
+        } else {
+            CType::Function {
+                result: Box::new(result.clone()),
+                params: parameter_types,
+            }
         };
         // Resolve labels independently of ordinary lexical identifier scopes.
         // A jump may target a label declared later in the same function.
@@ -3524,6 +3540,39 @@ impl Checker {
             }))))
     }
 
+    /// Variadic builtins are valid only in a variadic definition with at least
+    /// one named parameter; the checked signature is installed for its body.
+    fn check_variadic_builtin_context(&self, span: Span, name: &str)
+        -> Result<(), Diagnostic>
+    {
+        let allowed = matches!(&self.current_signature,
+            Some(CType::VariadicFunction { params, .. }) if !params.is_empty());
+        if !allowed {
+            return Err(Diagnostic::coded(span,
+                DiagnosticCode::SemanticInvalidOperatorOperands,
+                format!("{name} requires a variadic function definition with at least one named parameter")));
+        }
+        Ok(())
+    }
+
+    /// Normalize the first argument of a variadic builtin to an rvalue pointer
+    /// to the compiler's nominal `__va_list_tag` struct.
+    fn check_va_list_operand(&mut self, arg: &Expr, span: Span, name: &str)
+        -> Result<CheckedExpr, Diagnostic>
+    {
+        self.check_variadic_builtin_context(span, name)?;
+        let at = arg.location().unwrap_or(span);
+        let checked = self.check_expr(arg, at)?.rvalue();
+        let is_va_list = matches!(checked.ty.unqualified(), CType::Pointer(inner)
+            if matches!(inner.unqualified(), CType::Struct { identity, tag: Some(tag), .. }
+                if *identity == u64::MAX && tag.as_str() == "__va_list_tag"));
+        if !is_va_list {
+            return Err(type_error(at,
+                format!("{name} requires a __builtin_va_list argument")));
+        }
+        Ok(checked)
+    }
+
     /// A single checked source entry point for all GNU atomic builtin spellings.
     /// This produces a typed operation plan but never a generic C Call. Target
     /// code generation remains gated until true atomic lowering is available.
@@ -4078,6 +4127,20 @@ impl Checker {
                 };
                 Ok(CheckedExpr { ty, category: Category::LValue, kind, source_span:None })
             },
+            Expr::BuiltinVaArg { list, ty } => {
+                self.check_variadic_builtin_context(span, "__builtin_va_arg")?;
+                let list = self.check_va_list_operand(list, span, "__builtin_va_arg")?;
+                let resolved = self.resolve(ty, span)?;
+                let ty = self.complete_tag_type(resolved, span)?;
+                if !ty.is_object() || ty.is_array() || ty.is_variably_modified()
+                    || ty.size_bytes(self.target).is_none()
+                {
+                    return Err(type_error(span,
+                        "__builtin_va_arg requires a complete non-array object type"));
+                }
+                Ok(CheckedExpr::value(ty,
+                    CheckedExprKind::BuiltinVaArg { list: Box::new(list) }))
+            }
             Expr::StringLiteral(bytes) => {
                 let len = u64::try_from(bytes.len())
                     .map_err(|_| type_error(span, "string literal exceeds target object size"))?;
@@ -4641,7 +4704,8 @@ impl Checker {
                         if matches!(spec.lowering, builtins::LoweringClass::AtomicIrRequired
                             | builtins::LoweringClass::AtomicCapabilityQuery
                             | builtins::LoweringClass::FloatNan
-                            | builtins::LoweringClass::FloatClassify)
+                            | builtins::LoweringClass::FloatClassify
+                            | builtins::LoweringClass::VarArgsIrRequired)
                             || self.lookup(name).is_none()
                         {
                             if args.len() != spec.argument_count {
@@ -4740,6 +4804,22 @@ impl Checker {
                                     let argument=self.convert(typed,&ty);
                                     return Ok(CheckedExpr::value(ty,CheckedExprKind::BuiltinByteSwap(bits,Box::new(argument))));
                                 }
+                                builtins::BuiltinId::BuiltinVaStart => {
+                                    let list = self.check_va_list_operand(&args[0], span,
+                                        "__builtin_va_start")?;
+                                    // GNU C requires the last named parameter here,
+                                    // but it is checked as an unevaluated operand.
+                                    self.check_expr(&args[1],
+                                        args[1].location().unwrap_or(span))?;
+                                    return Ok(CheckedExpr::value(CType::Void,
+                                        CheckedExprKind::BuiltinVaStart(Box::new(list))));
+                                }
+                                builtins::BuiltinId::BuiltinVaEnd => {
+                                    let list = self.check_va_list_operand(&args[0], span,
+                                        "__builtin_va_end")?;
+                                    return Ok(CheckedExpr::value(CType::Void,
+                                        CheckedExprKind::BuiltinVaEnd(Box::new(list))));
+                                }
                                 builtins::BuiltinId::BitManip(kind,bits) => {
                                     let rank=[IntRank::Int,IntRank::Long,IntRank::LongLong]
                                         .into_iter().find(|&rank| self.target.bits(rank)==u16::from(bits))
@@ -4760,6 +4840,10 @@ impl Checker {
                                 _ => return self.check_atomic_builtin(spec, args, span),
                             }
                         }
+                    } else if name == "__builtin_va_arg" {
+                        return Err(Diagnostic::coded(span,
+                            DiagnosticCode::SemanticInvalidOperatorOperands,
+                            "__builtin_va_arg requires its type-name syntax and is not an ordinary call"));
                     } else if builtins::reserved_name(name)
                         && !(name.starts_with("__builtin_") && self.lookup(name).is_some_and(|symbol|
                             symbol.kind == SymbolKind::Function && symbol.linkage == Linkage::Internal

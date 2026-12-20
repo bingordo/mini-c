@@ -23,6 +23,40 @@ fn function_pointer_variadic_type_retains_ellipsis() {
 }
 
 #[test]
+fn variadic_function_definitions_retain_named_parameters() {
+    let source = "int sum(int count, ...) { return count; }";
+    let mut parser = Parser::new(source);
+    let Some(ExternalItem::Function(function)) = parser.next_item().unwrap() else {
+        panic!("expected variadic function definition");
+    };
+    assert!(function.variadic);
+    assert!(!function.old_style);
+    assert_eq!(function.name, "sum");
+    assert_eq!(function.result, Type::Int);
+    assert_eq!(function.params.len(), 1);
+    assert_eq!(function.params[0].name, "count");
+    assert_eq!(function.params[0].ty, Type::Int);
+    assert!(parser.next_item().unwrap().is_none());
+}
+
+#[test]
+fn ordinary_and_old_style_definitions_are_not_variadic() {
+    let source = "int plain(int x) { return x; } int old(a) int a; { return a; }";
+    let mut parser = Parser::new(source);
+    let Some(ExternalItem::Function(plain)) = parser.next_item().unwrap() else {
+        panic!("expected plain function definition");
+    };
+    assert!(!plain.variadic);
+    assert!(!plain.old_style);
+    let Some(ExternalItem::Function(old)) = parser.next_item().unwrap() else {
+        panic!("expected old-style function definition");
+    };
+    assert!(!old.variadic);
+    assert!(old.old_style);
+    assert!(parser.next_item().unwrap().is_none());
+}
+
+#[test]
 fn malformed_variadic_prototypes_are_rejected() {
     for source in [
         "int printf(...);",
