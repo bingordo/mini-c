@@ -767,8 +767,30 @@ impl<'a> Parser<'a> {
                         t.span, DiagnosticCode::SyntaxIntegerOverflow, reason))?;
                 self.located(expr, t.span)
             }
-            Some(t) if matches!(t.kind, TokenKind::Identifier | TokenKind::TypedefName) =>
-                self.located(Expr::Name(t.text.to_string()), t.span),
+            Some(t) if matches!(t.kind, TokenKind::Identifier | TokenKind::TypedefName) => {
+                if t.text.as_ref() == "__builtin_va_arg" &&
+                    self.peek()?.is_some_and(|next| next.text.as_ref() == "(")
+                {
+                    self.take()?;
+                    let list = self.parse_assign()?;
+                    self.expect(",")?;
+                    let type_span = self.peek()?.map_or(self.eof_span(), |next| next.span);
+                    let (base, _) = self.parse_type()?.ok_or_else(|| Diagnostic::coded(
+                        type_span, DiagnosticCode::SyntaxInvalidDeclaration,
+                        "__builtin_va_arg requires a type name"))?;
+                    let (name, ty, nested, _) = self.parse_declarator_shape(true)?.finish(base);
+                    if !name.is_empty() || nested.is_some() {
+                        return Err(Diagnostic::coded(type_span,
+                            DiagnosticCode::SyntaxInvalidDeclaration,
+                            "__builtin_va_arg requires an abstract type-name declarator"));
+                    }
+                    let close = self.expect(")")?;
+                    self.located(Expr::BuiltinVaArg { list: Box::new(list), ty },
+                        Span { lo: t.span.lo, hi: close.span.hi })
+                } else {
+                    self.located(Expr::Name(t.text.to_string()), t.span)
+                }
+            },
             Some(t) if t.text.as_ref() == "(" => self.parse_parenthesized(t.span)?,
             Some(t) => return Err(Diagnostic::coded(
                 t.span, DiagnosticCode::SyntaxExpectedExpression, "expected expression")),
@@ -2679,9 +2701,12 @@ impl Parser<'_> {
         let old_style = matches!(&ty, Type::UnprototypedFunction { .. });
         let identifier_list = old_style && definition_params.as_ref().is_some_and(|p| !p.is_empty());
         if identifier_list || self.peek()?.is_some_and(|token| token.text.as_ref() == "{") {
-            let (Type::Function { result, .. } | Type::UnprototypedFunction { result }) = ty else {
-                return Err(Diagnostic::coded(self.peek()?.map_or(self.eof_span(), |t| t.span),
-                    DiagnosticCode::SyntaxInvalidDeclaration, "function body requires a function declarator"));
+            let (result, variadic) = match ty {
+                Type::Function { result, .. } => (result, false),
+                Type::VariadicFunction { result, .. } => (result, true),
+                Type::UnprototypedFunction { result } => (result, false),
+                _ => return Err(Diagnostic::coded(self.peek()?.map_or(self.eof_span(), |t| t.span),
+                    DiagnosticCode::SyntaxInvalidDeclaration, "function body requires a function declarator")),
             };
             if is_typedef {
                 return Err(Diagnostic::new(Span { lo: start, hi: start }, "typedef cannot define a function body"));
@@ -2728,6 +2753,7 @@ impl Parser<'_> {
                 name_span,
                 result: *result,
                 old_style,
+                variadic,
                 params,
                 body,
                 span: Span { lo: start, hi: end },
