@@ -28,6 +28,31 @@ fn builtin_va_list_is_a_type_start_in_blocks_and_sizeof() {
 }
 
 #[test]
+fn builtin_va_arg_parses_type_name_with_located_wrapper() {
+    use mini_c_syntax::ast::{Expr, FloatRank, Stmt};
+    let source = "int f(__builtin_va_list ap) { return __builtin_va_arg(ap, long double); }";
+    let mut parser = Parser::new_with_spans(source);
+    let Some(ExternalItem::Function(function)) = parser.next_item().unwrap() else {
+        panic!("expected function definition");
+    };
+    let Stmt::Block(statements) = function.body else {
+        panic!("expected function body");
+    };
+    let Stmt::Return(Some(expr)) = &statements[0] else {
+        panic!("expected return expression");
+    };
+    assert!(matches!(expr, Expr::Located(..)));
+    let Expr::BuiltinVaArg { list, ty } = expr.without_location() else {
+        panic!("expected __builtin_va_arg AST node");
+    };
+    assert!(matches!(list.as_ref().without_location(), Expr::Name(name) if name == "ap"));
+    assert_eq!(*ty, Type::Floating(FloatRank::LongDouble));
+    let span = expr.location().unwrap();
+    assert_eq!(&source[span.lo..span.hi], "__builtin_va_arg(ap, long double)");
+    assert!(parser.next_item().unwrap().is_none());
+}
+
+#[test]
 fn gcc_va_list_prototype_is_parsed_without_header_stripping() {
     let mut parser = Parser::new(
         "typedef __builtin_va_list __gnuc_va_list; "

@@ -5526,6 +5526,126 @@ fn gnu_increased_member_alignment_preserves_member_type_and_layout() {
 }
 
 #[test]
+fn variadic_definition_signature_and_va_builtins() {
+    use mini_c_syntax::ast::FloatRank;
+    let source = r#"
+        typedef __builtin_va_list va_list;
+        int collect(int count, ...) {
+            va_list ap;
+            __builtin_va_start(ap, count);
+            long double value = __builtin_va_arg(ap, long double);
+            __builtin_va_end(ap);
+            return (int)value;
+        }
+    "#;
+    let items = check(source).unwrap();
+    let CheckedItem::Function(function) = &items[1] else {
+        panic!("expected variadic function definition");
+    };
+    let CType::VariadicFunction { result, params } = &function.signature else {
+        panic!("expected variadic signature, got {:?}", function.signature);
+    };
+    assert_eq!(**result, CType::int());
+    assert_eq!(params, &vec![CType::int()]);
+    let CheckedStmt::Block(statements) = &function.body else {
+        panic!("expected function body");
+    };
+    let CheckedStmt::Expr(Some(start)) = &statements[1] else {
+        panic!("expected va_start expression statement");
+    };
+    assert_eq!(start.ty, CType::Void);
+    let CheckedExprKind::BuiltinVaStart(start_list) = &start.kind else {
+        panic!("expected checked va_start, got {:?}", start.kind);
+    };
+    let CType::Pointer(tag) = start_list.ty.unqualified() else {
+        panic!("va_start list must normalize to a pointer");
+    };
+    assert!(matches!(tag.unqualified(), CType::Struct { tag: Some(name), .. }
+        if name == "__va_list_tag"));
+    assert_eq!(start_list.category, Category::Value);
+
+    let CheckedStmt::Decl(value) = &statements[2] else {
+        panic!("expected long double local");
+    };
+    let arg = value.initializer.as_ref().unwrap();
+    assert_eq!(arg.ty, CType::Floating(FloatRank::LongDouble));
+    assert_eq!(arg.category, Category::Value);
+    let CheckedExprKind::BuiltinVaArg { list } = &arg.kind else {
+        panic!("expected checked va_arg, got {:?}", arg.kind);
+    };
+    assert!(matches!(list.ty.unqualified(), CType::Pointer(tag)
+        if matches!(tag.unqualified(), CType::Struct { tag: Some(name), .. }
+            if name == "__va_list_tag")));
+
+    let CheckedStmt::Expr(Some(end)) = &statements[3] else {
+        panic!("expected va_end expression statement");
+    };
+    assert_eq!(end.ty, CType::Void);
+    assert!(matches!(&end.kind, CheckedExprKind::BuiltinVaEnd(list)
+        if matches!(list.ty.unqualified(), CType::Pointer(tag)
+            if matches!(tag.unqualified(), CType::Struct { tag: Some(name), .. }
+                if name == "__va_list_tag"))));
+}
+
+#[test]
+fn va_builtins_require_variadic_definition_and_va_list_operand() {
+    for source in [
+        "typedef __builtin_va_list va_list; int f(int x) { va_list ap; __builtin_va_start(ap, x); return 0; }",
+        "typedef __builtin_va_list va_list; int f(int x) { va_list ap; __builtin_va_arg(ap, int); return 0; }",
+        "typedef __builtin_va_list va_list; int f(int x) { va_list ap; __builtin_va_end(ap); return 0; }",
+    ] {
+        reject(source, "variadic function definition");
+    }
+    for source in [
+        "int f(int count, ...) { int x = 0; __builtin_va_start(x, count); return 0; }",
+        "int f(int count, ...) { int x = 0; __builtin_va_arg(x, int); return x; }",
+        "int f(int count, ...) { int x = 0; __builtin_va_end(x); return 0; }",
+    ] {
+        reject(source, "__builtin_va_list");
+    }
+    reject("int f(int count, ...) { long double x = __builtin_va_arg(1, long double); return 0; }",
+        "__builtin_va_list");
+    reject("int f(int count, ...) { unsigned long x = __builtin_va_arg(missing, unsigned long); return 0; }",
+        "undeclared identifier");
+}
+
+#[test]
+fn va_arg_rejects_invalid_object_types_and_checks_second_va_start_argument() {
+    for (ty, message) in [
+        ("void", "complete non-array object type"),
+        ("int[2]", "complete non-array object type"),
+        ("struct Missing", "incomplete struct, union or enum tag"),
+    ] {
+        let source = format!(
+            "typedef __builtin_va_list va_list; int f(int count, ...) {{ \
+             va_list ap; __builtin_va_arg(ap, {ty}); return 0; }}"
+        );
+        reject(&source, message);
+    }
+    let items = check(
+        "typedef __builtin_va_list va_list; int f(int count, ...) { \
+         va_list ap; __builtin_va_start(ap, count + 1); return 0; }"
+    ).unwrap();
+    let CheckedItem::Function(function) = &items[1] else {
+        panic!("expected variadic function");
+    };
+    let CheckedStmt::Block(statements) = &function.body else {
+        panic!("expected function body");
+    };
+    let CheckedStmt::Expr(Some(start)) = &statements[1] else {
+        panic!("expected va_start expression statement");
+    };
+    let CheckedExprKind::BuiltinVaStart(list) = &start.kind else {
+        panic!("expected checked va_start");
+    };
+    assert!(matches!(list.kind, CheckedExprKind::ArrayDecay(_)));
+    reject(
+        "typedef __builtin_va_list va_list; int f(int count, ...) { \
+         va_list ap; __builtin_va_start(ap, missing); return 0; }",
+        "undeclared identifier");
+}
+
+#[test]
 fn portable_bitmanip_builtins_preserve_width_arity_and_checked_operands() {
     use builtins::BitManipKind::*;
     for (name,kind,bits,arity) in [
