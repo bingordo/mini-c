@@ -136,7 +136,7 @@ fn any_enabled_reflects_effective_groups_not_raw_flags() {
     assert!(!policy.any_enabled());
     policy.apply_flag("-Wall").unwrap();
     assert!(policy.any_enabled());
-    for flag in ["-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Wno-sign-compare"] {
+    for flag in ["-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Wno-sign-compare", "-Wno-return-type"] {
         policy.apply_flag(flag).unwrap();
     }
     assert!(!policy.any_enabled());
@@ -171,4 +171,23 @@ fn everything_level_enables_all_implemented_groups_and_respects_order() {
 #[test]
 fn unimplemented_pedantic_level_is_not_silently_accepted() {
     assert!(WarningPolicy::default().apply_flag("-Wpedantic").is_err());
+}
+
+#[test]
+fn return_type_warning_uses_normal_group_policy() {
+    // The compiler driver's CFG lowering produces this report after reachability.
+    let report = ReportedDiagnostic::warning(
+        Diagnostic::semantic(Span { lo: 1, hi: 2 }, "control reaches end of non-void function"),
+        "return-type",
+    );
+    let mut policy = WarningPolicy::default();
+    assert_eq!(policy.resolve(&report), None);
+    policy.apply_flag("-Wall").unwrap();
+    assert_eq!(policy.resolve(&report), Some(DiagnosticSeverity::Warning));
+    policy.apply_flag("-Werror=return-type").unwrap();
+    assert_eq!(policy.resolve(&report), Some(DiagnosticSeverity::Error));
+    policy.apply_flag("-Wno-error=return-type").unwrap();
+    assert_eq!(policy.resolve(&report), Some(DiagnosticSeverity::Warning));
+    policy.apply_flag("-Wno-return-type").unwrap();
+    assert_eq!(policy.resolve(&report), None);
 }
