@@ -125,6 +125,7 @@ impl Checker {
         // Negative use evidence is no longer reliable in an incomplete body.
         // Positive expression diagnostics from successful statements survive.
         if self.recovery_damaged_item
+            || self.recovery_item_invalid
             || self.recovery_errors.as_ref().is_some_and(|errors| !errors.is_empty()) {
             return;
         }
