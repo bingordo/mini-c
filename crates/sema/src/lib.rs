@@ -46,6 +46,13 @@ pub fn is_private_block_static_symbol(name: &str) -> bool {
     name.starts_with(".Lmini_c_block_static_") || name.starts_with(".Lmini_c_funcname_")
 }
 
+/// Internal direct-call identity for hosted runtime builtins. It is not a
+/// source declaration or a linker symbol; native consumers must import the
+/// contract's library symbol with the checked signature.
+pub fn runtime_builtin_callee(name: &str) -> Option<builtins::runtime::RuntimeBuiltinSpec> {
+    builtins::runtime::lookup_runtime_builtin(name.strip_prefix(".mini_c_runtime.")?)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Linkage { None, Internal, External }
 
@@ -1269,7 +1276,8 @@ impl Checker {
             return false;
         }
         match &callee.kind {
-            CheckedExprKind::Name(name) => self.symbol_attributes(name).noreturn,
+            CheckedExprKind::Name(name) => runtime_builtin_callee(name).is_some()
+                || self.symbol_attributes(name).noreturn,
             _ => false,
         }
     }
@@ -4714,6 +4722,30 @@ impl Checker {
                 if let Expr::Name(name) = callee.without_location() {
                     if let Some((op, fixed)) = builtins::overflow_builtin(name) {
                         return self.check_overflow_builtin(op, fixed, args, span);
+                    }
+                    if let Some(spec) = builtins::runtime::lookup_runtime_builtin(name) {
+                        if args.len() != spec.parameters.len() {
+                            return Err(Diagnostic::coded(span,
+                                DiagnosticCode::SemanticWrongArgumentCount,
+                                format!("{name} expects exactly {} arguments", spec.parameters.len())));
+                        }
+                        let params: Vec<_> = spec.parameters.iter().map(|param| match param {
+                            builtins::runtime::RuntimeParameter::SignedInt => CType::int(),
+                        }).collect();
+                        let mut checked_args = Vec::with_capacity(args.len());
+                        for (arg, ty) in args.iter().zip(&params) {
+                            let at = arg.location().unwrap_or(span);
+                            let typed = self.check_expr(arg, at)?;
+                            checked_args.push(self.convert_for_assignment(typed, ty, arg, at)?);
+                        }
+                        let callee = CheckedExpr {
+                            ty: CType::Function { result: Box::new(CType::Void), params },
+                            category: Category::Function,
+                            kind: CheckedExprKind::Name(format!(".mini_c_runtime.{}", spec.source_name)),
+                            source_span: Some(span),
+                        };
+                        return Ok(CheckedExpr::value(CType::Void,
+                            CheckedExprKind::Call(Box::new(callee), checked_args)));
                     }
                     if let Some(spec) = builtins::lookup(name) {
                         if matches!(spec.lowering, builtins::LoweringClass::AtomicIrRequired
