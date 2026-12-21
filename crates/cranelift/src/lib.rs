@@ -2856,9 +2856,15 @@ impl Lower<'_> {
                 } else if let (CheckedExprKind::Name(name), CType::Function { .. }) =
                     (&callee.kind, &callee.ty)
                 {
-                    let id = self.functions.get(name)
-                        .map(|known| known.id)
-                        .ok_or_else(|| format!("missing function declaration for '{name}'"))?;
+                    let id = if let Some(spec) = mini_c_sema::runtime_builtin_callee(name) {
+                        let sig = call_sig.as_ref().ok_or("missing runtime builtin signature")?;
+                        self.module.declare_function(spec.library_symbol, ClLinkage::Import, sig)
+                            .map_err(|e| format!("declaring runtime builtin: {e}"))?
+                    } else {
+                        self.functions.get(name)
+                            .map(|known| known.id)
+                            .ok_or_else(|| format!("missing function declaration for '{name}'"))?
+                    };
                     let refid = self.module.declare_func_in_func(id, b.func);
                     b.ins().call(refid, &values)
                 } else {
@@ -3855,6 +3861,16 @@ int main(void) { return g(); }
         let obj = compile_source("int main(void) { int x = 2; x = x * 3 + 1; return x; }").unwrap();
         assert!(obj.len() > 128, "expected nontrivial ELF object");
         assert_eq!(&obj[..4], b"\x7fELF");
+    }
+
+    #[test]
+    fn compiles_hosted_runtime_builtins_without_source_declarations() {
+        for source in [
+            "void f(void) { __builtin_abort(); }",
+            "void f(void) { __builtin_exit(7); }",
+        ] {
+            assert!(!compile_source(source).unwrap().is_empty());
+        }
     }
 
     #[test]

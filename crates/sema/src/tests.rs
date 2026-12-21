@@ -5681,7 +5681,10 @@ fn shared_hosted_termination_builtins() {
         let CheckedStmt::Expr(Some(expr)) = &stmts[0] else { panic!("expression"); };
         assert_eq!(expr.ty, CType::Void);
         let CheckedExprKind::Call(callee, args) = &expr.kind else { panic!("call"); };
-        assert!(matches!(&callee.kind, CheckedExprKind::Name(name) if name == symbol));
+        assert!(matches!(&callee.kind, CheckedExprKind::Name(name)
+            if runtime_builtin_callee(name).is_some_and(|spec| spec.library_symbol == symbol)));
+        let checker = Checker::new(Target::default()).unwrap();
+        assert!(checker.direct_callee_noreturn(callee));
         assert_eq!(args.len(), count);
         for arg in args { assert_eq!(arg.ty, CType::int()); }
     }

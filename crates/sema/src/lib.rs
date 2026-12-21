@@ -46,6 +46,13 @@ pub fn is_private_block_static_symbol(name: &str) -> bool {
     name.starts_with(".Lmini_c_block_static_") || name.starts_with(".Lmini_c_funcname_")
 }
 
+/// Internal direct-call identity for hosted runtime builtins. It is not a
+/// source declaration or a linker symbol; native consumers must import the
+/// contract's library symbol with the checked signature.
+pub fn runtime_builtin_callee(name: &str) -> Option<builtins::runtime::RuntimeBuiltinSpec> {
+    builtins::runtime::lookup_runtime_builtin(name.strip_prefix(".mini_c_runtime.")?)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Linkage { None, Internal, External }
 
@@ -1269,7 +1276,8 @@ impl Checker {
             return false;
         }
         match &callee.kind {
-            CheckedExprKind::Name(name) => self.symbol_attributes(name).noreturn,
+            CheckedExprKind::Name(name) => runtime_builtin_callee(name).is_some()
+                || self.symbol_attributes(name).noreturn,
             _ => false,
         }
     }
@@ -4733,7 +4741,7 @@ impl Checker {
                         let callee = CheckedExpr {
                             ty: CType::Function { result: Box::new(CType::Void), params },
                             category: Category::Function,
-                            kind: CheckedExprKind::Name(spec.library_symbol.into()),
+                            kind: CheckedExprKind::Name(format!(".mini_c_runtime.{}", spec.source_name)),
                             source_span: Some(span),
                         };
                         return Ok(CheckedExpr::value(CType::Void,
