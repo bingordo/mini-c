@@ -1735,7 +1735,7 @@ impl Lower<'_> {
                         .map_err(|_| "bit-field allocation unit too wide")?,
                 _ => return Err("bit-field requires an integer base type".into()),
             };
-            Self::store_bit_field(b, address, value, info.shift, info.width, signed, unit_bits, memory_flags(ty), None);
+            Self::store_bit_field(b, address, value, (info.shift, info.width, signed, unit_bits), memory_flags(ty), None);
             Ok(())
         } else {
             self.initialize_object(b, address, ty, init)
@@ -1993,9 +1993,10 @@ impl Lower<'_> {
     /// the narrowed logical value (including sign-extension for signed fields).
     fn store_bit_field(
         b: &mut FunctionBuilder<'_>, address: Value, value: Value,
-        shift: u8, width: u8, signed: bool, unit_bits: u8,
+        details: (u8, u8, bool, u8),
         flags: ir::MemFlagsData, prior: Option<Value>,
     ) -> Value {
+        let (shift, width, signed, unit_bits) = details;
         let unit = Self::bit_field_unit(unit_bits);
         let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
         let word_mask = mask << shift;
@@ -2558,7 +2559,7 @@ impl Lower<'_> {
                     self.copy_bytes(b, address, rhs_value, size)?;
                     Ok(address)
                 } else if let Some((shift, width, signed, unit_bits)) = Self::bit_field_details(lhs) {
-                    Ok(Self::store_bit_field(b, address, rhs_value, shift, width, signed, unit_bits, memory_flags(&lhs.ty), None))
+                    Ok(Self::store_bit_field(b, address, rhs_value, (shift, width, signed, unit_bits), memory_flags(&lhs.ty), None))
                 } else {
                     b.ins().store(memory_flags(&lhs.ty), rhs_value, address, 0);
                     Ok(rhs_value)
@@ -2603,7 +2604,7 @@ impl Lower<'_> {
                     Self::convert(b, computed, computation_ty, &target.ty)?
                 };
                 let stored = if let Some((shift, width, signed, unit_bits)) = details {
-                    Self::store_bit_field(b, address, stored, shift, width, signed, unit_bits, memory_flags(&target.ty), prior)
+                    Self::store_bit_field(b, address, stored, (shift, width, signed, unit_bits), memory_flags(&target.ty), prior)
                 } else {
                     b.ins().store(memory_flags(&target.ty), stored, address, 0);
                     stored
@@ -2648,7 +2649,7 @@ impl Lower<'_> {
                     let computed = Self::float_binary(b, *op, left, right)?;
                     let stored = Self::convert(b, computed, computation_ty, &lhs.ty)?;
                     return Ok(if let Some((shift, width, signed, unit_bits)) = details {
-                        Self::store_bit_field(b, address, stored, shift, width, signed, unit_bits, memory_flags(&lhs.ty), prior)
+                        Self::store_bit_field(b, address, stored, (shift, width, signed, unit_bits), memory_flags(&lhs.ty), prior)
                     } else {
                         b.ins().store(memory_flags(&lhs.ty), stored, address, 0);
                         stored
@@ -2679,7 +2680,7 @@ impl Lower<'_> {
                 };
                 let stored = Self::convert(b, computed, computation_ty, &lhs.ty)?;
                 let stored = if let Some((shift, width, signed, unit_bits)) = details {
-                    Self::store_bit_field(b, address, stored, shift, width, signed, unit_bits, memory_flags(&lhs.ty), prior)
+                    Self::store_bit_field(b, address, stored, (shift, width, signed, unit_bits), memory_flags(&lhs.ty), prior)
                 } else {
                     b.ins().store(memory_flags(&lhs.ty), stored, address, 0);
                     stored
