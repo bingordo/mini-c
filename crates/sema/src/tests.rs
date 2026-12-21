@@ -5668,3 +5668,25 @@ fn portable_bitmanip_builtins_preserve_width_arity_and_checked_operands() {
         reject(&format!("unsigned f(void){{return {name}(1);}}"),"expects exactly");
     }
 }
+
+#[test]
+fn shared_hosted_termination_builtins() {
+    for (source, symbol, count) in [
+        ("void f(void){__builtin_abort();}", "abort", 0),
+        ("void f(void){__builtin_exit(7L);}", "exit", 1),
+    ] {
+        let items = check(source).unwrap();
+        let CheckedItem::Function(fun) = &items[0] else { panic!("function"); };
+        let CheckedStmt::Block(stmts) = &fun.body else { panic!("body"); };
+        let CheckedStmt::Expr(expr) = &stmts[0] else { panic!("expression"); };
+        assert_eq!(expr.ty, CType::Void);
+        let CheckedExprKind::Call(callee, args) = &expr.kind else { panic!("call"); };
+        assert!(matches!(&callee.kind, CheckedExprKind::Name(name) if name == symbol));
+        assert_eq!(args.len(), count);
+        for arg in args { assert_eq!(arg.ty, CType::int()); }
+    }
+    reject("void f(void){__builtin_abort(1);}", "expects exactly 0 arguments");
+    reject("void f(void){__builtin_exit();}", "expects exactly 1 arguments");
+    reject("void f(void){__builtin_exit((void*)0);}", "incompatible");
+    check("int exit(int); int f(void){return exit(7);}").unwrap();
+}

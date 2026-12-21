@@ -4715,6 +4715,30 @@ impl Checker {
                     if let Some((op, fixed)) = builtins::overflow_builtin(name) {
                         return self.check_overflow_builtin(op, fixed, args, span);
                     }
+                    if let Some(spec) = builtins::runtime::lookup_runtime_builtin(name) {
+                        if args.len() != spec.parameters.len() {
+                            return Err(Diagnostic::coded(span,
+                                DiagnosticCode::SemanticWrongArgumentCount,
+                                format!("{name} expects exactly {} arguments", spec.parameters.len())));
+                        }
+                        let params: Vec<_> = spec.parameters.iter().map(|param| match param {
+                            builtins::runtime::RuntimeParameter::SignedInt => CType::int(),
+                        }).collect();
+                        let mut checked_args = Vec::with_capacity(args.len());
+                        for (arg, ty) in args.iter().zip(&params) {
+                            let at = arg.location().unwrap_or(span);
+                            let typed = self.check_expr(arg, at)?;
+                            checked_args.push(self.convert_for_assignment(typed, ty, arg, at)?);
+                        }
+                        let callee = CheckedExpr {
+                            ty: CType::Function { result: Box::new(CType::Void), params },
+                            category: Category::Function,
+                            kind: CheckedExprKind::Name(spec.library_symbol.into()),
+                            source_span: Some(span),
+                        };
+                        return Ok(CheckedExpr::value(CType::Void,
+                            CheckedExprKind::Call(Box::new(callee), checked_args)));
+                    }
                     if let Some(spec) = builtins::lookup(name) {
                         if matches!(spec.lowering, builtins::LoweringClass::AtomicIrRequired
                             | builtins::LoweringClass::AtomicCapabilityQuery
