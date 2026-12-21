@@ -5678,7 +5678,7 @@ fn shared_hosted_termination_builtins() {
         let items = check(source).unwrap();
         let CheckedItem::Function(fun) = &items[0] else { panic!("function"); };
         let CheckedStmt::Block(stmts) = &fun.body else { panic!("body"); };
-        let CheckedStmt::Expr(expr) = &stmts[0] else { panic!("expression"); };
+        let CheckedStmt::Expr(Some(expr)) = &stmts[0] else { panic!("expression"); };
         assert_eq!(expr.ty, CType::Void);
         let CheckedExprKind::Call(callee, args) = &expr.kind else { panic!("call"); };
         assert!(matches!(&callee.kind, CheckedExprKind::Name(name) if name == symbol));
