@@ -1,5 +1,7 @@
 //! Parser entry points; downstream crates depend on the AST, not LALRPOP.
 pub mod ast;
+pub mod ast_dump;
+pub mod tree_text;
 pub mod char_literal;
 pub mod diag;
 pub mod diagnostic_excerpt;
