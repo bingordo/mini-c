@@ -5406,15 +5406,18 @@ fn aggregate_alignment_uses_shared_tag_and_typename_layout() {
         ("struct", "char c; int x;", 8, 8),
         ("struct", "char c; char d;", 8, 8),
         ("union", "char c; int x;", 8, 8),
+        ("struct", "int x;", 16, 16),
+        ("struct", "char c; int x;", 32, 32),
+        ("union", "char c; int x;", 64, 64),
     ] {
         let source = format!("typedef {kind} R {{ {members} }} __attribute__((aligned({requested}))) R_t; typedef char a[(_Alignof(R_t)=={requested})?1:-1]; typedef char b[(sizeof(R_t)=={size})?1:-1]; typedef char c[(sizeof(R_t[3])==3*{size})?1:-1];");
         check(&source).unwrap();
     }
     check("struct R { char c; } __attribute__((aligned(8))); struct Outer { char c; struct R r; char d; }; typedef char a[(_Alignof(struct Outer)==8)?1:-1]; typedef char b[(sizeof(struct Outer)==24)?1:-1];").unwrap();
+    check("struct R { char c; } __attribute__((aligned(32))); struct Outer { char c; struct R r; char d; }; typedef char a[(_Alignof(struct Outer)==32)?1:-1]; typedef char b[(sizeof(struct Outer)==96)?1:-1];").unwrap();
     for invalid in [
         "struct R { int x; } __attribute__((aligned(3)));",
         "union R { long x; } __attribute__((aligned(0)));",
-        "struct R { int x; } __attribute__((aligned(16)));",
     ] {
         assert!(check(invalid).is_err(), "unsupported alignment accepted: {invalid}");
     }

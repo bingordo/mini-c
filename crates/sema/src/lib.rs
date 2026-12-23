@@ -3339,10 +3339,9 @@ impl Checker {
         for alignment in alignments {
             minimum = minimum.max(self.requested_alignment(alignment, span)?);
         }
-        if minimum > natural && minimum > 8 {
-            return Err(type_error(span,
-                "over-aligned aggregate requires backend layout support"));
-        }
+        // A checked type describes the C object even if a particular
+        // backend cannot yet allocate or pass it. Storage and ABI admission
+        // must enforce their own alignment capabilities.
         match &mut complete {
             CType::Struct { identity: id, size, align, .. } |
             CType::Union { identity: id, size, align, .. } => {
