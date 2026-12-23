@@ -1,0 +1,14 @@
+[package]
+name = "rcc_lexer"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/noname0310/rcc"
+publish = false
+description = "Pinned rcc preprocessing-token lexer with GNU dollar identifiers"
+
+[dependencies]
+rcc_span = { git = "https://github.com/noname0310/rcc.git", rev = "aa7ba4115a986cd533965ae297de6490315c35cb" }
+rcc_errors = { git = "https://github.com/noname0310/rcc.git", rev = "aa7ba4115a986cd533965ae297de6490315c35cb" }
+rcc_session = { git = "https://github.com/noname0310/rcc.git", rev = "aa7ba4115a986cd533965ae297de6490315c35cb" }

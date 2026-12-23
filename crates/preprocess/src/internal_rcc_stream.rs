@@ -361,6 +361,23 @@ mod tests {
     }
 
     #[test]
+    fn dollar_identifiers_remain_single_preprocessing_tokens() {
+        let dir = directory();
+        let root = dir.join("dollar.c");
+        std::fs::write(&root,
+            "#define V a$b\n#define CAT(a,b) a ## b\nint V; int CAT(c,$d); int $e;\n")
+            .unwrap();
+        let tokens = start(&root, &[OsString::from("-E"), OsString::from("-nostdinc")])
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(
+            tokens.iter().map(|t| t.spelling.as_ref()).collect::<Vec<_>>(),
+            ["int", "a$b", ";", "int", "c$d", ";", "int", "$e", ";"]
+        );
+        assert!(tokens[1].expansion.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn late_error_fails_even_after_valid_tokens_were_delivered() {
         let dir = directory();
         let root = dir.join("late.c");

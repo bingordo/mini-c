@@ -450,8 +450,8 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
 
 fn c_identifier(name: &str) -> bool {
     let mut chars = name.chars();
-    chars.next().is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic()) &&
-        chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+    chars.next().is_some_and(|ch| matches!(ch, '_' | '$') || ch.is_ascii_alphabetic()) &&
+        chars.all(|ch| matches!(ch, '_' | '$') || ch.is_ascii_alphanumeric())
 }
 
 #[cfg(test)]
