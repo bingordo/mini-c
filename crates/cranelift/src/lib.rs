@@ -4474,6 +4474,10 @@ int main(void) { return g(); }
         let object = compile_source(concat!(
             "struct Bits {unsigned x:4,y:4;}; ",
             "int bit_update(volatile struct Bits *p){return ++p->x;} ",
+            "struct Lead {char c; unsigned x:4,y:4;}; ",
+            "struct Trail {unsigned x:4,y:4; char c;}; ",
+            "int lead_update(volatile struct Lead *p){return ++p->x;} ",
+            "int trail_update(volatile struct Trail *p){return ++p->x;} ",
             "void read_twice(volatile int *p){(void)*p; (void)*p;} ",
             "void write_twice(volatile int *p){*p=1; *p=2;} ",
             "int update(volatile int *p){int old=(*p)++; *p+=3; return old;} ",
@@ -4494,7 +4498,23 @@ int main(void) { return g(); }
                 && !line.contains("rsp") && !line.contains("rbp")).count();
             assert_eq!(accesses, 2, "{name}: {asm}");
         }
+        for name in ["lead_update", "trail_update"] {
+            let output = Command::new("objdump").args(["-d", "-M", "intel"])
+                .arg(format!("--disassemble={name}")).arg(&path).output().unwrap();
+            assert!(output.status.success());
+            let asm = String::from_utf8_lossy(&output.stdout);
+            let accesses: Vec<_> = asm.lines().filter(|line| line.contains(" PTR [")
+                && !line.contains("rsp") && !line.contains("rbp")).collect();
+            assert_eq!(accesses.len(), 2, "{name}: {asm}");
+            assert!(accesses.iter().all(|line| line.contains("BYTE PTR [")
+                || line.contains("WORD PTR [") && !line.contains("DWORD PTR [")
+                    && !line.contains("QWORD PTR [")), "{name}: {asm}");
+        }
         fs::write(dir.join("check.c"), r#"
+struct Lead {char c; unsigned x:4,y:4;};
+struct Trail {unsigned x:4,y:4; char c;};
+extern int lead_update(volatile struct Lead *);
+extern int trail_update(volatile struct Trail *);
 struct Bits {unsigned x:4,y:4;};
 extern int bit_update(volatile struct Bits *);
 extern void read_twice(volatile int *);
@@ -4504,6 +4524,10 @@ extern int array_update(void);
 extern int array_init(void);
 extern int array_dense(void);
 int main(void) {
+    volatile struct Lead lead = {91,7,11};
+    volatile struct Trail trail = {7,11,92};
+    if (lead_update(&lead) != 8 || lead.x != 8 || lead.y != 11 || lead.c != 91) return 3;
+    if (trail_update(&trail) != 8 || trail.x != 8 || trail.y != 11 || trail.c != 92) return 4;
     volatile struct Bits bits = {7,11};
     if (bit_update(&bits) != 8 || bits.x != 8 || bits.y != 11) return 2;
     volatile int x = 9;
