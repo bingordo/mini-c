@@ -220,11 +220,11 @@ impl<'a> Scanner<'a> {
                 }
             }
             let start = offset;
-            let kind = if ch.is_ascii_alphabetic() || ch == '_' {
+            let kind = if ch.is_ascii_alphabetic() || matches!(ch, '_' | '$') {
                 offset += 1;
                 while offset < source.len()
                     && (source.as_bytes()[offset].is_ascii_alphanumeric()
-                        // GNU C permits '$' inside identifiers; preserve mrustc hash suffixes.
+                        // GNU C permits '$' in identifiers, including mrustc hash suffixes.
                         || matches!(source.as_bytes()[offset], b'_' | b'$'))
                 {
                     offset += 1;
@@ -437,6 +437,15 @@ mod tests {
         scopes.declare("type$abcd", crate::scopes::Binding::Typedef);
         assert_eq!(scan_with_scopes("type$abcd x;", Some(&scopes)).unwrap()[0].kind,
             TokenKind::TypedefName);
+    }
+    #[test]
+    fn gnu_dollar_identifier_start_is_not_split() {
+        let tokens = scan("int $a; int $; $a = $;").unwrap();
+        assert_eq!(
+            tokens.iter().map(|t| t.text).collect::<Vec<_>>(),
+            ["int", "$a", ";", "int", "$", ";", "$a", "=", "$", ";"]
+        );
+        assert_eq!(tokens[1].span, Span { lo: 4, hi: 6 });
     }
     #[test]
     fn invalid_utf8_character_span() {

@@ -18,6 +18,7 @@ fn tokens(source: &str) -> Vec<String> {
 enum ReferenceMode {
     StrictC99,
     CommandLineRedefinition,
+    Gnu99,
 }
 
 fn compare(fixture: &str, flags: &[&str]) {
@@ -42,21 +43,23 @@ fn compare_mode(fixture: &str, flags: &[&str], mode: ReferenceMode) {
         .chain(std::iter::once(OsString::from(
             format!("-I{}", dir.join("inc folder").display()))))
         .chain(flags.iter().map(OsString::from)).collect();
-    // Reference compilers must be asked to preprocess ISO C99, not their
-    // default GNU dialects. The internal engine intentionally does not accept
-    // external-compiler flags, so only the references receive these switches.
+    // Keep ISO C99 fixtures strict. Explicit GNU compatibility fixtures use
+    // GNU99 instead. Only the reference compilers receive dialect switches.
     let mut reference_args = args.clone();
-    reference_args.push(OsString::from("-std=c99"));
+    reference_args.push(OsString::from(match mode {
+        ReferenceMode::Gnu99 => "-std=gnu99",
+        _ => "-std=c99",
+    }));
     // Both GCC and Clang diagnose consecutive non-identical -DNAME
     // definitions under -pedantic-errors, even though they still produce
     // a final expanded token stream. That deliberately non-normative
     // driver-compatibility fixture uses -pedantic (warnings only), while
     // every ISO C99 source conformance fixture stays fail-on-diagnostics.
-    let strictness = match mode {
-        ReferenceMode::StrictC99 => "-pedantic-errors",
-        ReferenceMode::CommandLineRedefinition => "-pedantic",
-    };
-    reference_args.push(OsString::from(strictness));
+    match mode {
+        ReferenceMode::StrictC99 => reference_args.push(OsString::from("-pedantic-errors")),
+        ReferenceMode::CommandLineRedefinition => reference_args.push(OsString::from("-pedantic")),
+        ReferenceMode::Gnu99 => {},
+    }
     let external = file(Path::new(&path), &Config {
         executable: OsString::from("cc"), args: reference_args.clone(),
     });
@@ -623,4 +626,18 @@ fn x86_lp64_float_predefines_do_not_leak_to_other_targets() {
                     "x86-only {name} leaked into {target}");
         }
     }
+}
+
+#[test]
+fn gnu_dollar_identifiers_match_gcc_and_clang() {
+    compare_mode(r#"
+#define a$b 17
+#define $fn(x) x
+#define CAT(a,b) a ## b
+#define STR(x) #x
+int a$1 = a$b;
+int $ = $fn(23);
+int CAT(p,$b) = CLI$VALUE;
+char *s = STR(a$b);
+"#, &["-DCLI$VALUE=31"], ReferenceMode::Gnu99);
 }
