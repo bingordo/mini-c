@@ -5740,3 +5740,21 @@ fn shared_hosted_termination_builtins() {
     reject("void f(void){__builtin_exit((void*)0);}", "incompatible");
     check("int exit(int); int f(void){return exit(7);}").unwrap();
 }
+
+#[test]
+fn builtin_unreachable_contract() {
+    for source in [
+        "void f(void){__builtin_unreachable();}",
+        "int f(int x){ if (x) return x; __builtin_unreachable(); }",
+    ] {
+        let items = check(source).unwrap();
+        let CheckedItem::Function(fun) = &items[0] else { panic!("function"); };
+        let CheckedStmt::Block(stmts) = &fun.body else { panic!("body"); };
+        let stmt = if stmts.len() == 1 { &stmts[0] } else { &stmts[1] };
+        let CheckedStmt::Expr(Some(expr)) = stmt else { panic!("expression"); };
+        assert_eq!(expr.ty, CType::Void);
+        assert!(matches!(expr.kind, CheckedExprKind::BuiltinUnreachable));
+    }
+    reject("void f(void){__builtin_unreachable(1);}", "expects exactly 0 arguments");
+    reject("int f(void){return __builtin_unreachable();}", "incompatible");
+}

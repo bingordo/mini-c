@@ -39,6 +39,7 @@ pub enum BuiltinId {
     AtomicThreadFence,
     AtomicSignalFence,
     AtomicIsLockFree,
+    Unreachable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +57,8 @@ pub enum LoweringClass {
     VarArgsIrRequired,
     /// Checked native capability query, not a memory operation.
     AtomicCapabilityQuery,
+    /// Noreturn/unreachable control-flow terminator requiring explicit lowering.
+    NoReturnIrRequired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +85,7 @@ const fn atomic(id: BuiltinId, name: &'static str, count: usize, order: usize,
 
 /// Fixed scalar-value spellings and signatures. By-address GNU spellings
 /// share the same canonical operation IDs in ADDRESS_REGISTRY below.
-pub const REGISTRY: [BuiltinSpec; 40] = [
+pub const REGISTRY: [BuiltinSpec; 41] = [
     BuiltinSpec {
         id: BuiltinId::Ctz32, name: "__builtin_ctz", argument_count: 1,
         memory_order_argument: None, failure_order_argument: None,
@@ -165,6 +168,11 @@ pub const REGISTRY: [BuiltinSpec; 40] = [
         memory_order_argument: None, failure_order_argument: None,
         weak_argument: None, lowering: LoweringClass::VarArgsIrRequired,
     },
+    BuiltinSpec {
+        id: BuiltinId::Unreachable, name: "__builtin_unreachable", argument_count: 0,
+        memory_order_argument: None, failure_order_argument: None,
+        weak_argument: None, lowering: LoweringClass::NoReturnIrRequired,
+    },
     atomic(BuiltinId::AtomicLoadN, "__atomic_load_n", 2, 1, None, None),
     atomic(BuiltinId::AtomicStoreN, "__atomic_store_n", 3, 2, None, None),
     atomic(BuiltinId::AtomicExchangeN, "__atomic_exchange_n", 3, 2, None, None),
@@ -191,7 +199,7 @@ pub const REGISTRY: [BuiltinSpec; 40] = [
 pub fn valid_atomic_orders(id: BuiltinId, success: u8, failure: Option<u8>) -> bool {
     if success > 5 { return false; }
     match id {
-        BuiltinId::Ctz32 | BuiltinId::ByteSwap(_) | BuiltinId::BitCount(..) | BuiltinId::BitManip(..) | BuiltinId::Nan(_) | BuiltinId::IsNan | BuiltinId::IsInfSign | BuiltinId::BuiltinVaStart | BuiltinId::BuiltinVaEnd | BuiltinId::AtomicIsLockFree => false,
+        BuiltinId::Ctz32 | BuiltinId::ByteSwap(_) | BuiltinId::BitCount(..) | BuiltinId::BitManip(..) | BuiltinId::Nan(_) | BuiltinId::IsNan | BuiltinId::IsInfSign | BuiltinId::BuiltinVaStart | BuiltinId::BuiltinVaEnd | BuiltinId::Unreachable | BuiltinId::AtomicIsLockFree => false,
         BuiltinId::AtomicLoadN => failure.is_none() && matches!(success, 0|1|2|5),
         BuiltinId::AtomicStoreN => failure.is_none() && matches!(success, 0|3|5),
         BuiltinId::AtomicCompareExchangeN => {
@@ -276,7 +284,7 @@ mod tests {
         for spec in REGISTRY.into_iter().chain(ADDRESS_REGISTRY) {
             assert!(names.insert(spec.name), "duplicate builtin {}", spec.name);
             assert_eq!(lookup(spec.name), Some(&spec));
-            assert!(spec.argument_count > 0);
+            assert!(spec.argument_count > 0 || spec.id == BuiltinId::Unreachable);
             for index in [spec.memory_order_argument, spec.failure_order_argument,
                 spec.weak_argument].into_iter().flatten()
             {
@@ -316,6 +324,10 @@ mod tests {
                 assert_eq!(spec.argument_count,1);
                 assert_eq!(spec.memory_order_argument,None);
                 assert_eq!(spec.lowering,LoweringClass::VarArgsIrRequired);
+            } else if spec.id==BuiltinId::Unreachable {
+                assert_eq!(spec.argument_count,0);
+                assert_eq!(spec.memory_order_argument,None);
+                assert_eq!(spec.lowering,LoweringClass::NoReturnIrRequired);
             } else if spec.id==BuiltinId::AtomicIsLockFree {
                 assert_eq!(spec.argument_count,1);
                 assert_eq!(spec.memory_order_argument,None);

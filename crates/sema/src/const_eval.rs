@@ -330,6 +330,7 @@ pub fn evaluate(expr: &CheckedExpr, target: Target) -> Result<i128, &'static str
         CheckedExprKind::CompoundAssign(..) | CheckedExprKind::Update { .. } |
         CheckedExprKind::Call(..) | CheckedExprKind::BuiltinCtz(_) | CheckedExprKind::BuiltinBitManip(..) | CheckedExprKind::BuiltinIsNan(_) | CheckedExprKind::BuiltinIsInfSign(_) |
         CheckedExprKind::BuiltinVaStart(_) | CheckedExprKind::BuiltinVaArg { .. } | CheckedExprKind::BuiltinVaEnd(_) |
+        CheckedExprKind::BuiltinUnreachable |
         CheckedExprKind::BuiltinAtomic(_) =>
             Err("not an integer constant expression"),
     }

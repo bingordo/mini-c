@@ -2420,6 +2420,12 @@ impl Lower<'_> {
             CheckedExprKind::BuiltinVaStart(_) | CheckedExprKind::BuiltinVaArg { .. }
             | CheckedExprKind::BuiltinVaEnd(_) => Err(
                 "GNU variadic builtin requires explicit native variadic-frame lowering; Cranelift cannot emit an ordinary call or memory access".into()),
+            CheckedExprKind::BuiltinUnreachable => {
+                b.ins().trap(ir::TrapCode::unwrap_user(1));
+                let dead = b.create_block();
+                b.switch_to_block(dead);
+                Ok(b.ins().iconst(types::I32, 0))
+            }
             CheckedExprKind::BuiltinBitManip(kind,bits,operands) => {
                 use mini_c_sema::builtins::BitManipKind as B;
                 let ty=match bits {32=>types::I32,64=>types::I64,
@@ -3324,7 +3330,13 @@ impl Lower<'_> {
                 "GNU basic asm is preserved by the parser but unsupported by the Cranelift backend; use the native ASM2 path once implemented".into()
             ),
             CheckedStmt::Expr(expr) => {
-                if let Some(expr) = expr { self.expression(b, expr)?; }
+                if let Some(expr) = expr {
+                    if matches!(expr.kind, CheckedExprKind::BuiltinUnreachable) {
+                        b.ins().trap(ir::TrapCode::unwrap_user(1));
+                        return Ok(false);
+                    }
+                    self.expression(b, expr)?;
+                }
                 Ok(true)
             }
             CheckedStmt::MustTailReturn(_) => Err(
@@ -4643,5 +4655,18 @@ fn static_compound_pointer_arithmetic_materializes_backing_objects() {
         "int *p[2]={(int[]){1,2}+1,(int[]){3,4}+1}; int main(void){return *p[0]!=2||*p[1]!=4;}",
     ] {
         compile_source(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn builtin_unreachable_lowers_to_trap() {
+    for source in [
+        "void f(void){__builtin_unreachable();}",
+        "int f(int x){ if (x) return x; __builtin_unreachable(); }",
+        "int g(int x){ return x ? x : (__builtin_unreachable(), 0); }",
+    ] {
+        let object = compile_source(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(&object[..4], b"\x7fELF");
     }
 }

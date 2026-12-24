@@ -124,6 +124,8 @@ pub enum CheckedExprKind {
     BuiltinVaArg { list: Box<CheckedExpr> },
     /// GNU `__builtin_va_end(list)` for an rvalue pointer to `__va_list_tag`.
     BuiltinVaEnd(Box<CheckedExpr>),
+    /// GNU `__builtin_unreachable()`: void, noreturn control-flow terminator.
+    BuiltinUnreachable,
     /// Typed GNU atomic builtin. The operands are evaluated once, and the
     /// memory order/weak flag are checked source constants, not runtime
     /// arguments. Native TypeId lowering must be explicit; Cranelift rejects
@@ -368,6 +370,7 @@ impl CheckedExpr {
             K::BitFieldMember(inner,..) => inner.contains_memory_qualifier(has),
             K::BuiltinAtomic(checked) => checked.operands.iter()
                 .any(|e|e.contains_memory_qualifier(has)),
+            K::BuiltinUnreachable => false,
             K::BuiltinBitManip(_,_,operands) => operands.iter()
                 .any(|e|e.contains_memory_qualifier(has)),
             K::Binary(_,a,b) | K::Comma(a,b) | K::Assign(a,b) =>
@@ -4760,7 +4763,8 @@ impl Checker {
                             | builtins::LoweringClass::AtomicCapabilityQuery
                             | builtins::LoweringClass::FloatNan
                             | builtins::LoweringClass::FloatClassify
-                            | builtins::LoweringClass::VarArgsIrRequired)
+                            | builtins::LoweringClass::VarArgsIrRequired
+                            | builtins::LoweringClass::NoReturnIrRequired)
                             || self.lookup(name).is_none()
                         {
                             if args.len() != spec.argument_count {
@@ -4874,6 +4878,10 @@ impl Checker {
                                         "__builtin_va_end")?;
                                     return Ok(CheckedExpr::value(CType::Void,
                                         CheckedExprKind::BuiltinVaEnd(Box::new(list))));
+                                }
+                                builtins::BuiltinId::Unreachable => {
+                                    return Ok(CheckedExpr::value(CType::Void,
+                                        CheckedExprKind::BuiltinUnreachable));
                                 }
                                 builtins::BuiltinId::BitManip(kind,bits) => {
                                     let rank=[IntRank::Int,IntRank::Long,IntRank::LongLong]
