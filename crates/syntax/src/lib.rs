@@ -7,6 +7,7 @@ pub mod expr_lexer;
 pub mod floating_literal;
 pub mod lexer;
 pub mod integer_literal;
+pub mod pack;
 pub mod parser;
 pub mod provenance;
 pub mod scopes;

@@ -52,6 +52,7 @@ fn check_with_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&WarningPo
     let mut parser = Parser::new_with_spans(&source).with_gnu_extensions(mode);
     let mut checker = Checker::new(Target::default()).expect("valid default target");
     checker.set_warning_policy(source_warnings.producer_policy(warnings));
+    checker.set_pack_policy(mini_c_syntax::pack::SourcePackPolicy::from_preprocessed(&source));
     let mut warning_failed = false;
     loop {
         // The checker only retains symbol/type state, not completed function ASTs.
@@ -113,6 +114,7 @@ fn check_recovering_mode(path:&str,cpp:Option<&preprocess::Config>,max_errors:us
     let map = cpp.map(|_| SourceMap::from_preprocessed(&source, path));
     let mut parser = Parser::new_with_spans(&source).with_gnu_extensions(mode);
     let mut checker = Checker::new(Target::default()).expect("valid default target");
+    checker.set_pack_policy(mini_c_syntax::pack::SourcePackPolicy::from_preprocessed(&source));
     let errors = mini_c_sema::diagnose_stream_recovering(
         &mut parser, &mut checker, max_errors,
     );
