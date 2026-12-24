@@ -141,6 +141,12 @@ fn is_aggregate(ty: &CType) -> bool {
 /// Large objects and unaligned fields must use the MEMORY class.
 fn aggregate_class(ty: &CType) -> Result<sysv_aggregate::AggregateAbi> {
     check_aggregate_access(ty)?;
+    // StructArgument records a byte count, not an explicit stack alignment.
+    // Until the stack argument path can transport alignment above eight
+    // bytes, do not silently use an under-aligned ABI slot.
+    if ty.align_bytes(Target::default()).is_some_and(|align| align > 8) {
+        return Err("unsupported SysV aggregate-by-value ABI: over-aligned stack transport".into());
+    }
     sysv_aggregate::classify_aggregate(ty)
 }
 
@@ -1476,18 +1482,16 @@ struct Lower<'a> {
 }
 
 impl Lower<'_> {
-    /// Current x86-64 LP64 object model: use explicit storage for all local
-    /// objects so that aliases through &x, p[i], and *p stay coherent.
-    fn alignment(ty: &CType) -> u8 {
-        match ty.unqualified() {
-            CType::Struct { align, .. } | CType::Union { align, .. } =>
-                u8::try_from(align.trailing_zeros()).unwrap_or(3),
-            CType::Array(element, _) | CType::VariableArray(element, _) => Self::alignment(element),
-            CType::Integer { rank: IntRank::Bool | IntRank::Char, .. } => 0,
-            CType::Integer { rank: IntRank::Short, .. } => 1,
-            CType::Integer { rank: IntRank::Int, .. } => 2,
-            _ => 3,
+    /// Stack slots use the checker's exact ABI alignment. The x86-64 stack
+    /// frame is guaranteed 16-byte alignment; larger alignments need explicit
+    /// realignment support rather than an unproven slot alignment.
+    fn stack_alignment(ty: &CType) -> Result<u8> {
+        let align = ty.align_bytes(Target::default())
+            .ok_or("stack object requires complete alignment")?;
+        if !align.is_power_of_two() || align > 16 {
+            return Err("over-aligned automatic storage requires stack realignment".into());
         }
+        Ok(align.trailing_zeros() as u8)
     }
 
     /// Allocate a stack slot and bind the source name without emitting an
@@ -1499,7 +1503,7 @@ impl Lower<'_> {
             .ok_or_else(|| format!("M2.5 cannot allocate incomplete or non-object type {ty:?}"))?;
         let size = u32::try_from(size).map_err(|_| "M2.5 stack object exceeds 4GiB")?;
         let slot = b.create_sized_stack_slot(ir::StackSlotData::new(
-            ir::StackSlotKind::ExplicitSlot, size, Self::alignment(ty),
+            ir::StackSlotKind::ExplicitSlot, size, Self::stack_alignment(ty)?,
         ));
         self.scopes.last_mut().expect("scope exists").insert(name.to_owned(), Local { slot });
         Ok(())
@@ -1616,7 +1620,7 @@ impl Lower<'_> {
         let rounded = stack_aggregate_size(ty)?;
         if actual == u64::from(rounded) { return Ok(source); }
         let slot = b.create_sized_stack_slot(ir::StackSlotData::new(
-            ir::StackSlotKind::ExplicitSlot, rounded, Self::alignment(ty).max(3),
+            ir::StackSlotKind::ExplicitSlot, rounded, Self::stack_alignment(ty)?.max(3),
         ));
         let address = b.ins().stack_addr(types::I64, slot, 0);
         self.copy_bytes(b, address, source, actual)?;
@@ -2122,7 +2126,7 @@ impl Lower<'_> {
                 let size = u32::try_from(size)
                     .map_err(|_| "compound literal stack object exceeds 4GiB")?;
                 let slot = b.create_sized_stack_slot(ir::StackSlotData::new(
-                    ir::StackSlotKind::ExplicitSlot, size, Self::alignment(&expr.ty),
+                    ir::StackSlotKind::ExplicitSlot, size, Self::stack_alignment(&expr.ty)?,
                 ));
                 let address = b.ins().stack_addr(types::I64, slot, 0);
                 self.initialize_object(b, address, &expr.ty, initializer)?;
@@ -2871,7 +2875,7 @@ impl Lower<'_> {
                         .ok_or("incomplete SysV MEMORY return aggregate")?)
                         .map_err(|_| "oversized SysV MEMORY call result")?;
                     let slot = b.create_sized_stack_slot(ir::StackSlotData::new(
-                        ir::StackSlotKind::ExplicitSlot, size, Self::alignment(result_ty),
+                        ir::StackSlotKind::ExplicitSlot, size, Self::stack_alignment(result_ty)?,
                     ));
                     Some(b.ins().stack_addr(types::I64, slot, 0))
                 } else { None };
@@ -2986,7 +2990,7 @@ impl Lower<'_> {
                         .ok_or("incomplete aggregate call result")?)
                         .map_err(|_| "aggregate call result too large")?;
                     let slot = b.create_sized_stack_slot(ir::StackSlotData::new(
-                        ir::StackSlotKind::ExplicitSlot, size, Self::alignment(result_ty),
+                        ir::StackSlotKind::ExplicitSlot, size, Self::stack_alignment(result_ty)?,
                     ));
                     let address = b.ins().stack_addr(types::I64, slot, 0);
                     Self::store_aggregate_registers(b, address, result_ty, &results)?;
@@ -3480,6 +3484,30 @@ impl Lower<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gnu_overaligned_static_objects_preserve_elf_alignment() {
+        use object::{Object, ObjectSection, ObjectSymbol};
+        let source = "struct S { int x; } __attribute__((aligned(32))); struct S a = { 7 }; union U { int x; char c; } __attribute__((aligned(64))); union U b;";
+        let bytes = compile_source(source).unwrap();
+        let elf = object::File::parse(bytes.as_slice()).unwrap();
+        for (name, alignment) in [("a", 32u64), ("b", 64u64)] {
+            let symbol = elf.symbols().find(|s| s.name().ok() == Some(name)).unwrap();
+            let section = elf.section_by_index(symbol.section_index().unwrap()).unwrap();
+            assert_eq!(symbol.size(), alignment);
+            assert!(section.align() >= alignment);
+            assert_eq!(symbol.address() % alignment, 0);
+        }
+    }
+
+    #[test]
+    fn gnu_overaligned_stack_and_abi_fail_closed() {
+        let prefix = "struct S { int x; } __attribute__((aligned(32))); ";
+        let local = format!("{prefix}int f(void) {{ struct S s = {{7}}; return s.x; }}");
+        assert!(compile_source(&local).unwrap_err().contains("stack realignment"));
+        let by_value = format!("{prefix}int f(struct S s) {{ return s.x; }}");
+        assert!(compile_source(&by_value).unwrap_err().contains("over-aligned stack transport"));
+    }
 
     #[test]
     fn native_goto_compiles_direct_forward_backward_and_label_chains() {
