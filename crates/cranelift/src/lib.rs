@@ -1748,6 +1748,39 @@ impl Lower<'_> {
         &mut self, b: &mut FunctionBuilder<'_>, address: Value,
         ty: &CType, initializer: &CheckedExpr,
     ) -> Result<()> {
+        if is_aggregate(ty) && has_volatile_storage(ty) {
+            if let CType::Struct { members, .. } = ty.unqualified() {
+                if members.iter().all(|m| m.bit_field.is_none() && scalar_type(&m.ty).is_ok()) {
+                    let mut entries = std::collections::BTreeMap::new();
+                    match &initializer.kind {
+                        CheckedExprKind::Initializer(values) => {
+                            entries.extend(values.iter().enumerate());
+                        }
+                        CheckedExprKind::SparseInitializer(values) => {
+                            entries.extend(values.iter().map(|(index, value)| (*index, value)));
+                        }
+                        _ => return Err("volatile aggregate memory accesses are unsupported".into()),
+                    }
+                    for (index, member) in members.iter().enumerate() {
+                        let machine_ty = scalar_type(&member.ty)?;
+                        let value = if let Some(value) = entries.get(&index) {
+                            self.expression(b, value)?
+                        } else if machine_ty == types::F32 {
+                            b.ins().f32const(ir::immediates::Ieee32::with_bits(0))
+                        } else if machine_ty == types::F64 {
+                            b.ins().f64const(ir::immediates::Ieee64::with_bits(0))
+                        } else {
+                            b.ins().iconst(machine_ty, 0)
+                        };
+                        let offset = i64::try_from(member.offset).map_err(|_| "oversized member offset")?;
+                        let addr = b.ins().iadd_imm_s(address, offset);
+                        let flags = ir::MemFlagsData::new().with_volatile(ty.is_volatile() || member.ty.is_volatile());
+                        b.ins().store(flags, value, addr, 0);
+                    }
+                    return Ok(());
+                }
+            }
+        }
         check_aggregate_access(ty)?;
         if matches!(ty.unqualified(), CType::Array(..) | CType::VariableArray(..))
             && has_volatile_storage(ty) && !volatile_array_element(ty)
@@ -4407,6 +4440,8 @@ int main(void) { return g(); }
             "struct S {int a[2];}; volatile struct S s; int f(void){s.a[0]=2; return s.a[0];}",
             "struct S {int x;}; int f(volatile struct S *p){return p->x++;}",
             "struct S {volatile int *p;}; int f(void){int x=2; struct S s={&x}; return *s.p;}",
+            "struct S {volatile int x; double y;}; int f(void){struct S s={1}; return s.x+s.y;}",
+            "struct S {int x; float y;}; int f(void){volatile struct S s={.y=2}; return s.x+s.y;}",
         ] {
             let elf = compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
             assert_eq!(&elf[..4], b"\x7fELF");
@@ -4414,7 +4449,6 @@ int main(void) { return g(); }
         for source in [
             "struct S {int x;}; volatile struct S s; void f(void){(void)s;}",
             "struct S {int x;}; volatile struct S s; void f(void){struct S t={1}; s=t;}",
-            "struct S {volatile int x;}; void f(void){struct S s={1};}",
             "struct S {volatile int x;}; int f(struct S s){return s.x;}",
         ] {
             let err = compile_source(source).expect_err("volatile aggregate remains unsupported");
@@ -4483,7 +4517,8 @@ int main(void) { return g(); }
             "int update(volatile int *p){int old=(*p)++; *p+=3; return old;} ",
             "volatile int a[2]; int array_update(void){a[1]=6; return ++a[1];} ",
             "int array_init(void){volatile int a[8]={[3]=9}; return a[0]+a[3]+a[7];} ",
-            "int array_dense(void){volatile int a[2][3]={{1,2},{3}}; return a[0][1]+a[1][0]+a[1][2];}"
+            "int array_dense(void){volatile int a[2][3]={{1,2},{3}}; return a[0][1]+a[1][0]+a[1][2];} ",
+            "int record_init(void){struct R {volatile int x; double y; int z;}; struct R r={.z=7,.x=2}; return r.x+r.y+r.z;}"
         )).unwrap();
         let path = dir.join("volatile.o");
         fs::write(&path, object).unwrap();
@@ -4523,6 +4558,7 @@ extern int update(volatile int *);
 extern int array_update(void);
 extern int array_init(void);
 extern int array_dense(void);
+extern int record_init(void);
 int main(void) {
     volatile struct Lead lead = {91,7,11};
     volatile struct Trail trail = {7,11,92};
@@ -4534,7 +4570,7 @@ int main(void) {
     read_twice(&x);
     write_twice(&x);
     if (x != 2 || update(&x) != 2 || x != 6) return 1;
-    return array_update() != 7 || array_init() != 9 || array_dense() != 5;
+    return array_update() != 7 || array_init() != 9 || array_dense() != 5 || record_init() != 9;
 }
 "#).unwrap();
         let link = Command::new("gcc").current_dir(&dir)
