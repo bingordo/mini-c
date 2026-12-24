@@ -2117,6 +2117,60 @@ fn tag_completion_rolls_back_after_failed_function() {
 }
 
 #[test]
+fn check_item_recovering_rolls_back_and_commits_tags_and_definitions() {
+    let mut checker = Checker::new(Target::default()).unwrap();
+
+    // Forward-declare an incomplete file-scope struct tag.
+    let fwd = Parser::new("struct Existing;").next_item().unwrap().unwrap();
+    checker.check_item_recovering(fwd).unwrap();
+    let existing_id = checker.tags.borrow()[0]["Existing"].identity;
+    assert!(checker.tags.borrow()[0]["Existing"].complete.is_none());
+    assert!(!checker.tag_definitions.borrow().contains_key(&existing_id));
+
+    // A failing declaration that completes `struct Existing` and introduces
+    // a new `struct NewTag` must roll both back cleanly.
+    let bad_decl = Parser::new(
+        "struct Existing { int x; } f(struct NewTag { int y; } p) { return missing; }"
+    ).next_item().unwrap().unwrap();
+    assert!(checker.check_item_recovering(bad_decl).is_err());
+    assert_eq!(checker.tags.borrow().len(), 1);
+    assert_eq!(checker.tags.borrow()[0]["Existing"].identity, existing_id);
+    assert!(checker.tags.borrow()[0]["Existing"].complete.is_none());
+    assert!(!checker.tags.borrow()[0].contains_key("NewTag"));
+    assert!(checker.tag_definitions.borrow().is_empty());
+
+    // A failing enum definition in a file-scope item must also roll back.
+    let bad_enum = Parser::new("enum E { A = 1, B = missing_const };")
+        .next_item().unwrap().unwrap();
+    assert!(checker.check_item_recovering(bad_enum).is_err());
+    assert!(!checker.tags.borrow()[0].contains_key("E"));
+    assert!(checker.tag_definitions.borrow().is_empty());
+
+    // A failing `check_item_diagnostics` must roll back tag mutations too.
+    let bad_diag = Parser::new(
+        "struct Existing { int x; } g(void) { struct Inner { int z; }; return missing; }"
+    ).next_item().unwrap().unwrap();
+    assert!(!checker.check_item_diagnostics(bad_diag, 4).is_empty());
+    assert_eq!(checker.tags.borrow().len(), 1);
+    assert!(checker.tags.borrow()[0]["Existing"].complete.is_none());
+    assert!(checker.tag_definitions.borrow().is_empty());
+
+    // A succeeding `check_item_recovering` commits the completion and new tag.
+    let good_decl = Parser::new("struct Existing { int x; };")
+        .next_item().unwrap().unwrap();
+    checker.check_item_recovering(good_decl).unwrap();
+    assert!(checker.tags.borrow()[0]["Existing"].complete.is_some());
+    assert!(checker.tag_definitions.borrow().contains_key(&existing_id));
+
+    let good_enum = Parser::new("enum E { A = 1, B = 2 };")
+        .next_item().unwrap().unwrap();
+    checker.check_item_recovering(good_enum).unwrap();
+    let enum_id = checker.tags.borrow()[0]["E"].identity;
+    assert!(checker.tags.borrow()[0]["E"].complete.is_some());
+    assert!(checker.tag_definitions.borrow().contains_key(&enum_id));
+}
+
+#[test]
 fn streaming_drops_local_tag_layouts() {
     let mut checker = Checker::new(Target::default()).unwrap();
     check_stream(&mut Parser::new("struct Global { int x; };"), &mut checker, |_| Ok(())).unwrap();
