@@ -837,7 +837,7 @@ impl Compiler {
         } else {
             ClLinkage::Import
         };
-        let id = self.module.declare_data(&name, linkage, true, thread_local)
+        let id = self.module.declare_data(decl.asm_label.as_deref().unwrap_or(&name), linkage, true, thread_local)
             .map_err(|e| format!("declaring global '{name}': {e}"))?;
         self.data.insert(name, KnownData {
             id, ty: decl.ty, linkage: decl.linkage, thread_local, initialized,

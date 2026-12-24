@@ -1822,9 +1822,14 @@ impl Checker {
             self.record_function_specifier(&decl.name, decl.is_inline, decl.storage, decl.span);
         }
         if let Some(label) = &decl.asm_label {
-            if kind != SymbolKind::Function || decl.storage == StorageClass::Static {
+            let extern_object = kind == SymbolKind::Object
+                && decl.storage == StorageClass::Extern
+                && decl.init.is_none();
+            if !(kind == SymbolKind::Function && decl.storage != StorageClass::Static)
+                && !extern_object
+            {
                 return Err(type_error(decl.span,
-                    "external asm linkage label requires an externally linked function"));
+                    "external asm linkage label requires an externally linked function or extern object declaration"));
             }
             let global = self.globals.get_mut(&decl.name).expect("declared global");
             if global.asm_label.as_ref().is_some_and(|prior| prior != label) {
@@ -2020,11 +2025,15 @@ impl Checker {
         let name_type = CType::Array(Box::new(
             CType::Integer {rank: IntRank::Char, unsigned: !self.target.char_is_signed }
                 .with_const()), Some(name_size));
-        self.locals.last_mut().expect("function scope").insert("__func__".into(), Symbol {
+        let func_name_symbol = Symbol {
             ty: name_type, kind: SymbolKind::Object, linkage: Linkage::None,
             defined: true, asm_label: Some(implicit_function_name_symbol(&func.name)),
             enum_value: None, is_register: false, is_thread_local: false, local_name: None, old_style_signature: None, non_inline_or_extern: false, inline_declaration: None,
-        });
+        };
+        let scope = self.locals.last_mut().expect("function scope");
+        scope.insert("__func__".into(), func_name_symbol.clone());
+        // GNU C defines __PRETTY_FUNCTION__ identically to __func__ in C.
+        scope.insert("__PRETTY_FUNCTION__".into(), func_name_symbol);
         for (parsed_param, param) in func.params.iter().zip(&params) {
             if let Err(err) = self.define_local(&param.name, param.ty.clone(),
                 SymbolKind::Object, Linkage::None,
