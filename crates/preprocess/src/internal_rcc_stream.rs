@@ -32,6 +32,7 @@ pub struct OwnedPpToken {
 enum Message {
     Tokens(Vec<OwnedPpToken>),
     Diagnostic(rcc_preprocess::DiagnosticPragmaEvent),
+    Pack(rcc_preprocess::PackPragmaEvent),
     Error(String),
     Complete,
 }
@@ -47,12 +48,18 @@ pub struct TokenStream {
     worker: Option<JoinHandle<()>>,
     finished: bool,
     diagnostic_events: Vec<rcc_preprocess::DiagnosticPragmaEvent>,
+    pack_events: Vec<rcc_preprocess::PackPragmaEvent>,
 }
 
 impl TokenStream {
     /// Take events preceding the most recently delivered token (or EOF).
     pub(crate) fn take_diagnostic_events(&mut self) -> Vec<rcc_preprocess::DiagnosticPragmaEvent> {
         std::mem::take(&mut self.diagnostic_events)
+    }
+
+    /// Take `#pragma pack` events preceding the most recently delivered token (or EOF).
+    pub(crate) fn take_pack_events(&mut self) -> Vec<rcc_preprocess::PackPragmaEvent> {
+        std::mem::take(&mut self.pack_events)
     }
 }
 
@@ -61,6 +68,7 @@ impl Iterator for TokenStream {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.diagnostic_events.clear();
+        self.pack_events.clear();
         loop {
             if let Some(token) = self.pending.pop_front() {
                 return Some(Ok(token));
@@ -79,6 +87,7 @@ impl Iterator for TokenStream {
             match message {
                 Message::Tokens(tokens) => self.pending = tokens.into(),
                 Message::Diagnostic(event) => self.diagnostic_events.push(event),
+                Message::Pack(event) => self.pack_events.push(event),
                 Message::Error(message) => {
                     self.finished = true;
                     self.receiver.take();
@@ -129,6 +138,7 @@ pub fn start(path: &Path, args: &[OsString]) -> Result<TokenStream, String> {
         worker: Some(worker),
         finished: false,
         diagnostic_events: Vec::new(),
+        pack_events: Vec::new(),
     })
 }
 
@@ -154,6 +164,7 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
     pp.enable_large_streaming_inputs();
     pp.enable_expansion_traces();
     pp.enable_diagnostic_events();
+    pp.enable_pack_events();
     let mut by_file: HashMap<u32, Arc<str>> = HashMap::new();
     let mut buffered = Vec::with_capacity(TOKENS_PER_BATCH);
     let mut output_error = None;
@@ -174,15 +185,28 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
         };
         let mut frame_cache = HashMap::new();
         let mut events = context.diagnostic_events().iter().peekable();
+        let mut pack_events = context.pack_events().iter().peekable();
         // Flush preceding tokens before each event; channel order is source order.
         let send_event = |buffered: &mut Vec<OwnedPpToken>, event: &rcc_preprocess::DiagnosticPragmaEvent| {
             (buffered.is_empty() || sender.send(Message::Tokens(std::mem::take(buffered))).is_ok())
                 && sender.send(Message::Diagnostic(event.clone())).is_ok()
         };
+        let send_pack = |buffered: &mut Vec<OwnedPpToken>, event: rcc_preprocess::PackPragmaEvent| {
+            (buffered.is_empty() || sender.send(Message::Tokens(std::mem::take(buffered))).is_ok())
+                && sender.send(Message::Pack(event)).is_ok()
+        };
         for (index, token) in chunk.into_iter().enumerate() {
             while events.peek().is_some_and(|(position, _)| *position == index) {
                 let (_, event) = events.next().expect("peeked event");
                 if !send_event(&mut buffered, event) {
+                    disconnected = true;
+                    context.request_cancel();
+                    return;
+                }
+            }
+            while pack_events.peek().is_some_and(|(position, _)| *position == index) {
+                let (_, event) = pack_events.next().expect("peeked pack event");
+                if !send_pack(&mut buffered, *event) {
                     disconnected = true;
                     context.request_cancel();
                     return;
@@ -230,6 +254,13 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
         if !disconnected && output_error.is_none() {
             for (_, event) in events {
                 if !send_event(&mut buffered, event) {
+                    disconnected = true;
+                    context.request_cancel();
+                    return;
+                }
+            }
+            for (_, event) in pack_events {
+                if !send_pack(&mut buffered, *event) {
                     disconnected = true;
                     context.request_cancel();
                     return;
@@ -405,7 +436,8 @@ mod tests {
             pending: VecDeque::new(),
             worker: None,
             finished: false,
-        diagnostic_events: Vec::new(),
+            diagnostic_events: Vec::new(),
+            pack_events: Vec::new(),
         };
         let error = stream.next().unwrap().unwrap_err();
         assert!(error.contains("before completion"), "{error}");

@@ -67,6 +67,17 @@ pub enum DiagnosticPragmaEvent {
     Error(String),
 }
 
+/// An active `#pragma pack` directive, in expanded token-stream order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackPragmaEvent {
+    /// Save the current pack alignment; optionally set a new cap.
+    Push(Option<u32>),
+    /// Restore the previously pushed pack alignment (or default).
+    Pop,
+    /// Set the current pack alignment cap (`None` resets to natural alignment).
+    Set(Option<u32>),
+}
+
 /// Stateful preprocessor. One per compilation unit.
 pub struct Preprocessor<'a> {
     /// Compilation session (source map, diagnostics, options).
@@ -137,6 +148,8 @@ pub struct Preprocessor<'a> {
     pub diagnostic_warning_stack: Vec<WarningConfig>,
     track_diagnostic_events: bool,
     diagnostic_events: Vec<(usize, DiagnosticPragmaEvent)>,
+    track_pack_events: bool,
+    pack_events: Vec<(usize, PackPragmaEvent)>,
     /// Expansion state for the `__COUNTER__` predefined extension.
     pub counter: Cell<u32>,
     /// Cumulative preprocessing token-visits, shared across nested macro
@@ -212,6 +225,8 @@ impl<'a> Preprocessor<'a> {
             diagnostic_warning_stack: Vec::new(),
             track_diagnostic_events: false,
             diagnostic_events: Vec::new(),
+            track_pack_events: false,
+            pack_events: Vec::new(),
             counter: Cell::new(0),
             expansion_steps: Cell::new(0),
             expansion_step_limit: 64_000_000,
@@ -373,6 +388,16 @@ impl<'a> Preprocessor<'a> {
     /// index equal to chunk length denotes events after its final token.
     pub fn diagnostic_events(&self) -> &[(usize, DiagnosticPragmaEvent)] {
         &self.diagnostic_events
+    }
+
+    /// Request `#pragma pack` events in subsequent context-sink callbacks.
+    pub fn enable_pack_events(&mut self) {
+        self.track_pack_events = true;
+    }
+
+    /// Pack pragma events before the indexed token in the current output chunk.
+    pub fn pack_events(&self) -> &[(usize, PackPragmaEvent)] {
+        &self.pack_events
     }
 
     /// Internal include-recursive variant. The same cumulative budget follows
@@ -750,10 +775,11 @@ impl<'a> Preprocessor<'a> {
             return;
         }
         *emitted_tokens += additional.len();
-        if !additional.is_empty() || !self.diagnostic_events.is_empty() {
+        if !additional.is_empty() || !self.diagnostic_events.is_empty() || !self.pack_events.is_empty() {
             sink(self, additional);
         }
         self.diagnostic_events.clear();
+        self.pack_events.clear();
     }
 
     /// Entry point for expanding a single pre-tokenised token into its
@@ -824,8 +850,12 @@ impl<'a> Preprocessor<'a> {
             match self.parse_pragma_operator(&tokens, i) {
                 Ok((body, span, next)) => {
                     let first_event = self.diagnostic_events.len();
+                    let first_pack_event = self.pack_events.len();
                     self.dispatch_pragma_operator_body(span, &body);
                     for (index, _) in &mut self.diagnostic_events[first_event..] {
+                        *index = out.len();
+                    }
+                    for (index, _) in &mut self.pack_events[first_pack_event..] {
                         *index = out.len();
                     }
                     i = next;
@@ -1626,7 +1656,7 @@ impl<'a> Preprocessor<'a> {
             Some("GCC") if is_gcc_diagnostic_candidate(tokens, src) => {
                 self.dispatch_gcc_diagnostic_pragma(span, tokens, src);
             }
-            Some("pack") if self.session.opts.gnu_pragma_pack => {
+            Some("pack") if self.track_pack_events || self.session.opts.gnu_pragma_pack => {
                 self.dispatch_pack_pragma(tokens, src);
             }
             _ => {
@@ -1718,10 +1748,22 @@ impl<'a> Preprocessor<'a> {
     }
 
     fn dispatch_pack_pragma(&mut self, tokens: &[PpToken], src: &str) {
-        match parse_pack_pragma(tokens, src) {
+        let parsed = parse_pack_pragma(tokens, src);
+        if self.track_pack_events {
+            let event = match parsed {
+                Some(PackPragma::Push(value)) => Some(PackPragmaEvent::Push(value)),
+                Some(PackPragma::Pop) => Some(PackPragmaEvent::Pop),
+                Some(PackPragma::Set(value)) => Some(PackPragmaEvent::Set(value)),
+                None => None,
+            };
+            if let Some(event) = event { self.pack_events.push((0, event)); }
+        }
+        match parsed {
             Some(PackPragma::Push(value)) => {
                 self.pragma_pack_stack.push(self.pragma_pack);
-                self.pragma_pack = value;
+                if let Some(value) = value {
+                    self.pragma_pack = Some(value);
+                }
             }
             Some(PackPragma::Pop) => {
                 self.pragma_pack = self.pragma_pack_stack.pop().flatten();
@@ -1734,7 +1776,7 @@ impl<'a> Preprocessor<'a> {
     }
 
     fn apply_pragma_pack(&mut self, tokens: Vec<PpToken>, traces: &mut Vec<Option<Arc<expand::ExpansionFrame>>>) -> Vec<PpToken> {
-        if self.pragma_pack != Some(1) {
+        if self.track_pack_events || !self.session.opts.gnu_pragma_pack || self.pragma_pack != Some(1) {
             return tokens;
         }
         let packed_attr = self.packed_attribute_tokens();

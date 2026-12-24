@@ -1,0 +1,179 @@
+//! Source-indexed `#pragma pack` alignment state changes.
+//!
+//! Mirrors `diag::SourceWarningPolicy`: state is stored only at change sites,
+//! not per token, and queried by the aggregate's byte offset in `sema`.
+
+/// Ordered `#pragma pack` alignment cap changes across a translation unit.
+/// `None` means natural alignment; `Some(n)` caps each struct/union member's
+/// natural alignment to `n` bytes (for `n` in `{1, 2, 4, 8, 16}`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourcePackPolicy {
+    changes: Vec<(usize, Option<u64>)>,
+    stack: Vec<Option<u64>>,
+    last_event: Option<usize>,
+}
+
+impl SourcePackPolicy {
+    fn current(&self) -> Option<u64> {
+        self.changes.last().and_then(|(_, pack)| *pack)
+    }
+
+    fn check_offset(&self, offset: usize) -> Result<(), &'static str> {
+        if self.last_event.is_some_and(|prior| prior > offset) {
+            return Err("pack pragma events out of source order");
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, offset: usize, pack: Option<u64>) {
+        if self.current() == pack {
+            return;
+        }
+        if let Some((prior, previous)) = self.changes.last_mut() {
+            if *prior == offset {
+                *previous = pack;
+                return;
+            }
+        }
+        self.changes.push((offset, pack));
+    }
+
+    /// Push the current pack alignment onto the stack and optionally set a new
+    /// cap (`#pragma pack(push)` when `None`, `#pragma pack(push, N)` when `Some(N)`).
+    pub fn push(&mut self, offset: usize, value: Option<u64>) -> Result<(), &'static str> {
+        self.check_offset(offset)?;
+        self.stack.push(self.current());
+        if let Some(value) = value {
+            self.record(offset, Some(value));
+        }
+        self.last_event = Some(offset);
+        Ok(())
+    }
+
+    /// Restore the most recently pushed pack alignment, or reset to natural
+    /// alignment if the stack is empty (`#pragma pack(pop)`).
+    pub fn pop(&mut self, offset: usize) -> Result<(), &'static str> {
+        self.check_offset(offset)?;
+        let restored = self.stack.pop().flatten();
+        self.record(offset, restored);
+        self.last_event = Some(offset);
+        Ok(())
+    }
+
+    /// Set the current pack alignment cap (`#pragma pack()` when `None`,
+    /// `#pragma pack(N)` when `Some(N)`).
+    pub fn set(&mut self, offset: usize, value: Option<u64>) -> Result<(), &'static str> {
+        self.check_offset(offset)?;
+        self.record(offset, value);
+        self.last_event = Some(offset);
+        Ok(())
+    }
+
+    /// Return the active pack alignment cap at `offset` in the translation unit.
+    pub fn active_at(&self, offset: usize) -> Option<u64> {
+        let end = self.changes.partition_point(|(pos, _)| *pos <= offset);
+        end.checked_sub(1).and_then(|index| self.changes[index].1)
+    }
+
+    /// Collect active `#pragma pack` directives from raw or preprocessed source.
+    /// Returns an empty policy without re-scanning when `"pack"` is absent.
+    pub fn from_preprocessed(source: &str) -> Self {
+        let mut policy = Self::default();
+        if !source.contains("pack") {
+            return policy;
+        }
+        let mut scanner = crate::lexer::Scanner::new(source);
+        while let Ok(Some(_)) = scanner.next_token_with_directives(None, |offset, line| {
+            let _ = policy.apply_directive(offset, line);
+        }) {}
+        policy
+    }
+
+    /// Parse and apply a single `#pragma pack(...)` directive line at `offset`.
+    pub fn apply_directive(&mut self, offset: usize, line: &str) -> Result<(), &'static str> {
+        let Some(body) = line.strip_prefix('#') else { return Ok(()); };
+        let body = body.trim_start();
+        let Some(rest) = body.strip_prefix("pragma") else { return Ok(()); };
+        if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+            return Ok(());
+        }
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix("pack") else { return Ok(()); };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('(') else { return Ok(()); };
+        let Some((args, _after)) = rest.split_once(')') else { return Ok(()); };
+        let args = args.trim();
+        if args.is_empty() {
+            return self.set(offset, None);
+        }
+        if args == "pop" {
+            return self.pop(offset);
+        }
+        if args == "push" {
+            return self.push(offset, None);
+        }
+        if let Some(after_push) = args.strip_prefix("push") {
+            let after_push = after_push.trim_start();
+            if let Some(value_str) = after_push.strip_prefix(',') {
+                if let Some(value) = parse_pack_value(value_str.trim()) {
+                    return self.push(offset, Some(value));
+                }
+            }
+            return Ok(());
+        }
+        if let Some(value) = parse_pack_value(args) {
+            return self.set(offset, Some(value));
+        }
+        Ok(())
+    }
+}
+
+fn parse_pack_value(text: &str) -> Option<u64> {
+    let value = text.parse::<u64>().ok()?;
+    matches!(value, 1 | 2 | 4 | 8 | 16).then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_push_pop_and_set_restore_state() {
+        let mut policy = SourcePackPolicy::default();
+        assert_eq!(policy.active_at(0), None);
+        policy.push(10, Some(2)).unwrap();
+        assert_eq!(policy.active_at(9), None);
+        assert_eq!(policy.active_at(10), Some(2));
+        policy.push(20, Some(1)).unwrap();
+        assert_eq!(policy.active_at(20), Some(1));
+        policy.push(30, None).unwrap(); // keeps 1 while pushing 1
+        assert_eq!(policy.active_at(30), Some(1));
+        policy.set(40, Some(4)).unwrap();
+        assert_eq!(policy.active_at(40), Some(4));
+        policy.pop(50).unwrap();
+        assert_eq!(policy.active_at(50), Some(1));
+        policy.pop(60).unwrap();
+        assert_eq!(policy.active_at(60), Some(2));
+        policy.pop(70).unwrap();
+        assert_eq!(policy.active_at(70), None);
+        // Unmatched pop resets to default.
+        policy.set(80, Some(2)).unwrap();
+        policy.pop(90).unwrap();
+        assert_eq!(policy.active_at(90), None);
+    }
+
+    #[test]
+    fn from_preprocessed_handles_whitespace_variants() {
+        let src = "\
+# pragma pack ( push , 1 )
+struct a { long x; };
+#pragma pack(pop)
+struct b { long x; };
+";
+        let policy = SourcePackPolicy::from_preprocessed(src);
+        let a = src.find("struct a").unwrap();
+        let b = src.find("struct b").unwrap();
+        assert_eq!(policy.active_at(a), Some(1));
+        assert_eq!(policy.active_at(b), None);
+    }
+}

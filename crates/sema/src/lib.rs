@@ -534,6 +534,7 @@ pub struct Checker {
     recovery_errors: Option<Vec<Diagnostic>>,
     recovery_limit: usize,
     warning_policy: WarningPolicy,
+    pack_policy: std::rc::Rc<RefCell<mini_c_syntax::pack::SourcePackPolicy>>,
     // Suppress runtime operator warnings while checking definitely unevaluated operands.
     suppress_operator_warnings: bool,
     emitted_warnings: Vec<ReportedDiagnostic>,
@@ -545,7 +546,9 @@ impl Checker {
     pub fn new(target: Target) -> Result<Self, Diagnostic> {
         Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), globals: HashMap::new(), symbol_attributes: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, expr_depth: 0, stmt_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, statement_undo: Vec::new(),
             recovery_errors: None, recovery_limit: 0,
-            warning_policy: WarningPolicy::default(), suppress_operator_warnings: false, emitted_warnings: Vec::new(),
+            warning_policy: WarningPolicy::default(),
+            pack_policy: std::rc::Rc::new(RefCell::new(mini_c_syntax::pack::SourcePackPolicy::default())),
+            suppress_operator_warnings: false, emitted_warnings: Vec::new(),
             conversion_warnings: RefCell::new(Vec::new()),
             warning_scopes: RefCell::new(Vec::new()) })
     }
@@ -553,6 +556,16 @@ impl Checker {
     /// Set policy before checking items. Warnings never change semantic acceptance.
     pub fn set_warning_policy(&mut self, policy: WarningPolicy) {
         self.warning_policy = policy;
+    }
+
+    /// Set `#pragma pack` policy before checking items.
+    pub fn set_pack_policy(&mut self, policy: mini_c_syntax::pack::SourcePackPolicy) {
+        self.pack_policy = std::rc::Rc::new(RefCell::new(policy));
+    }
+
+    /// Share a live `#pragma pack` policy updated by a streaming token source.
+    pub fn set_shared_pack_policy(&mut self, policy: std::rc::Rc<RefCell<mini_c_syntax::pack::SourcePackPolicy>>) {
+        self.pack_policy = policy;
     }
 
     /// Retrieve diagnostics emitted by successfully checked items.
@@ -3338,10 +3351,16 @@ impl Checker {
             let minimum = self.check_member_alignment(alignment, &resolved, width.is_some(), member.span)?;
             fields.push((member.name.clone(), resolved, width, minimum));
         }
-        let mut complete = if kind == TagKind::Union {
-            types::layout_union_with_alignment(tag.clone(), fields, self.target)
+        let pack_offset = if span.lo == 0 && span.hi == 0 {
+            members.first().map(|m| m.span.lo).unwrap_or(span.lo)
         } else {
-            types::layout_struct_with_alignment(tag.clone(), fields, self.target)
+            span.lo
+        };
+        let pack = self.pack_policy.borrow().active_at(pack_offset);
+        let mut complete = if kind == TagKind::Union {
+            types::layout_union_with_pack(tag.clone(), fields, self.target, pack)
+        } else {
+            types::layout_struct_with_pack(tag.clone(), fields, self.target, pack)
         }.map_err(|reason| type_error(span, reason))?;
         // GNU aggregate alignment is a minimum. Validate every request
         // before publishing the completed tag; never silently substitute
