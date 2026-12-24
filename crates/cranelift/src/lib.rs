@@ -1748,7 +1748,7 @@ impl Lower<'_> {
         &mut self, b: &mut FunctionBuilder<'_>, address: Value,
         ty: &CType, initializer: &CheckedExpr,
     ) -> Result<()> {
-        if is_aggregate(ty) && has_volatile_storage(ty) {
+        if matches!(&initializer.kind, CheckedExprKind::Initializer(_) | CheckedExprKind::SparseInitializer(_)) {
             if let CType::Struct { members, .. } = ty.unqualified() {
                 if members.iter().all(|m| m.bit_field.is_none() && scalar_type(&m.ty).is_ok()) {
                     let mut entries = std::collections::BTreeMap::new();
@@ -1774,7 +1774,7 @@ impl Lower<'_> {
                         };
                         let offset = i64::try_from(member.offset).map_err(|_| "oversized member offset")?;
                         let addr = b.ins().iadd_imm_s(address, offset);
-                        let flags = ir::MemFlagsData::new().with_volatile(ty.is_volatile() || member.ty.is_volatile());
+                        let flags = memory_flags(&member.ty).with_volatile(ty.is_volatile() || member.ty.is_volatile());
                         b.ins().store(flags, value, addr, 0);
                     }
                     return Ok(());
