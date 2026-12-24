@@ -527,6 +527,7 @@ pub struct Checker {
     // Enabled only by the recovery API. Normal compilation has no
     // transactional logging or symbol-table copying overhead.
     rollback_log: Option<HashMap<String, Option<Symbol>>>,
+    tag_rollback_log: RefCell<Option<TagRollbackLog>>,
     // One undo map per active statement. Changes are recorded in every
     // ancestor map as well, so a failing enclosing statement can roll back
     // successful nested declarations without losing earlier symbol values.
@@ -542,9 +543,15 @@ pub struct Checker {
     warning_scopes: RefCell<Vec<HashMap<String, UsageBinding>>>,
 }
 
+struct TagRollbackLog {
+    base_depth: usize,
+    tags: HashMap<(usize, String), Option<TagEntry>>,
+    definitions: HashMap<u64, Option<CType>>,
+}
+
 impl Checker {
     pub fn new(target: Target) -> Result<Self, Diagnostic> {
-        Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), globals: HashMap::new(), symbol_attributes: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, expr_depth: 0, stmt_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, statement_undo: Vec::new(),
+        Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), globals: HashMap::new(), symbol_attributes: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, expr_depth: 0, stmt_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, tag_rollback_log: RefCell::new(None), statement_undo: Vec::new(),
             recovery_errors: None, recovery_limit: 0,
             warning_policy: WarningPolicy::default(),
             pack_policy: std::rc::Rc::new(RefCell::new(mini_c_syntax::pack::SourcePackPolicy::default())),
@@ -625,11 +632,66 @@ impl Checker {
             .or_else(|| self.globals.get(name))
     }
 
+    fn begin_tag_transaction(&self) {
+        let base_depth = self.tags.borrow().len();
+        let previous = self.tag_rollback_log.replace(Some(TagRollbackLog {
+            base_depth,
+            tags: HashMap::new(),
+            definitions: HashMap::new(),
+        }));
+        assert!(previous.is_none(), "nested semantic tag transactions are unsupported");
+    }
+
+    fn finish_tag_transaction(&self, rollback: bool) {
+        let log = self.tag_rollback_log.take().expect("tag transaction log");
+        if rollback {
+            let mut tags = self.tags.borrow_mut();
+            tags.truncate(log.base_depth);
+            for ((scope_idx, name), previous) in log.tags {
+                match previous {
+                    Some(entry) => { tags[scope_idx].insert(name, entry); }
+                    None => { tags[scope_idx].remove(&name); }
+                }
+            }
+            drop(tags);
+            let mut definitions = self.tag_definitions.borrow_mut();
+            for (identity, previous) in log.definitions {
+                match previous {
+                    Some(ty) => { definitions.insert(identity, ty); }
+                    None => { definitions.remove(&identity); }
+                }
+            }
+        }
+    }
+
+    fn insert_tag_entry(&self, name: String, entry: TagEntry) {
+        let mut tags = self.tags.borrow_mut();
+        let scope_idx = tags.len().checked_sub(1).expect("tag scope");
+        let previous = tags[scope_idx].insert(name.clone(), entry);
+        drop(tags);
+        if let Some(log) = self.tag_rollback_log.borrow_mut().as_mut() {
+            if scope_idx < log.base_depth {
+                log.tags.entry((scope_idx, name)).or_insert(previous);
+            }
+        }
+    }
+
+    fn insert_tag_definition(&self, identity: u64, ty: CType) {
+        let previous = self.tag_definitions.borrow_mut().insert(identity, ty);
+        if let Some(log) = self.tag_rollback_log.borrow_mut().as_mut() {
+            log.definitions.entry(identity).or_insert(previous);
+        }
+    }
+
     fn pop_tag_scope(&self) {
         let scope = self.tags.borrow_mut().pop().expect("tag scope");
         let mut definitions = self.tag_definitions.borrow_mut();
+        let mut log = self.tag_rollback_log.borrow_mut();
         for entry in scope.values() {
-            definitions.remove(&entry.identity);
+            let previous = definitions.remove(&entry.identity);
+            if let Some(log) = log.as_mut() {
+                log.definitions.entry(entry.identity).or_insert(previous);
+            }
         }
     }
 
@@ -662,12 +724,11 @@ impl Checker {
         let identity = if let Some(identity) = self.lookup_tag(kind, name, span)? {
             identity
         } else {
-            let entry = TagEntry {
-                kind, identity: self.new_tag_identity(), complete: None,
-            };
-            self.tags.borrow_mut().last_mut().expect("tag scope")
-                .insert(name.to_owned(), entry.clone());
-            entry.identity
+            let identity = self.new_tag_identity();
+            self.insert_tag_entry(name.to_owned(), TagEntry {
+                kind, identity, complete: None,
+            });
+            identity
         };
         Ok(CType::TagRef { kind, name: name.to_owned(), identity })
     }
@@ -683,10 +744,9 @@ impl Checker {
                     }
                 } else {
                     let identity = self.new_tag_identity();
-                    self.tags.borrow_mut().last_mut().expect("tag scope")
-                        .insert(name.clone(), TagEntry {
-                            kind: *kind, identity, complete: None,
-                        });
+                    self.insert_tag_entry(name.clone(), TagEntry {
+                        kind: *kind, identity, complete: None,
+                    });
                 }
                 Ok(())
             }
@@ -908,8 +968,7 @@ impl Checker {
                         entry.identity
                     } else {
                         let identity = self.new_tag_identity();
-                        self.tags.borrow_mut().last_mut().expect("tag scope")
-                            .insert(name.clone(), TagEntry { kind, identity, complete: None });
+                        self.insert_tag_entry(name.clone(), TagEntry { kind, identity, complete: None });
                         identity
                     }
                 } else { self.new_tag_identity() };
@@ -941,13 +1000,12 @@ impl Checker {
                 let enum_ty = self.target.enum_integer(min, max)
                     .ok_or_else(|| type_error(span, "enum range has no compatible integer type"))?;
                 if let Some(name) = tag {
-                    self.tags.borrow_mut().last_mut().expect("tag scope")
-                        .insert(name.clone(), TagEntry {
-                            kind, identity, complete: Some(enum_ty.clone()),
-                        });
+                    self.insert_tag_entry(name.clone(), TagEntry {
+                        kind, identity, complete: Some(enum_ty.clone()),
+                    });
                 }
                 if tag.is_some() {
-                    self.tag_definitions.borrow_mut().insert(identity, enum_ty.clone());
+                    self.insert_tag_definition(identity, enum_ty.clone());
                 }
                 enum_ty
             }
@@ -1197,8 +1255,7 @@ impl Checker {
         if max_errors == 0 { return Vec::new(); }
         assert!(self.rollback_log.is_none() && self.recovery_errors.is_none(),
             "nested semantic diagnostic recovery is unsupported");
-        let saved_tags = self.tags.borrow().clone();
-        let saved_definitions = self.tag_definitions.borrow().clone();
+        self.begin_tag_transaction();
         self.rollback_log = Some(HashMap::new());
         self.recovery_errors = Some(Vec::new());
         self.recovery_limit = max_errors;
@@ -1208,10 +1265,9 @@ impl Checker {
             if errors.len() < max_errors { errors.push(error); }
         }
         let changed = self.rollback_log.take().expect("symbol transaction");
+        self.finish_tag_transaction(!errors.is_empty());
         if !errors.is_empty() {
             self.restore_symbols(changed);
-            *self.tags.borrow_mut() = saved_tags;
-            *self.tag_definitions.borrow_mut() = saved_definitions;
         }
         debug_assert!(self.statement_undo.is_empty());
         self.statement_undo.clear();
@@ -1220,20 +1276,18 @@ impl Checker {
     }
 
     /// Check an external item transactionally, rolling back only the globals
-    /// touched on failure. The normal fail-fast entry point stays allocation
-    /// free beyond the compilation's necessary symbol table operations.
+    /// and tags touched on failure. The normal fail-fast entry point stays
+    /// allocation free beyond the compilation's necessary symbol table operations.
     pub fn check_item_recovering(
         &mut self, item: ExternalItem
     ) -> Result<CheckedItem, Diagnostic> {
         assert!(self.rollback_log.is_none(), "nested semantic transactions are unsupported");
-        let saved_tags = self.tags.borrow().clone();
-        let saved_definitions = self.tag_definitions.borrow().clone();
+        self.begin_tag_transaction();
         self.rollback_log = Some(HashMap::new());
         let result = self.check_item(item);
         let changed = self.rollback_log.take().expect("transaction log");
+        self.finish_tag_transaction(result.is_err());
         if result.is_err() {
-            *self.tags.borrow_mut() = saved_tags;
-            *self.tag_definitions.borrow_mut() = saved_definitions;
             for (name, previous) in changed {
                 match previous {
                     Some(symbol) => { self.globals.insert(name, symbol); }
@@ -3310,8 +3364,7 @@ impl Checker {
                 entry.identity
             } else {
                 let identity = self.new_tag_identity();
-                self.tags.borrow_mut().last_mut().expect("tag scope")
-                    .insert(name.clone(), TagEntry { kind, identity, complete: None });
+                self.insert_tag_entry(name.clone(), TagEntry { kind, identity, complete: None });
                 identity
             }
         } else { self.new_tag_identity() };
@@ -3384,13 +3437,12 @@ impl Checker {
             _ => unreachable!(),
         }
         if let Some(name) = tag {
-            self.tags.borrow_mut().last_mut().expect("tag scope")
-                .insert(name.clone(), TagEntry {
-                    kind, identity, complete: Some(complete.clone()),
-                });
+            self.insert_tag_entry(name.clone(), TagEntry {
+                kind, identity, complete: Some(complete.clone()),
+            });
         }
         if tag.is_some() {
-            self.tag_definitions.borrow_mut().insert(identity, complete.clone());
+            self.insert_tag_definition(identity, complete.clone());
         }
         Ok(complete)
     }
