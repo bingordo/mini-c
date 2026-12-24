@@ -2532,11 +2532,11 @@ impl Parser<'_> {
             Self::validate_noreturn_declarator(symbol_attributes, &ty, is_typedef,
                 name_span.unwrap_or(Span { lo: start, hi: start }))?;
             if asm_label.is_some() &&
-                (!matches!(ty, Type::Function { .. } | Type::VariadicFunction { .. } | Type::UnprototypedFunction { .. }) || is_typedef)
+                (is_typedef || (!matches!(ty, Type::Function { .. } | Type::VariadicFunction { .. } | Type::UnprototypedFunction { .. }) && storage != StorageClass::Extern))
             {
                 return Err(Diagnostic::coded(name_span.unwrap_or(Span { lo: start, hi: start }),
                     DiagnosticCode::SyntaxInvalidDeclaration,
-                    "GNU asm linker label requires a non-typedef function declaration"));
+                    "GNU asm linker label requires a non-typedef function or extern object declaration"));
             }
             // The name enters file scope before parsing its own initializer.
             self.pending_file_binding = Some((name.clone(), self.scopes.lookup(&name)));
@@ -2685,11 +2685,11 @@ impl Parser<'_> {
         Self::validate_noreturn_declarator(symbol_attributes, &ty, is_typedef,
             name_span.unwrap_or(storage_span))?;
         if asm_label.is_some() &&
-            (!matches!(ty, Type::Function { .. } | Type::VariadicFunction { .. } | Type::UnprototypedFunction { .. }) || is_typedef)
+            (is_typedef || (!matches!(ty, Type::Function { .. } | Type::VariadicFunction { .. } | Type::UnprototypedFunction { .. }) && storage != StorageClass::Extern))
         {
             return Err(Diagnostic::coded(name_span.unwrap_or(Span { lo: start, hi: start }),
                 DiagnosticCode::SyntaxInvalidDeclaration,
-                "GNU asm linker label requires a non-typedef function declaration"));
+                "GNU asm linker label requires a non-typedef function or extern object declaration"));
         }
         self.pending_file_binding = Some((name.clone(), self.scopes.lookup(&name)));
         self.scopes.declare(&name, if is_typedef { Binding::Typedef } else { Binding::Ordinary });

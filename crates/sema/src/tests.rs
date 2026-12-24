@@ -59,6 +59,50 @@ fn c99_func_is_a_const_static_array_with_one_function_scoped_identity() {
     reject("int n=sizeof __func__;", "undeclared identifier");
 }
 
+#[test]
+fn gnu_pretty_function_aliases_c99_func() {
+    let items = check(concat!(
+        "int worker(void){return sizeof __PRETTY_FUNCTION__;}",
+        "const char *label(void){return __PRETTY_FUNCTION__;}"
+    )).expect("__PRETTY_FUNCTION__ aliases __func__ in C");
+    let CheckedItem::Function(worker) = &items[0] else {panic!("worker")};
+    let CheckedStmt::Block(statements) = &worker.body else {panic!("worker block")};
+    let CheckedStmt::Return(Some(size)) = &statements[0] else {panic!("worker return")};
+    assert_eq!(const_eval::evaluate(size, Target::default()), Ok(7));
+    let CheckedItem::Function(label) = &items[1] else {panic!("label")};
+    let CheckedStmt::Block(statements) = &label.body else {panic!("label block")};
+    let CheckedStmt::Return(Some(pointer)) = &statements[0] else {panic!("label return")};
+    let CheckedExprKind::ArrayDecay(inner) = &pointer.kind else {
+        panic!("__PRETTY_FUNCTION__ must decay to const char * in value context");
+    };
+    assert!(matches!(&inner.kind, CheckedExprKind::Name(name)
+        if name == &implicit_function_name_symbol("label")));
+
+    check("int f(void){return __PRETTY_FUNCTION__==__func__;}").unwrap();
+    reject("int f(void){__PRETTY_FUNCTION__[0]='x';return 0;}", "modifiable");
+    reject("int f(void){int __PRETTY_FUNCTION__;return 0;}", "duplicate declaration");
+    reject("int n=sizeof __PRETTY_FUNCTION__;", "undeclared identifier");
+}
+
+#[test]
+fn extern_object_asm_label_is_checked_and_preserved() {
+    let items = check(
+        "extern int environ_alias __asm__(\"environ\"); extern int environ_alias __asm__(\"environ\");"
+    ).unwrap();
+    let CheckedItem::Declaration(first) = &items[0] else { panic!("expected decl"); };
+    let CheckedItem::Declaration(second) = &items[1] else { panic!("expected decl"); };
+    assert_eq!(first.asm_label.as_deref(), Some("environ"));
+    assert_eq!(second.asm_label.as_deref(), Some("environ"));
+    reject(
+        "extern int x __asm__(\"a\"); extern int x __asm__(\"b\");",
+        "conflicting asm linkage symbol",
+    );
+    reject(
+        "extern int x __asm__(\"a\") = 1;",
+        "extern object declaration",
+    );
+}
+
 /// The semantic checker preserves C11 atomic integer object storage
 /// identity. Native codegen must still admit those effects separately.
 #[test]

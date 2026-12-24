@@ -35,8 +35,17 @@ fn malformed_asm_labels_rejected_instead_of_ignored() {
         "extern int f(void) __asm__(\"bad\\0name\");",
         "extern int f(void) __asm__(puts);",
         "typedef int t __asm__(\"other\");",
-        "extern int x __asm__(\"other\");",
+        "int x __asm__(\"other\");",
+        "static int x __asm__(\"other\");",
     ] {
         assert!(Parser::new(source).next_item().is_err(), "{source}");
     }
+}
+
+#[test]
+fn extern_object_asm_label_is_preserved() {
+    let d = parse_decl("extern int environ_alias __asm__(\"environ\");");
+    assert_eq!(d.name, "environ_alias");
+    assert_eq!(d.asm_label.as_deref(), Some("environ"));
+    assert_eq!(d.storage, mini_c_syntax::ast::StorageClass::Extern);
 }
