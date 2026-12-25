@@ -98,6 +98,27 @@ enum ArrayInitValue<'a> {
 
 /// Normalize checked dense, sparse and deep array initializers into scalar
 /// stores. A later designator may replace a byte of an earlier string.
+/// Visit explicit checked initializer entries without duplicating the
+/// dense, sparse and deep designator representation handling.
+fn visit_initializer_entries<'a>(
+    init: &'a CheckedExpr,
+    mut visit: impl FnMut(&[usize], &'a CheckedExpr) -> Result<()>,
+) -> Result<bool> {
+    match &init.kind {
+        CheckedExprKind::Initializer(values) => {
+            for (index, value) in values.iter().enumerate() { visit(&[index], value)?; }
+        }
+        CheckedExprKind::SparseInitializer(values) => {
+            for (index, value) in values { visit(&[*index], value)?; }
+        }
+        CheckedExprKind::DeepInitializer(values) => {
+            for (path, value) in values { visit(path, value)?; }
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 fn collect_array_init<'a>(
     ty: &CType, init: &'a CheckedExpr, offset: u64,
     entries: &mut std::collections::BTreeMap<u64, ArrayInitValue<'a>>,
@@ -115,20 +136,9 @@ fn collect_array_init<'a>(
         collect_array_init(&element, value,
             offset.checked_add(delta).ok_or("array initializer offset overflow")?, entries)
     };
-    match &init.kind {
-        CheckedExprKind::Initializer(values) => {
-            for (index, value) in values.iter().enumerate() { child(&[index], value)?; }
-        }
-        CheckedExprKind::SparseInitializer(values) => {
-            for (index, value) in values { child(&[*index], value)?; }
-        }
-        CheckedExprKind::DeepInitializer(values) => {
-            for (path, value) in values { child(path, value)?; }
-        }
-        _ => {
-            scalar_type(ty)?;
-            entries.insert(offset, ArrayInitValue::Expr(init));
-        }
+    if !visit_initializer_entries(init, &mut child)? {
+        scalar_type(ty)?;
+        entries.insert(offset, ArrayInitValue::Expr(init));
     }
     Ok(())
 }
@@ -1756,15 +1766,11 @@ impl Lower<'_> {
             if let CType::Struct { members, .. } = ty.unqualified() {
                 if members.iter().all(|m| m.bit_field.is_none() && scalar_type(&m.ty).is_ok()) {
                     let mut entries = std::collections::BTreeMap::new();
-                    match &initializer.kind {
-                        CheckedExprKind::Initializer(values) => {
-                            entries.extend(values.iter().enumerate());
-                        }
-                        CheckedExprKind::SparseInitializer(values) => {
-                            entries.extend(values.iter().map(|(index, value)| (*index, value)));
-                        }
-                        _ => return Err("volatile aggregate memory accesses are unsupported".into()),
-                    }
+                    visit_initializer_entries(initializer, |path, value| {
+                        let [index] = path else { return Err("invalid flat record initializer path".into()); };
+                        entries.insert(*index, value);
+                        Ok(())
+                    })?;
                     for (index, member) in members.iter().enumerate() {
                         let machine_ty = scalar_type(&member.ty)?;
                         let value = if let Some(value) = entries.get(&index) {
@@ -1799,77 +1805,19 @@ impl Lower<'_> {
         if let Some(bytes) = char_array_initializer_bytes(ty, initializer)? {
             return Self::store_array_bytes(b, address, &bytes);
         }
-        if let CheckedExprKind::DeepInitializer(entries) = &initializer.kind {
-            let size = ty.size_bytes(Target::default())
-                .ok_or("incomplete deep aggregate initializer")?;
-            self.zero_bytes(b, address, size)?;
-            for (path, value) in entries {
-                let (element, offset, bits) = initializer_subobject(ty, path)?;
-                let offset = i64::try_from(offset)
-                    .map_err(|_| "nested initializer offset exceeds i64")?;
-                let addr = b.ins().iadd_imm_s(address, offset);
-                self.initialize_subobject(b, addr, &element, value, bits)?;
-            }
-            return Ok(());
-        }
-        if let CheckedExprKind::SparseInitializer(entries) = &initializer.kind {
-            let size = ty.size_bytes(Target::default())
-                .ok_or("incomplete sparse aggregate initializer")?;
-            self.zero_bytes(b, address, size)?;
-            match ty.unqualified() {
-                CType::Struct { members, .. } | CType::Union { members, .. } => {
-                    for (index, value) in entries {
-                        let member = members.get(*index)
-                            .ok_or("invalid checked sparse member index")?;
-                        let offset = i64::try_from(member.offset)
-                            .map_err(|_| "oversized sparse member offset")?;
-                        let addr = b.ins().iadd_imm_s(address, offset);
-                        self.initialize_subobject(
-                            b, addr, &member.ty, value, member.bit_field)?;
-                    }
-                }
-                CType::Array(element, Some(_)) => {
-                    let stride = element.size_bytes(Target::default())
-                        .ok_or("incomplete sparse array element")?;
-                    for (index, value) in entries {
-                        let offset = i64::try_from(*index).ok()
-                            .and_then(|i| i.checked_mul(i64::try_from(stride).ok()?))
-                            .ok_or("oversized sparse array offset")?;
-                        let addr = b.ins().iadd_imm_s(address, offset);
-                        self.initialize_object(b, addr, element, value)?;
-                    }
-                }
-                _ => return Err("sparse initializer requires aggregate type".into()),
-            }
-            return Ok(());
-        }
-        if let CheckedExprKind::Initializer(values) = &initializer.kind {
+        if matches!(&initializer.kind, CheckedExprKind::Initializer(_) |
+            CheckedExprKind::SparseInitializer(_) | CheckedExprKind::DeepInitializer(_))
+        {
             let size = ty.size_bytes(Target::default())
                 .ok_or("incomplete aggregate initializer")?;
             self.zero_bytes(b, address, size)?;
-            match ty.unqualified() {
-                CType::Struct { members, .. } | CType::Union { members, .. } => {
-                    for (value, member) in values.iter().zip(members) {
-                        let offset = i64::try_from(member.offset)
-                            .map_err(|_| "oversized structure offset")?;
-                        let addr = b.ins().iadd_imm_s(address, offset);
-                        self.initialize_subobject(
-                            b, addr, &member.ty, value, member.bit_field)?;
-                    }
-                }
-                CType::Array(element, Some(_)) => {
-                    let stride = element.size_bytes(Target::default())
-                        .ok_or("incomplete array element")?;
-                    for (index, value) in values.iter().enumerate() {
-                        let offset = i64::try_from(index).ok()
-                            .and_then(|i| i.checked_mul(i64::try_from(stride).ok()?))
-                            .ok_or("oversized array offset")?;
-                        let addr = b.ins().iadd_imm_s(address, offset);
-                        self.initialize_object(b, addr, element, value)?;
-                    }
-                }
-                _ => return Err("unexpected braced initializer for scalar".into()),
-            }
+            visit_initializer_entries(initializer, |path, value| {
+                let (element, offset, bits) = initializer_subobject(ty, path)?;
+                let offset = i64::try_from(offset)
+                    .map_err(|_| "initializer offset exceeds i64")?;
+                let addr = b.ins().iadd_imm_s(address, offset);
+                self.initialize_subobject(b, addr, &element, value, bits)
+            })?;
             return Ok(());
         }
         let value = self.expression(b, initializer)?;
