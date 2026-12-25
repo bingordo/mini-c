@@ -1231,16 +1231,17 @@ impl<'a> Parser<'a> {
                             DiagnosticCode::SyntaxInvalidDeclaration,
                             "GNU word mode requires a complete integer declarator"));
                     };
-                    match declared {
-                        Type::Int => *declared = Type::Long,
+                    let replacement = match &*declared {
+                        Type::Int => Type::Long,
                         Type::Signed(inner) if matches!(inner.as_ref(), Type::Int) =>
-                            *declared = Type::Signed(Box::new(Type::Long)),
+                            Type::Signed(Box::new(Type::Long)),
                         Type::Unsigned(inner) if matches!(inner.as_ref(), Type::Int) =>
-                            *declared = Type::Unsigned(Box::new(Type::Long)),
+                            Type::Unsigned(Box::new(Type::Long)),
                         _ => return Err(Diagnostic::coded(token.span,
                             DiagnosticCode::SyntaxInvalidDeclaration,
                             "GNU word mode requires a signed or unsigned int base type")),
-                    }
+                    };
+                    *declared = replacement;
                 }
                 // Keep returns_twice, packed/vector_size, section
                 // and calling-convention annotations fail-closed: unlike
