@@ -6,6 +6,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'crates/**'
+      - 'vendor/**'
       - '!crates/cranelift/**'
       - 'tools/**'
       # Only native executable harness changes should trigger the native job.
@@ -17,6 +18,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'crates/**'
+      - 'vendor/**'
       - '!crates/cranelift/**'
       - 'tools/**'
       # Only native executable harness changes should trigger the native job.
@@ -60,7 +62,7 @@ jobs:
             mini-c-${{ runner.os }}-${{ steps.rust.outputs.release }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock') }}-
             mini-c-${{ runner.os }}-${{ steps.rust.outputs.release }}-
       - name: Workspace tests (single Cargo invocation)
-        run: cargo test -p mini-c-syntax -p mini-c-preprocess -p mini-c-sema -p mini-c -p mini-c-fuzz
+        run: cargo test -p c-builtin-contracts -p mini-c-syntax -p mini-c-preprocess -p mini-c-sema -p mini-c -p mini-c-fuzz
       - name: Assert the normal syntax dependency tree excludes the parser generator and regex lexer
         shell: bash
         run: |
@@ -74,7 +76,7 @@ jobs:
       - name: Python reference harness tests
         run: python3 -m unittest discover -s tools/tests -p 'test_*.py'
       - name: Clippy
-        run: cargo clippy -p mini-c-syntax -p mini-c-preprocess -p mini-c-sema -p mini-c -p mini-c-fuzz --all-targets -- -D warnings
+        run: cargo clippy -p c-builtin-contracts -p mini-c-syntax -p mini-c-preprocess -p mini-c-sema -p mini-c -p mini-c-fuzz --all-targets -- -D warnings
       - name: Build reusable generator executable
         run: cargo build -p mini-c-fuzz
       - name: Fast GCC/Clang smoke (four seeds, two builds each)
@@ -82,6 +84,15 @@ jobs:
       # Compile just the checker, reusing the workspace build/cache above.
       - name: Build Mini-C checker for pinned musl acceptance
         run: cargo build -p mini-c
+      - name: Audit GCC predefined macros (report-only)
+        run: |
+          python3 tools/gcc_macro_audit.py --gcc-arg=-std=c99 --gcc-arg=-m64 \
+            --report target/gcc-macro-audit.json
+      - name: Upload full macro inventory differences
+        uses: actions/upload-artifact@v4
+        with:
+          name: gcc-macro-audit
+          path: target/gcc-macro-audit.json
       - name: C99 frontend feature matrix against strict GCC and Clang
         run: |
           python3 tools/c99_frontend_matrix.py \

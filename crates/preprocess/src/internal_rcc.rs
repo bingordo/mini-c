@@ -117,7 +117,7 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options
             wasm32_target = false;
             continue;
         }
-        if let Some(isa @ ("rv64i" | "rv64izmmul" | "rv64im")) = arg.strip_prefix("--cpp-target=") {
+        if let Some(isa @ ("rv64i" | "rv64izmmul" | "rv64im" | "rv64izba")) = arg.strip_prefix("--cpp-target=") {
             // The pinned target library has no RISC-V variant. Use its LP64
             // layout with a preprocessing-only triple; predefined installation
             // recognizes this triple instead of the placeholder architecture.
@@ -219,7 +219,51 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options
 
 use crate::token_origins::{MacroOrigin, SourceSite, TokenOrigin, TokenOrigins};
 use mini_c_syntax::diag::{SourceWarningPolicy, SourceWarningSetting};
-use rcc_preprocess::DiagnosticPragmaEvent;
+use rcc_preprocess::{DiagnosticPragmaEvent, PackPragmaEvent};
+
+/// Dump the actual initial macro inventory without reading a translation unit.
+/// Dynamic builtins use an explicit sentinel rather than a fabricated value.
+pub fn predefined_macro_dump(args: &[std::ffi::OsString]) -> Result<String, String> {
+    use rcc_preprocess::macros::MacroKind;
+    let (mut session, _) = Session::for_test();
+    session.opts = options_from_args(args)?;
+    let mut pp = rcc_preprocess::Preprocessor::new(&mut session);
+    pp.install_cli_defines();
+    pp.install_predefined();
+    pp.install_cli_undefines();
+    let map = pp.session.source_map.read().map_err(|_| "internal source map lock poisoned")?;
+    let mut lines = BTreeMap::new();
+    for def in pp.macros.iter() {
+        let name = pp.session.interner.get(def.name);
+        let signature = match &def.kind {
+            MacroKind::ObjectLike | MacroKind::Builtin(_) => name.to_owned(),
+            MacroKind::FunctionLike { params, variadic, named_variadic } => {
+                let mut parameters: Vec<String> = params.iter()
+                    .map(|param| pp.session.interner.get(*param).to_owned()).collect();
+                if *variadic {
+                    parameters.push(match named_variadic {
+                        Some(param) => format!("{}...", pp.session.interner.get(*param)),
+                        None => "...".into(),
+                    });
+                }
+                format!("{name}({})", parameters.join(","))
+            }
+        };
+        let replacement = if matches!(&def.kind, MacroKind::Builtin(_)) {
+            "<dynamic>".to_owned()
+        } else {
+            let mut replacement = String::new();
+            for token in &def.body {
+                if !replacement.is_empty() && token.leading_ws { replacement.push(' '); }
+                let file = map.file(token.span.file);
+                replacement.push_str(&file.src[token.span.lo.0 as usize..token.span.hi.0 as usize]);
+            }
+            replacement
+        };
+        lines.insert(name.to_owned(), format!("#define {signature} {replacement}\n"));
+    }
+    Ok(lines.into_values().collect::<Vec<_>>().concat())
+}
 
 pub fn file(path: &Path, args: &[std::ffi::OsString]) -> Result<String, String> {
     run_file(path, args, false, false).map(|(text, _, _)| text)
@@ -252,6 +296,26 @@ fn apply_diagnostic_event(policy: &mut SourceWarningPolicy, offset: usize, event
     policy.set_option(offset, name, setting)
 }
 
+fn apply_pack_event(
+    policy: &mut mini_c_syntax::pack::SourcePackPolicy, offset: usize, event: &PackPragmaEvent,
+) -> Result<(), &'static str> {
+    match *event {
+        PackPragmaEvent::Push(value) => policy.push(offset, value.map(u64::from)),
+        PackPragmaEvent::Pop => policy.pop(offset),
+        PackPragmaEvent::Set(value) => policy.set(offset, value.map(u64::from)),
+    }
+}
+
+fn format_pack_event(event: &PackPragmaEvent) -> String {
+    match *event {
+        PackPragmaEvent::Push(Some(n)) => format!("#pragma pack(push, {n})\n"),
+        PackPragmaEvent::Push(None) => "#pragma pack(push)\n".to_owned(),
+        PackPragmaEvent::Pop => "#pragma pack(pop)\n".to_owned(),
+        PackPragmaEvent::Set(Some(n)) => format!("#pragma pack({n})\n"),
+        PackPragmaEvent::Set(None) => "#pragma pack()\n".to_owned(),
+    }
+}
+
 fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy: bool)
     -> Result<(String, TokenOrigins, SourceWarningPolicy), String>
 {
@@ -271,6 +335,7 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
     let mut preprocessor = rcc_preprocess::Preprocessor::new(&mut session);
     if track { preprocessor.enable_expansion_traces(); }
     if track_policy { preprocessor.enable_diagnostic_events(); }
+    preprocessor.enable_pack_events();
     // Consume each expanded token chunk immediately, instead of retaining
     // a complete pp-token Vec while building a second full output String.
     // The callback receives current #line metadata from the preprocessor.
@@ -296,6 +361,7 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
         // be reused after the preprocessor releases its frames.
         let mut frame_cache = std::collections::HashMap::new();
         let mut events = context.diagnostic_events().iter().peekable();
+        let mut pack_events = context.pack_events().iter().peekable();
         for (index, token) in chunk.into_iter().enumerate() {
             while events.peek().is_some_and(|(position, _)| *position == index) {
                 let (_, event) = events.next().expect("peeked event");
@@ -303,6 +369,11 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
                     adapter_error = Some(error.into());
                     return;
                 }
+            }
+            while pack_events.peek().is_some_and(|(position, _)| *position == index) {
+                let (_, event) = pack_events.next().expect("peeked pack event");
+                if !output.is_empty() && !output.ends_with('\n') { output.push('\n'); }
+                output.push_str(&format_pack_event(event));
             }
             match token.kind {
                 PpTokenKind::Whitespace | PpTokenKind::Eof => continue,
@@ -364,6 +435,10 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
                 return;
             }
         }
+        for (_, event) in pack_events {
+            if !output.is_empty() && !output.ends_with('\n') { output.push('\n'); }
+            output.push_str(&format_pack_event(event));
+        }
     });
 
     // The narrow rcc_preprocess patch preserves the invocation site of
@@ -406,8 +481,8 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
 
 fn c_identifier(name: &str) -> bool {
     let mut chars = name.chars();
-    chars.next().is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic()) &&
-        chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+    chars.next().is_some_and(|ch| matches!(ch, '_' | '$') || ch.is_ascii_alphabetic()) &&
+        chars.all(|ch| matches!(ch, '_' | '$') || ch.is_ascii_alphanumeric())
 }
 
 #[cfg(test)]
@@ -438,8 +513,11 @@ int mul;
 #ifdef __riscv_div
 int div;
 #endif
+#ifdef __riscv_zba
+int zba;
+#endif
 "#).unwrap();
-        for (isa, mul, div) in [("rv64i", false, false), ("rv64izmmul", true, false), ("rv64im", true, true)] {
+        for (isa, mul, div) in [("rv64i", false, false), ("rv64izmmul", true, false), ("rv64im", true, true), ("rv64izba", false, false)] {
             let args = [OsString::from(format!("--cpp-target={isa}"))];
             let opts = options_from_args(&args).unwrap();
             assert!(opts.system_include_paths.is_empty());
@@ -449,6 +527,7 @@ int div;
             assert_eq!(&tokens[..5], ["int", "result", "=", "8", ";"]);
             assert_eq!(tokens.iter().any(|t| t == "mul"), mul);
             assert_eq!(tokens.iter().any(|t| t == "div"), div);
+            assert_eq!(tokens.iter().any(|t| t == "zba"), isa == "rv64izba");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

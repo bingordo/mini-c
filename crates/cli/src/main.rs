@@ -52,6 +52,7 @@ fn check_with_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&WarningPo
     let mut parser = Parser::new_with_spans(&source).with_gnu_extensions(mode);
     let mut checker = Checker::new(Target::default()).expect("valid default target");
     checker.set_warning_policy(source_warnings.producer_policy(warnings));
+    checker.set_pack_policy(mini_c_syntax::pack::SourcePackPolicy::from_preprocessed(&source));
     let mut warning_failed = false;
     loop {
         // The checker only retains symbol/type state, not completed function ASTs.
@@ -120,6 +121,7 @@ fn check_recovering_mode(path:&str,cpp:Option<&preprocess::Config>,max_errors:us
     let map = cpp.map(|_| SourceMap::from_preprocessed(&source, path));
     let mut parser = Parser::new_with_spans(&source).with_gnu_extensions(mode);
     let mut checker = Checker::new(Target::default()).expect("valid default target");
+    checker.set_pack_policy(mini_c_syntax::pack::SourcePackPolicy::from_preprocessed(&source));
     checker.set_warning_policy(source_warnings.producer_policy(warnings));
     let errors = mini_c_sema::diagnose_stream_recovering(
         &mut parser, &mut checker, max_errors,
@@ -212,6 +214,22 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, Stri
 }
 
 fn main() -> ExitCode {
+    // Diagnostic-only command: no source input, parsing, or external CPP.
+    if env::args().nth(1).as_deref() == Some("dump-predefined") {
+        #[cfg(feature = "internal-cpp")]
+        {
+            let args: Vec<_> = env::args_os().skip(2).collect();
+            return match preprocess::internal_rcc::predefined_macro_dump(&args) {
+                Ok(dump) => { print!("{dump}"); ExitCode::SUCCESS }
+                Err(error) => { eprintln!("{error}"); ExitCode::FAILURE }
+            };
+        }
+        #[cfg(not(feature = "internal-cpp"))]
+        {
+            eprintln!("dump-predefined requires --features internal-cpp");
+            return ExitCode::FAILURE;
+        }
+    }
     let options = match parse_options(env::args().skip(1)) {
         Ok(options) => options,
         Err(error) => {

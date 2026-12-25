@@ -201,7 +201,7 @@ impl WarningPolicy {
 
     const GROUPS: &[&str] = &["shadow", "unused-variable", "unused-parameter",
         "unused-but-set-variable", "conversion", "sign-conversion", "sign-compare",
-        "float-conversion", "shift-count-negative", "shift-count-overflow", "div-by-zero"];
+        "float-conversion", "shift-count-negative", "shift-count-overflow", "div-by-zero", "return-type"];
 
     /// Whether any implemented warning producer is enabled by this policy.
     pub fn any_enabled(&self) -> bool {
@@ -221,7 +221,7 @@ impl WarningPolicy {
         // GCC keeps -Wshadow opt-in. Local-variable and parameter warnings
         // follow -Wall and -Wextra respectively.
         let default = match group {
-            "unused-variable" | "unused-but-set-variable" | "sign-compare" => self.wall,
+            "unused-variable" | "unused-but-set-variable" | "sign-compare" | "return-type" => self.wall,
             "unused-parameter" => self.wextra,
             // GCC enables -Wfloat-conversion as part of -Wconversion.
             "float-conversion" => self.enabled("conversion"),

@@ -18,6 +18,7 @@ fn tokens(source: &str) -> Vec<String> {
 enum ReferenceMode {
     StrictC99,
     CommandLineRedefinition,
+    Gnu99,
 }
 
 fn compare(fixture: &str, flags: &[&str]) {
@@ -42,21 +43,23 @@ fn compare_mode(fixture: &str, flags: &[&str], mode: ReferenceMode) {
         .chain(std::iter::once(OsString::from(
             format!("-I{}", dir.join("inc folder").display()))))
         .chain(flags.iter().map(OsString::from)).collect();
-    // Reference compilers must be asked to preprocess ISO C99, not their
-    // default GNU dialects. The internal engine intentionally does not accept
-    // external-compiler flags, so only the references receive these switches.
+    // Keep ISO C99 fixtures strict. Explicit GNU compatibility fixtures use
+    // GNU99 instead. Only the reference compilers receive dialect switches.
     let mut reference_args = args.clone();
-    reference_args.push(OsString::from("-std=c99"));
+    reference_args.push(OsString::from(match mode {
+        ReferenceMode::Gnu99 => "-std=gnu99",
+        _ => "-std=c99",
+    }));
     // Both GCC and Clang diagnose consecutive non-identical -DNAME
     // definitions under -pedantic-errors, even though they still produce
     // a final expanded token stream. That deliberately non-normative
     // driver-compatibility fixture uses -pedantic (warnings only), while
     // every ISO C99 source conformance fixture stays fail-on-diagnostics.
-    let strictness = match mode {
-        ReferenceMode::StrictC99 => "-pedantic-errors",
-        ReferenceMode::CommandLineRedefinition => "-pedantic",
-    };
-    reference_args.push(OsString::from(strictness));
+    match mode {
+        ReferenceMode::StrictC99 => reference_args.push(OsString::from("-pedantic-errors")),
+        ReferenceMode::CommandLineRedefinition => reference_args.push(OsString::from("-pedantic")),
+        ReferenceMode::Gnu99 => {},
+    }
     let external = file(Path::new(&path), &Config {
         executable: OsString::from("cc"), args: reference_args.clone(),
     });
@@ -450,4 +453,191 @@ fn seeded_macro_graph_generator_is_reproducible() {
     assert_ne!(first, macro_graph_fixture(0x1234_5679));
     assert!(first.contains("/* seed: 305419896 */"));
     assert!(first.contains("#define ADD(x,y)"));
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn gcc_lp64_integer_type_and_constant_predefines() {
+    // GCC and Clang differ in their fast integer type choices.
+    let dir = std::env::temp_dir().join(format!(
+        "mini-c-predefined-types-{}-{}-{}", std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("types.c");
+    let mut names = vec!["__CHAR16_TYPE__".to_string(), "__CHAR32_TYPE__".into(),
+        "__WCHAR_TYPE__".into(), "__WINT_TYPE__".into(), "__PTRDIFF_TYPE__".into(),
+        "__INTPTR_TYPE__".into(), "__UINTPTR_TYPE__".into(),
+        "__INTMAX_TYPE__".into(), "__UINTMAX_TYPE__".into(), "__SIG_ATOMIC_TYPE__".into()];
+    for bits in [8, 16, 32, 64] {
+        for sign in ["INT", "UINT"] {
+            for family in ["", "_LEAST", "_FAST"] {
+                names.push(format!("__{sign}{family}{bits}_TYPE__"));
+            }
+        }
+    }
+    for sign in ["INT", "UINT"] {
+        for width in ["8", "16", "32", "64", "MAX"] {
+            names.push(format!("__{sign}{width}_C(0x2a)"));
+        }
+    }
+    // glibc's stdint.h repeats the GCC LP64 constructor definitions.
+    // Accept identical replacement lists while retaining predefined state.
+    let source = format!("#define __INT64_C(c) c ## L\n#define __UINT64_C(c) c ## UL\n{}",
+                         names.join(";\n"));
+    std::fs::write(&path, source).unwrap();
+    let reference = std::process::Command::new("gcc")
+        .args(["-E", "-P", "-std=c99", "-m64"]).arg(&path).output();
+    let internal = file(&path, &Config {
+        executable: OsString::from("internal"),
+        args: vec!["-E".into(), "--cpp-target=x86_64".into(), "-nostdinc".into()],
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    let internal = internal.unwrap();
+    for name in &names {
+        assert!(!internal.contains(name.split('(').next().unwrap()), "unexpanded {name}");
+    }
+    let reference = match reference {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        result => result.unwrap(),
+    };
+    assert!(reference.status.success(), "{:?}", reference.stderr);
+    assert_eq!(tokens(&internal), tokens(&String::from_utf8(reference.stdout).unwrap()));
+}
+
+#[test]
+fn predefined_dump_uses_real_macro_table_and_cli_undefines() {
+    let args = ["--cpp-target=x86_64", "-nostdinc", "-DTEST_DUMP=17", "-U__LP64__"]
+        .map(OsString::from);
+    let dump = mini_c_preprocess::internal_rcc::predefined_macro_dump(&args).unwrap();
+    assert!(dump.lines().any(|line| line == "#define TEST_DUMP 17"));
+    assert!(dump.lines().any(|line| line == "#define __CHAR16_TYPE__ short unsigned int"));
+    assert!(dump.lines().any(|line| line == "#define __LINE__ <dynamic>"));
+    assert!(!dump.lines().any(|line| line.starts_with("#define __LP64__ ")));
+    assert!(dump.lines().any(|line| line == "#define __INT64_C(c) c ## L"));
+    assert!(dump.lines().any(|line| line == "#define __UINT8_C(c) c"));
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn gcc_lp64_integer_and_floating_abi_predefines() {
+    let dump = mini_c_preprocess::internal_rcc::predefined_macro_dump(
+        &["--cpp-target=x86_64".into(), "-nostdinc".into()]).unwrap();
+    let mut names: Vec<String> = [
+        "__SCHAR_MAX__",
+        "__SHRT_MAX__",
+        "__WCHAR_MAX__",
+        "__WCHAR_MIN__",
+        "__WINT_MAX__",
+        "__WINT_MIN__",
+        "__SIZE_MAX__",
+        "__PTRDIFF_MAX__",
+        "__INTPTR_MAX__",
+        "__UINTPTR_MAX__",
+        "__INTMAX_MAX__",
+        "__UINTMAX_MAX__",
+        "__SIZEOF_SHORT__",
+        "__SIZEOF_SIZE_T__",
+        "__SIZEOF_PTRDIFF_T__",
+        "__SIZEOF_WCHAR_T__",
+        "__SIZEOF_WINT_T__",
+        "__SCHAR_WIDTH__",
+        "__SHRT_WIDTH__",
+        "__INT_WIDTH__",
+        "__LONG_WIDTH__",
+        "__LONG_LONG_WIDTH__",
+        "__SIZE_WIDTH__",
+        "__PTRDIFF_WIDTH__",
+        "__INTPTR_WIDTH__",
+        "__INTMAX_WIDTH__",
+        "__WCHAR_WIDTH__",
+        "__WINT_WIDTH__",
+        "__INT_MAX__",
+        "__LONG_MAX__",
+        "__LONG_LONG_MAX__",
+        "__BYTE_ORDER__",
+        "__SIG_ATOMIC_TYPE__",
+        "__SIG_ATOMIC_MAX__",
+        "__SIG_ATOMIC_MIN__",
+        "__SIG_ATOMIC_WIDTH__",
+        "__ELF__",
+        "__x86_64",
+        "__amd64",
+        "__linux",
+        "__unix",
+        "__unix__",
+        "__FLT_RADIX__",
+        "__DECIMAL_DIG__",
+        "__FLOAT_WORD_ORDER__",
+        "__SIZEOF_FLOAT__",
+        "__SIZEOF_DOUBLE__",
+        "__SIZEOF_LONG_DOUBLE__",
+    ].into_iter().map(String::from).collect();
+    for bits in [8, 16, 32, 64] {
+        for family in ["", "_LEAST", "_FAST"] {
+            for signedness in ["INT", "UINT"] {
+                names.push(format!("__{signedness}{family}{bits}_MAX__"));
+            }
+            if !family.is_empty() {
+                names.push(format!("__INT{family}{bits}_WIDTH__"));
+            }
+        }
+    }
+    for format in ["FLT", "DBL", "LDBL"] {
+        for property in ["DIG", "MANT_DIG", "DECIMAL_DIG", "MIN_EXP", "MAX_EXP",
+                         "MIN_10_EXP", "MAX_10_EXP", "MIN", "MAX", "EPSILON",
+                         "DENORM_MIN", "NORM_MAX"] {
+            names.push(format!("__{format}_{property}__"));
+        }
+    }
+
+    // Presence is tested even if GCC is not installed. When available,
+    // compare against GCC's independently initialized macro table rather
+    // than duplicating the production constants in this regression.
+    let gcc = std::process::Command::new("gcc")
+        .args(["-std=c99", "-m64", "-dM", "-E", "-x", "c", "/dev/null"]).output();
+    let reference = match gcc {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        result => {
+            let output = result.unwrap();
+            assert!(output.status.success(), "{:?}", output.stderr);
+            Some(String::from_utf8(output.stdout).unwrap())
+        }
+    };
+    for name in names {
+        let prefix = format!("#define {name} ");
+        let actual = dump.lines().find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("missing {name}"));
+        if let Some(reference) = &reference {
+            let expected = reference.lines().find_map(|line| line.strip_prefix(&prefix))
+                .unwrap_or_else(|| panic!("GCC missing {name}"));
+            assert_eq!(tokens(actual), tokens(expected), "{name}");
+        }
+    }
+}
+
+#[test]
+fn x86_lp64_float_predefines_do_not_leak_to_other_targets() {
+    for target in ["aarch64", "rv64im", "wasm32"] {
+        let dump = mini_c_preprocess::internal_rcc::predefined_macro_dump(
+            &[format!("--cpp-target={target}").into(), "-nostdinc".into()]).unwrap();
+        for name in ["__LDBL_MANT_DIG__", "__LDBL_MAX__", "__SIZEOF_LONG_DOUBLE__"] {
+            assert!(!dump.lines().any(|line| line.starts_with(&format!("#define {name} "))),
+                    "x86-only {name} leaked into {target}");
+        }
+    }
+}
+
+#[test]
+fn gnu_dollar_identifiers_match_gcc_and_clang() {
+    compare_mode(r#"
+#define a$b 17
+#define $fn(x) x
+#define CAT(a,b) a ## b
+#define STR(x) #x
+int a$1 = a$b;
+int $ = $fn(23);
+int CAT(p,$b) = CLI$VALUE;
+char *s = STR(a$b);
+"#, &["-DCLI$VALUE=31"], ReferenceMode::Gnu99);
 }

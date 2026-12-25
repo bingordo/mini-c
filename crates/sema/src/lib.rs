@@ -21,7 +21,7 @@ mod asm_gp_mov_tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::cell::{Cell, RefCell};
-use mini_c_syntax::ast::{BinOp, Decl, Designator, Expr, FloatRank, Function, Span, Stmt, StorageClass, TagKind, Type, UnOp};
+use mini_c_syntax::ast::{BinOp, Decl, Designator, Expr, FloatRank, Function, Span, Stmt, StorageClass, SymbolAttributes, TagKind, Type, UnOp};
 use mini_c_syntax::diag::{Diagnostic, DiagnosticCode, ReportedDiagnostic, WarningPolicy};
 
 /// Bound semantic recursion independently of parser nesting. A long
@@ -46,6 +46,13 @@ pub fn is_private_block_static_symbol(name: &str) -> bool {
     name.starts_with(".Lmini_c_block_static_") || name.starts_with(".Lmini_c_funcname_")
 }
 
+/// Internal direct-call identity for hosted runtime builtins. It is not a
+/// source declaration or a linker symbol; native consumers must import the
+/// contract's library symbol with the checked signature.
+pub fn runtime_builtin_callee(name: &str) -> Option<builtins::runtime::RuntimeBuiltinSpec> {
+    builtins::runtime::lookup_runtime_builtin(name.strip_prefix(".mini_c_runtime.")?)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Linkage { None, Internal, External }
 
@@ -57,7 +64,7 @@ pub enum CheckedExprKind {
     Literal(u64),
     /// Exact token retained until target-specific floating rounding is supported.
     FloatLiteral(String),
-    EnumConstant(i64),
+    EnumConstant(i128),
     /// Narrow C string including its trailing NUL; storage is emitted by the backend.
     StringLiteral(Vec<u8>),
     /// Typed, positional aggregate initializer values, in member order.
@@ -105,8 +112,20 @@ pub enum CheckedExprKind {
     BuiltinBitCount(builtins::BitCountKind, Box<CheckedExpr>),
     /// Byte-reverse an exact unsigned width after one source conversion.
     BuiltinByteSwap(u8, Box<CheckedExpr>),
+    /// Portable fixed-width bit manipulation. Operands are converted once to
+    /// the exact unsigned width before target-neutral TypeId lowering.
+    BuiltinBitManip(builtins::BitManipKind, u8, Vec<CheckedExpr>),
     BuiltinIsNan(Box<CheckedExpr>),
     BuiltinIsInfSign(Box<CheckedExpr>),
+    /// GNU `__builtin_va_start(list, last)`: `list` is an rvalue pointer to
+    /// the SysV `__va_list_tag`; the second source argument is not retained.
+    BuiltinVaStart(Box<CheckedExpr>),
+    /// GNU `__builtin_va_arg(list, type)`: checked requested type is `ty`.
+    BuiltinVaArg { list: Box<CheckedExpr> },
+    /// GNU `__builtin_va_end(list)` for an rvalue pointer to `__va_list_tag`.
+    BuiltinVaEnd(Box<CheckedExpr>),
+    /// GNU `__builtin_unreachable()`: void, noreturn control-flow terminator.
+    BuiltinUnreachable,
     /// Typed GNU atomic builtin. The operands are evaluated once, and the
     /// memory order/weak flag are checked source constants, not runtime
     /// arguments. Native TypeId lowering must be explicit; Cranelift rejects
@@ -231,6 +250,7 @@ pub fn vla_bound_name(id: u64) -> String { format!(".Lmini_c_vla_bound_{id}") }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckedDecl {
+    pub symbol_attributes: SymbolAttributes,
     pub storage: StorageClass,
     /// Declaration-time evaluation of each new variable array extent.
     /// Consumers must store these in automatic, scope-local slots before
@@ -305,6 +325,7 @@ pub struct CheckedFor {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckedFunction {
+    pub symbol_attributes: SymbolAttributes,
     pub linkage: Linkage,
     /// A plain inline definition with external linkage supplies an external
     /// symbol only if another file-scope declaration requires it.
@@ -343,10 +364,14 @@ impl CheckedExpr {
             K::DeepInitializer(values) => values.iter()
                 .any(|(_,e)|e.contains_memory_qualifier(has)),
             K::CompoundLiteral(inner) | K::StaticCompoundLiteral {initializer:inner,..} |
-            K::Unary(_,inner) | K::BuiltinCtz(inner) | K::BuiltinBitCount(_,inner) | K::BuiltinByteSwap(_,inner) | K::BuiltinIsNan(inner) | K::BuiltinIsInfSign(inner) | K::Convert(inner) |
+            K::Unary(_,inner) | K::BuiltinCtz(inner) | K::BuiltinBitCount(_,inner) | K::BuiltinByteSwap(_,inner) | K::BuiltinIsNan(inner) | K::BuiltinIsInfSign(inner) |
+            K::BuiltinVaStart(inner) | K::BuiltinVaArg { list: inner } | K::BuiltinVaEnd(inner) | K::Convert(inner) |
             K::Load(inner) | K::ArrayDecay(inner) | K::Member(inner,_) |
             K::BitFieldMember(inner,..) => inner.contains_memory_qualifier(has),
             K::BuiltinAtomic(checked) => checked.operands.iter()
+                .any(|e|e.contains_memory_qualifier(has)),
+            K::BuiltinUnreachable => false,
+            K::BuiltinBitManip(_,_,operands) => operands.iter()
                 .any(|e|e.contains_memory_qualifier(has)),
             K::Binary(_,a,b) | K::Comma(a,b) | K::Assign(a,b) =>
                 a.contains_memory_qualifier(has) || b.contains_memory_qualifier(has),
@@ -398,7 +423,7 @@ impl CheckedStmt {
     }
 }
 impl CheckedItem {
-    fn contains_memory_qualifier(&self,has:fn(&CType)->bool)->bool {
+    pub fn contains_memory_qualifier(&self,has:fn(&CType)->bool)->bool {
         match self {
             Self::Declaration(decl) => decl.contains_memory_qualifier(has),
             Self::Typedef {ty,..} => has(ty),
@@ -433,7 +458,7 @@ pub struct Symbol {
     pub linkage: Linkage,
     pub defined: bool,
     pub asm_label: Option<String>,
-    pub enum_value: Option<i64>,
+    pub enum_value: Option<i128>,
     /// C register object: the address of this object cannot be computed.
     pub is_register: bool,
     /// Unique backing name when source scope starts after an initializer.
@@ -484,6 +509,7 @@ pub struct Checker {
     /// Stable definition lookup independent of currently visible shadowing tags.
     tag_definitions: RefCell<HashMap<u64, CType>>,
     globals: HashMap<String, Symbol>,
+    symbol_attributes: HashMap<String, SymbolAttributes>,
     next_vla_bound: u64,
     capturing_vla_bounds: Option<Vec<(u64, CheckedExpr)>>,
     vm_scopes: vm_scope::VmScopes,
@@ -503,6 +529,7 @@ pub struct Checker {
     // Enabled only by the recovery API. Normal compilation has no
     // transactional logging or symbol-table copying overhead.
     rollback_log: Option<HashMap<String, Option<Symbol>>>,
+    tag_rollback_log: RefCell<Option<TagRollbackLog>>,
     // One undo map per active statement. Changes are recorded in every
     // ancestor map as well, so a failing enclosing statement can roll back
     // successful nested declarations without losing earlier symbol values.
@@ -514,6 +541,7 @@ pub struct Checker {
     recovery_invalid_globals: HashMap<String, Symbol>,
     recovery_limit: usize,
     warning_policy: WarningPolicy,
+    pack_policy: std::rc::Rc<RefCell<mini_c_syntax::pack::SourcePackPolicy>>,
     // Suppress runtime operator warnings while checking definitely unevaluated operands.
     suppress_operator_warnings: bool,
     emitted_warnings: Vec<ReportedDiagnostic>,
@@ -521,12 +549,20 @@ pub struct Checker {
     warning_scopes: RefCell<Vec<HashMap<String, UsageBinding>>>,
 }
 
+struct TagRollbackLog {
+    base_depth: usize,
+    tags: HashMap<(usize, String), Option<TagEntry>>,
+    definitions: HashMap<u64, Option<CType>>,
+}
+
 impl Checker {
     pub fn new(target: Target) -> Result<Self, Diagnostic> {
-        Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), globals: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, expr_depth: 0, stmt_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, statement_undo: Vec::new(),
+        Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), globals: HashMap::new(), symbol_attributes: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, expr_depth: 0, stmt_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, tag_rollback_log: RefCell::new(None), statement_undo: Vec::new(),
             recovery_errors: None, recovery_damaged_item: false, recovery_dependency: Cell::new(false), recovery_item_invalid: false,
-             recovery_invalid_globals: HashMap::new(), recovery_limit: 0,
-            warning_policy: WarningPolicy::default(), suppress_operator_warnings: false, emitted_warnings: Vec::new(),
+            recovery_invalid_globals: HashMap::new(), recovery_limit: 0,
+            warning_policy: WarningPolicy::default(),
+            pack_policy: std::rc::Rc::new(RefCell::new(mini_c_syntax::pack::SourcePackPolicy::default())),
+            suppress_operator_warnings: false, emitted_warnings: Vec::new(),
             conversion_warnings: RefCell::new(Vec::new()),
             warning_scopes: RefCell::new(Vec::new()) })
     }
@@ -534,6 +570,16 @@ impl Checker {
     /// Set policy before checking items. Warnings never change semantic acceptance.
     pub fn set_warning_policy(&mut self, policy: WarningPolicy) {
         self.warning_policy = policy;
+    }
+
+    /// Set `#pragma pack` policy before checking items.
+    pub fn set_pack_policy(&mut self, policy: mini_c_syntax::pack::SourcePackPolicy) {
+        self.pack_policy = std::rc::Rc::new(RefCell::new(policy));
+    }
+
+    /// Share a live `#pragma pack` policy updated by a streaming token source.
+    pub fn set_shared_pack_policy(&mut self, policy: std::rc::Rc<RefCell<mini_c_syntax::pack::SourcePackPolicy>>) {
+        self.pack_policy = policy;
     }
 
     /// Retrieve diagnostics emitted by successfully checked items.
@@ -628,11 +674,66 @@ impl Checker {
             .entry(decl.name.clone()).or_insert_with(|| Self::invalid_recovery_symbol(kind));
     }
 
+    fn begin_tag_transaction(&self) {
+        let base_depth = self.tags.borrow().len();
+        let previous = self.tag_rollback_log.replace(Some(TagRollbackLog {
+            base_depth,
+            tags: HashMap::new(),
+            definitions: HashMap::new(),
+        }));
+        assert!(previous.is_none(), "nested semantic tag transactions are unsupported");
+    }
+
+    fn finish_tag_transaction(&self, rollback: bool) {
+        let log = self.tag_rollback_log.take().expect("tag transaction log");
+        if rollback {
+            let mut tags = self.tags.borrow_mut();
+            tags.truncate(log.base_depth);
+            for ((scope_idx, name), previous) in log.tags {
+                match previous {
+                    Some(entry) => { tags[scope_idx].insert(name, entry); }
+                    None => { tags[scope_idx].remove(&name); }
+                }
+            }
+            drop(tags);
+            let mut definitions = self.tag_definitions.borrow_mut();
+            for (identity, previous) in log.definitions {
+                match previous {
+                    Some(ty) => { definitions.insert(identity, ty); }
+                    None => { definitions.remove(&identity); }
+                }
+            }
+        }
+    }
+
+    fn insert_tag_entry(&self, name: String, entry: TagEntry) {
+        let mut tags = self.tags.borrow_mut();
+        let scope_idx = tags.len().checked_sub(1).expect("tag scope");
+        let previous = tags[scope_idx].insert(name.clone(), entry);
+        drop(tags);
+        if let Some(log) = self.tag_rollback_log.borrow_mut().as_mut() {
+            if scope_idx < log.base_depth {
+                log.tags.entry((scope_idx, name)).or_insert(previous);
+            }
+        }
+    }
+
+    fn insert_tag_definition(&self, identity: u64, ty: CType) {
+        let previous = self.tag_definitions.borrow_mut().insert(identity, ty);
+        if let Some(log) = self.tag_rollback_log.borrow_mut().as_mut() {
+            log.definitions.entry(identity).or_insert(previous);
+        }
+    }
+
     fn pop_tag_scope(&self) {
         let scope = self.tags.borrow_mut().pop().expect("tag scope");
         let mut definitions = self.tag_definitions.borrow_mut();
+        let mut log = self.tag_rollback_log.borrow_mut();
         for entry in scope.values() {
-            definitions.remove(&entry.identity);
+            let previous = definitions.remove(&entry.identity);
+            if let Some(log) = log.as_mut() {
+                log.definitions.entry(entry.identity).or_insert(previous);
+            }
         }
     }
 
@@ -665,12 +766,11 @@ impl Checker {
         let identity = if let Some(identity) = self.lookup_tag(kind, name, span)? {
             identity
         } else {
-            let entry = TagEntry {
-                kind, identity: self.new_tag_identity(), complete: None,
-            };
-            self.tags.borrow_mut().last_mut().expect("tag scope")
-                .insert(name.to_owned(), entry.clone());
-            entry.identity
+            let identity = self.new_tag_identity();
+            self.insert_tag_entry(name.to_owned(), TagEntry {
+                kind, identity, complete: None,
+            });
+            identity
         };
         Ok(CType::TagRef { kind, name: name.to_owned(), identity })
     }
@@ -686,10 +786,9 @@ impl Checker {
                     }
                 } else {
                     let identity = self.new_tag_identity();
-                    self.tags.borrow_mut().last_mut().expect("tag scope")
-                        .insert(name.clone(), TagEntry {
-                            kind: *kind, identity, complete: None,
-                        });
+                    self.insert_tag_entry(name.clone(), TagEntry {
+                        kind: *kind, identity, complete: None,
+                    });
                 }
                 Ok(())
             }
@@ -749,14 +848,14 @@ impl Checker {
     }
 
     fn define_enumerator(
-        &mut self, name: &str, value: i64, span: Span,
+        &mut self, name: &str, value: i128, ty: CType, span: Span,
     ) -> Result<(), Diagnostic> {
         if self.locals.is_empty() {
-            self.declare_global(name, CType::int(), SymbolKind::Enumerator,
+            self.declare_global(name, ty, SymbolKind::Enumerator,
                 true, StorageClass::Default, span)?;
             self.globals.get_mut(name).expect("registered enumerator").enum_value = Some(value);
         } else {
-            self.define_local(name, CType::int(), SymbolKind::Enumerator,
+            self.define_local(name, ty, SymbolKind::Enumerator,
                 Linkage::None, false, span)?;
             self.locals.last_mut().expect("local scope")
                 .get_mut(name).expect("registered enumerator").enum_value = Some(value);
@@ -912,14 +1011,15 @@ impl Checker {
                         entry.identity
                     } else {
                         let identity = self.new_tag_identity();
-                        self.tags.borrow_mut().last_mut().expect("tag scope")
-                            .insert(name.clone(), TagEntry { kind, identity, complete: None });
+                        self.insert_tag_entry(name.clone(), TagEntry { kind, identity, complete: None });
                         identity
                     }
                 } else { self.new_tag_identity() };
                 let bits = self.target.bits(IntRank::Int);
                 let bound = 1i128 << (bits - 1);
                 let mut next = 0i128;
+                let mut min = i128::MAX;
+                let mut max = i128::MIN;
                 for (name, expr) in enumerators {
                     let value = if let Some(expr) = expr {
                         let typed = self.check_expr(expr, span)?.rvalue();
@@ -929,24 +1029,28 @@ impl Checker {
                         const_eval::evaluate(&typed, self.target)
                             .map_err(|e| type_error(span, format!("enumerator requires an integer constant expression: {e}")))?
                     } else { next };
-                    if value < -bound || value >= bound {
-                        return Err(type_error(span, "enumerator value exceeds supported signed int range"));
-                    }
-                    let value = i64::try_from(value)
-                        .map_err(|_| type_error(span, "enumerator value out of range"))?;
-                    self.define_enumerator(name, value, span)?;
-                    next = i128::from(value) + 1;
+                    let ty = if (-bound..bound).contains(&value) {
+                        CType::int()
+                    } else {
+                        self.target.enum_integer(value, value)
+                            .ok_or_else(|| type_error(span, "enumerator value out of range"))?
+                    };
+                    min = min.min(value);
+                    max = max.max(value);
+                    next = value + 1;
+                    self.define_enumerator(name, value, ty, span)?;
                 }
+                let enum_ty = self.target.enum_integer(min, max)
+                    .ok_or_else(|| type_error(span, "enum range has no compatible integer type"))?;
                 if let Some(name) = tag {
-                    self.tags.borrow_mut().last_mut().expect("tag scope")
-                        .insert(name.clone(), TagEntry {
-                            kind, identity, complete: Some(CType::int()),
-                        });
+                    self.insert_tag_entry(name.clone(), TagEntry {
+                        kind, identity, complete: Some(enum_ty.clone()),
+                    });
                 }
                 if tag.is_some() {
-                    self.tag_definitions.borrow_mut().insert(identity, CType::int());
+                    self.insert_tag_definition(identity, enum_ty.clone());
                 }
-                CType::int()
+                enum_ty
             }
             Type::TagRef(kind, name) => {
                 let reference = self.reference_tag(*kind, name, span)?;
@@ -1202,8 +1306,7 @@ impl Checker {
         if max_errors == 0 { return (false, Vec::new()); }
         assert!(self.rollback_log.is_none() && self.recovery_errors.is_none(),
             "nested semantic diagnostic recovery is unsupported");
-        let saved_tags = self.tags.borrow().clone();
-        let saved_definitions = self.tag_definitions.borrow().clone();
+        self.begin_tag_transaction();
         self.rollback_log = Some(HashMap::new());
         self.recovery_errors = Some(Vec::new());
         self.recovery_limit = max_errors;
@@ -1215,6 +1318,10 @@ impl Checker {
             ExternalItem::Function(func) => Some((func.name.clone(), SymbolKind::Function)),
             ExternalItem::Tag(_) => None,
         };
+        // Attribute metadata is stored separately from global symbols; a
+        // partially checked function can publish it before being rejected.
+        let prior_attributes = binding.as_ref()
+            .and_then(|(name, _)| self.symbol_attributes.get(name).copied());
         let result = self.check_item(item);
         self.recovery_damaged_item = false;
         let dependent = self.recovery_dependency.replace(false);
@@ -1225,15 +1332,18 @@ impl Checker {
         }
         let changed = self.rollback_log.take().expect("symbol transaction");
         let accepted = !(damaged || dependent || invalid || !errors.is_empty());
+        self.finish_tag_transaction(!accepted);
         if !accepted {
             self.restore_symbols(changed);
             if let Some((name, kind)) = binding {
+                match prior_attributes {
+                    Some(attrs) => { self.symbol_attributes.insert(name.clone(), attrs); }
+                    None => { self.symbol_attributes.remove(&name); }
+                }
                 if !self.globals.contains_key(&name) {
                     self.recovery_invalid_globals.insert(name, Self::invalid_recovery_symbol(kind));
                 }
             }
-            *self.tags.borrow_mut() = saved_tags;
-            *self.tag_definitions.borrow_mut() = saved_definitions;
         } else if let Some((name, _)) = binding {
             self.recovery_invalid_globals.remove(&name);
         }
@@ -1244,20 +1354,18 @@ impl Checker {
     }
 
     /// Check an external item transactionally, rolling back only the globals
-    /// touched on failure. The normal fail-fast entry point stays allocation
-    /// free beyond the compilation's necessary symbol table operations.
+    /// and tags touched on failure. The normal fail-fast entry point stays
+    /// allocation free beyond the compilation's necessary symbol table operations.
     pub fn check_item_recovering(
         &mut self, item: ExternalItem
     ) -> Result<CheckedItem, Diagnostic> {
         assert!(self.rollback_log.is_none(), "nested semantic transactions are unsupported");
-        let saved_tags = self.tags.borrow().clone();
-        let saved_definitions = self.tag_definitions.borrow().clone();
+        self.begin_tag_transaction();
         self.rollback_log = Some(HashMap::new());
         let result = self.check_item(item);
         let changed = self.rollback_log.take().expect("transaction log");
+        self.finish_tag_transaction(result.is_err());
         if result.is_err() {
-            *self.tags.borrow_mut() = saved_tags;
-            *self.tag_definitions.borrow_mut() = saved_definitions;
             for (name, previous) in changed {
                 match previous {
                     Some(symbol) => { self.globals.insert(name, symbol); }
@@ -1302,6 +1410,32 @@ impl Checker {
         result
     }
 
+    /// Final checked declaration metadata, including annotations on later redeclarations.
+    pub fn symbol_attributes(&self, name: &str) -> SymbolAttributes {
+        self.symbol_attributes.get(name).copied().unwrap_or_default()
+    }
+
+    /// Query the checked declaration promise for a resolved direct function
+    /// designator, after successful item/translation-unit checking. Do not
+    /// infer this fact from a pointer-valued object, even if its source name
+    /// shadows a file-scope noreturn function. Indirect calls remain unknown.
+    pub fn direct_callee_noreturn(&self, callee: &CheckedExpr) -> bool {
+        if callee.category != Category::Function {
+            return false;
+        }
+        match &callee.kind {
+            CheckedExprKind::Name(name) => runtime_builtin_callee(name).is_some()
+                || self.symbol_attributes(name).noreturn,
+            _ => false,
+        }
+    }
+
+    fn merged_symbol_attributes(&self, name: &str, attrs: SymbolAttributes, function: bool, span: Span) -> Result<SymbolAttributes, Diagnostic> {
+        if attrs.noreturn && !function { return Err(type_error(span, "noreturn requires a function declaration")); }
+        if attrs.comdat && !function { return Err(type_error(span, "compiler_comdat requires a file-scope function")); }
+        self.symbol_attributes(name).merge(attrs).map_err(|message| type_error(span, message))
+    }
+
     fn check_item_impl(&mut self, item: ExternalItem) -> Result<CheckedItem, Diagnostic> {
         match item {
             ExternalItem::Tag(ty) => {
@@ -1309,6 +1443,7 @@ impl Checker {
                 Ok(CheckedItem::Tag)
             }
             ExternalItem::Typedef(decl) => {
+                if decl.symbol_attributes != SymbolAttributes::default() { return Err(type_error(decl.span, "symbol attribute requires a non-typedef declaration")); }
                 let ty = self.resolve(&decl.ty, decl.span)?;
                 self.declare_global(&decl.name, ty.clone(), SymbolKind::Typedef, false, decl.storage,
                     decl.name_span.unwrap_or(decl.span))?;
@@ -1811,6 +1946,7 @@ impl Checker {
         let raw = self.try_complete_tag_type(raw)?;
         let ty = self.complete_string_array(raw, decl.init.as_ref(), decl.span)?;
         let kind = if matches!(ty, CType::Function { .. } | CType::VariadicFunction { .. } | CType::UnprototypedFunction { .. }) { SymbolKind::Function } else { SymbolKind::Object };
+        let symbol_attributes = self.merged_symbol_attributes(&decl.name, decl.symbol_attributes, kind == SymbolKind::Function, decl.span)?;
         if kind == SymbolKind::Object && !ty.is_object() {
             return Err(type_error(decl.span, "object cannot have void or function type"));
         }
@@ -1834,9 +1970,14 @@ impl Checker {
             self.record_function_specifier(&decl.name, decl.is_inline, decl.storage, decl.span);
         }
         if let Some(label) = &decl.asm_label {
-            if kind != SymbolKind::Function || decl.storage == StorageClass::Static {
+            let extern_object = kind == SymbolKind::Object
+                && decl.storage == StorageClass::Extern
+                && decl.init.is_none();
+            if !(kind == SymbolKind::Function && decl.storage != StorageClass::Static)
+                && !extern_object
+            {
                 return Err(type_error(decl.span,
-                    "external asm linkage label requires an externally linked function"));
+                    "external asm linkage label requires an externally linked function or extern object declaration"));
             }
             let global = self.globals.get_mut(&decl.name).expect("declared global");
             if global.asm_label.as_ref().is_some_and(|prior| prior != label) {
@@ -1855,7 +1996,9 @@ impl Checker {
         let global = self.global(&decl.name).expect("registered global");
         let linkage = global.linkage;
         let asm_label = global.asm_label.clone();
+        if symbol_attributes != SymbolAttributes::default() { self.symbol_attributes.insert(decl.name.clone(), symbol_attributes); }
         Ok(CheckedDecl {
+            symbol_attributes,
             storage: decl.storage, runtime_bounds: Box::default(), is_inline: decl.is_inline, name: decl.name, ty, linkage, asm_label,
             initializer, span: decl.span,
         })
@@ -1931,6 +2074,7 @@ impl Checker {
                     }
                 }
                 params.push(CheckedDecl {
+                    symbol_attributes: SymbolAttributes::default(),
                     storage: param.storage, runtime_bounds, is_inline: false, name: param.name.clone(), ty,
                     linkage: Linkage::None, asm_label: None, initializer: None, span: param.span,
                 });
@@ -1958,6 +2102,7 @@ impl Checker {
     }
 
     fn check_function(&mut self, func: Function) -> Result<CheckedFunction, Diagnostic> {
+        let symbol_attributes = self.merged_symbol_attributes(&func.name, func.symbol_attributes, true, func.span)?;
         if func.storage == StorageClass::Register {
             return Err(type_error(func.span, "function cannot have register storage class"));
         }
@@ -1970,15 +2115,23 @@ impl Checker {
             return Err(type_error(func.span, "function cannot return an array"));
         }
         let params = self.resolve_definition_parameters(&func)?;
-        let signature = CType::Function {
-            result: Box::new(result.clone()),
-            params: params.iter().map(|p| {
-                let ty = p.ty.unqualified();
-                if !func.old_style { return Self::parameter_signature_type(ty); }
-                if matches!(ty, CType::Floating(mini_c_syntax::ast::FloatRank::Float)) {
-                    CType::Floating(mini_c_syntax::ast::FloatRank::Double)
-                } else { self.target.promote(ty) }
-            }).collect(),
+        let parameter_types = params.iter().map(|p| {
+            let ty = p.ty.unqualified();
+            if !func.old_style { return Self::parameter_signature_type(ty); }
+            if matches!(ty, CType::Floating(mini_c_syntax::ast::FloatRank::Float)) {
+                CType::Floating(mini_c_syntax::ast::FloatRank::Double)
+            } else { self.target.promote(ty) }
+        }).collect();
+        let signature = if func.variadic {
+            CType::VariadicFunction {
+                result: Box::new(result.clone()),
+                params: parameter_types,
+            }
+        } else {
+            CType::Function {
+                result: Box::new(result.clone()),
+                params: parameter_types,
+            }
         };
         // Resolve labels independently of ordinary lexical identifier scopes.
         // A jump may target a label declared later in the same function.
@@ -2021,12 +2174,16 @@ impl Checker {
         let name_type = CType::Array(Box::new(
             CType::Integer {rank: IntRank::Char, unsigned: !self.target.char_is_signed }
                 .with_const()), Some(name_size));
-        self.locals.last_mut().expect("function scope").insert("__func__".into(), Symbol {
-                recovery_invalid: false,
+        let func_name_symbol = Symbol {
+            recovery_invalid: false,
             ty: name_type, kind: SymbolKind::Object, linkage: Linkage::None,
             defined: true, asm_label: Some(implicit_function_name_symbol(&func.name)),
             enum_value: None, is_register: false, is_thread_local: false, local_name: None, old_style_signature: None, non_inline_or_extern: false, inline_declaration: None,
-        });
+        };
+        let scope = self.locals.last_mut().expect("function scope");
+        scope.insert("__func__".into(), func_name_symbol.clone());
+        // GNU C defines __PRETTY_FUNCTION__ identically to __func__ in C.
+        scope.insert("__PRETTY_FUNCTION__".into(), func_name_symbol);
         for (parsed_param, param) in func.params.iter().zip(&params) {
             if let Err(err) = self.define_local(&param.name, param.ty.clone(),
                 SymbolKind::Object, Linkage::None,
@@ -2073,7 +2230,8 @@ impl Checker {
             inline.body_violation = violation;
         }
         let linkage = self.global(&func.name).expect("registered function").linkage;
-        Ok(CheckedFunction { linkage,
+        if symbol_attributes != SymbolAttributes::default() { self.symbol_attributes.insert(func.name.clone(), symbol_attributes); }
+        Ok(CheckedFunction { linkage, symbol_attributes,
             inline_only_candidate: func.is_inline && func.storage == StorageClass::Default && linkage == Linkage::External,
             name: func.name, signature, params, body, span: func.span })
     }
@@ -2242,7 +2400,7 @@ impl Checker {
                     self.locals.last_mut().expect("local scope").get_mut(&decl.name).expect("defined local").local_name=Some(backing.clone());
                 }
                 if ty.is_variably_modified() { self.vm_scopes.enter_declaration(); }
-                CheckedStmt::Decl(CheckedDecl{storage:decl.storage,runtime_bounds:Box::default(),is_inline:false,
+                CheckedStmt::Decl(CheckedDecl{symbol_attributes: Default::default(),storage:decl.storage,runtime_bounds:Box::default(),is_inline:false,
                     name:backing,ty,linkage:Linkage::None,asm_label:None,initializer:Some(value),span:decl.span})
             }
             Stmt::Decl(decl) => {
@@ -2310,6 +2468,7 @@ impl Checker {
                     .transpose()?;
                 if ty.is_variably_modified() { self.vm_scopes.enter_declaration(); }
                 CheckedStmt::Decl(CheckedDecl {
+                    symbol_attributes: SymbolAttributes::default(),
                     storage: decl.storage, runtime_bounds, is_inline: false, name: decl.name.clone(), ty,
                     linkage, asm_label: backing,
                     initializer, span: decl.span,
@@ -2351,6 +2510,10 @@ impl Checker {
                     &inputs.iter().map(|i|i.constraint.as_str()).collect::<Vec<_>>(),
                 );
                 let group_gp_results=group_gp_plan.is_some();
+                let cpuid_contract=template.trim()=="cpuid"
+                    && outputs.len()==4 && inputs.len()==2
+                    && outputs.iter().map(|o|o.constraint.as_str()).eq(["=a","=b","=c","=d"])
+                    && inputs.iter().map(|i|i.constraint.as_str()).eq(["a","c"]);
                 let mixed_gp_memory=outputs.len()==2 && inputs.len()==1
                     && inputs[0].constraint=="r"
                     && outputs.iter().filter(|o|
@@ -2358,7 +2521,7 @@ impl Checker {
                     && outputs.iter().filter(|o|
                         matches!(o.constraint.as_str(),"=m"|"+m")).count()==1;
                 if (!mixed_gp_memory && !dual_gp_results
-                    && !group_gp_results && outputs.len()>1)
+                    && !group_gp_results && !cpuid_contract && outputs.len()>1)
                     || inputs.len()>2 {
                     return Err(type_error(*span,
                         "extended asm supports one output or a reviewed two-output GP/memory pair"));
@@ -2373,7 +2536,8 @@ impl Checker {
                         .or_else(||group_gp_plan.as_ref().map(|plan|
                             plan.output_constraint(output_index)))
                         .unwrap_or(output.constraint.as_str());
-                    if !matches!(effective_constraint,"=r"|"+r"|"=&r"|"=m"|"+m") {
+                    if !cpuid_contract
+                        && !matches!(effective_constraint,"=r"|"+r"|"=&r"|"=m"|"+m") {
                         return Err(type_error(output.span,"extended asm output requires reviewed GP, =m or +m memory constraint"));
                     }
                     // Register results still require a checked local name;
@@ -2390,6 +2554,9 @@ impl Checker {
                         || !matches!(expr.ty.size_bytes(self.target),Some(4|8))
                     {
                         return Err(type_error(output.span,"extended asm output must be writable i32/i64 lvalue"));
+                    }
+                    if cpuid_contract && expr.ty.size_bytes(self.target)!=Some(4) {
+                        return Err(type_error(output.span,"cpuid output must be writable 32-bit integer lvalue"));
                     }
                     checked_outputs.push(CheckedAsmOperand {
                         constraint:effective_constraint.to_owned(),expr,
@@ -2431,7 +2598,7 @@ impl Checker {
                 // the machine allocator must keep its result distinct from
                 // all input registers. Other constraints still fail closed.
                 if !checked_outputs.is_empty() && !mixed_gp_memory
-                    && !dual_gp_results && !group_gp_results {
+                    && !dual_gp_results && !group_gp_results && !cpuid_contract {
                     let out=&checked_outputs[0];
                     if out.constraint=="+r" && !inputs.is_empty() {
                         return Err(type_error(*span,"+r output cannot have a separate input in the bounded ASM2 form"));
@@ -2452,7 +2619,8 @@ impl Checker {
                     let effective_constraint=if let Some(plan)=dual_gp_plan {
                         plan.input_constraint()
                     } else {group_input.as_deref().unwrap_or(input.constraint.as_str())};
-                    if !matches!(effective_constraint,"r"|"0"|"1"|"m")
+                    if !cpuid_contract
+                        && !matches!(effective_constraint,"r"|"0"|"1"|"m")
                         && !(group_gp_results
                             && effective_constraint.parse::<usize>().is_ok())
                     {
@@ -2473,6 +2641,9 @@ impl Checker {
                         || !matches!(expr.ty.size_bytes(self.target),Some(4|8))
                     {
                         return Err(type_error(input.span,"extended asm input must be i32/i64 scalar"));
+                    }
+                    if cpuid_contract && expr.ty.size_bytes(self.target)!=Some(4) {
+                        return Err(type_error(input.span,"cpuid input must be 32-bit integer scalar"));
                     }
                     if gp_memory_read && (expr.category!=Category::LValue
                         || expr.ty.size_bytes(self.target)
@@ -3181,24 +3352,22 @@ impl Checker {
     /// type; each anonymous definition must have a fresh nominal identity.
     /// Declared member types are recursively resolved and *completed* before
     /// layout, while pointers to the tag under construction stay nominal.
-    /// A GNU aligned member request is a minimum alignment. Accept only
-    /// requests proven not to change the natural layout for now; actual
-    /// over-alignment also needs storage and ABI guarantees in both backends.
+    /// Resolve a GNU member alignment minimum without changing its type.
     fn check_member_alignment(
         &mut self, alignment: Option<&mini_c_syntax::ast::MemberAlignment>,
         ty: &CType, bit_field: bool, span: Span,
-    ) -> Result<(), Diagnostic> {
-        let Some(alignment) = alignment else { return Ok(()); };
+    ) -> Result<u64, Diagnostic> {
+        let Some(alignment) = alignment else { return Ok(1); };
         if bit_field {
             return Err(type_error(span, "aligned bit-fields are unsupported"));
         }
         let requested = self.requested_alignment(alignment, span)?;
         let natural = ty.align_bytes(self.target).ok_or_else(||
             type_error(span, "aligned member requires complete layout"))?;
-        if requested > natural {
+        if requested > natural && requested > 8 {
             return Err(type_error(span, "over-aligned member requires backend layout support"));
         }
-        Ok(())
+        Ok(requested)
     }
 
     /// Resolve a type-name and obtain its target alignment for both source
@@ -3302,8 +3471,7 @@ impl Checker {
                 entry.identity
             } else {
                 let identity = self.new_tag_identity();
-                self.tags.borrow_mut().last_mut().expect("tag scope")
-                    .insert(name.clone(), TagEntry { kind, identity, complete: None });
+                self.insert_tag_entry(name.clone(), TagEntry { kind, identity, complete: None });
                 identity
             }
         } else { self.new_tag_identity() };
@@ -3340,13 +3508,19 @@ impl Checker {
             let width = bit_width.map(|width| {
                 self.check_bit_width(width, &resolved, member.name.is_empty(), member.span)
             }).transpose()?;
-            self.check_member_alignment(alignment, &resolved, width.is_some(), member.span)?;
-            fields.push((member.name.clone(), resolved, width));
+            let minimum = self.check_member_alignment(alignment, &resolved, width.is_some(), member.span)?;
+            fields.push((member.name.clone(), resolved, width, minimum));
         }
-        let mut complete = if kind == TagKind::Union {
-            types::layout_union_with_bits(tag.clone(), fields, self.target)
+        let pack_offset = if span.lo == 0 && span.hi == 0 {
+            members.first().map(|m| m.span.lo).unwrap_or(span.lo)
         } else {
-            types::layout_struct_with_bits(tag.clone(), fields, self.target)
+            span.lo
+        };
+        let pack = self.pack_policy.borrow().active_at(pack_offset);
+        let mut complete = if kind == TagKind::Union {
+            types::layout_union_with_pack(tag.clone(), fields, self.target, pack)
+        } else {
+            types::layout_struct_with_pack(tag.clone(), fields, self.target, pack)
         }.map_err(|reason| type_error(span, reason))?;
         // GNU aggregate alignment is a minimum. Validate every request
         // before publishing the completed tag; never silently substitute
@@ -3356,23 +3530,26 @@ impl Checker {
         for alignment in alignments {
             minimum = minimum.max(self.requested_alignment(alignment, span)?);
         }
-        if minimum != natural {
-            return Err(type_error(span,
-                "over-aligned aggregate requires backend layout support"));
-        }
+        // A checked type describes the C object even if a particular
+        // backend cannot yet allocate or pass it. Storage and ABI admission
+        // must enforce their own alignment capabilities.
         match &mut complete {
-            CType::Struct { identity: id, .. } |
-            CType::Union { identity: id, .. } => *id = identity,
+            CType::Struct { identity: id, size, align, .. } |
+            CType::Union { identity: id, size, align, .. } => {
+                *size = types::align_up(*size, minimum)
+                    .ok_or_else(|| type_error(span, "aggregate size overflow"))?;
+                *align = minimum;
+                *id = identity;
+            }
             _ => unreachable!(),
         }
         if let Some(name) = tag {
-            self.tags.borrow_mut().last_mut().expect("tag scope")
-                .insert(name.clone(), TagEntry {
-                    kind, identity, complete: Some(complete.clone()),
-                });
+            self.insert_tag_entry(name.clone(), TagEntry {
+                kind, identity, complete: Some(complete.clone()),
+            });
         }
         if tag.is_some() {
-            self.tag_definitions.borrow_mut().insert(identity, complete.clone());
+            self.insert_tag_definition(identity, complete.clone());
         }
         Ok(complete)
     }
@@ -3574,6 +3751,39 @@ impl Checker {
                 builtin:builtins::BuiltinId::AtomicIsLockFree,operands:vec![address],
                 bytes,alignment,success_order:0,failure_order:None,weak:false,
             }))))
+    }
+
+    /// Variadic builtins are valid only in a variadic definition with at least
+    /// one named parameter; the checked signature is installed for its body.
+    fn check_variadic_builtin_context(&self, span: Span, name: &str)
+        -> Result<(), Diagnostic>
+    {
+        let allowed = matches!(&self.current_signature,
+            Some(CType::VariadicFunction { params, .. }) if !params.is_empty());
+        if !allowed {
+            return Err(Diagnostic::coded(span,
+                DiagnosticCode::SemanticInvalidOperatorOperands,
+                format!("{name} requires a variadic function definition with at least one named parameter")));
+        }
+        Ok(())
+    }
+
+    /// Normalize the first argument of a variadic builtin to an rvalue pointer
+    /// to the compiler's nominal `__va_list_tag` struct.
+    fn check_va_list_operand(&mut self, arg: &Expr, span: Span, name: &str)
+        -> Result<CheckedExpr, Diagnostic>
+    {
+        self.check_variadic_builtin_context(span, name)?;
+        let at = arg.location().unwrap_or(span);
+        let checked = self.check_expr(arg, at)?.rvalue();
+        let is_va_list = matches!(checked.ty.unqualified(), CType::Pointer(inner)
+            if matches!(inner.unqualified(), CType::Struct { identity, tag: Some(tag), .. }
+                if *identity == u64::MAX && tag.as_str() == "__va_list_tag"));
+        if !is_va_list {
+            return Err(type_error(at,
+                format!("{name} requires a __builtin_va_list argument")));
+        }
+        Ok(checked)
     }
 
     /// A single checked source entry point for all GNU atomic builtin spellings.
@@ -4130,6 +4340,20 @@ impl Checker {
                 };
                 Ok(CheckedExpr { ty, category: Category::LValue, kind, source_span:None })
             },
+            Expr::BuiltinVaArg { list, ty } => {
+                self.check_variadic_builtin_context(span, "__builtin_va_arg")?;
+                let list = self.check_va_list_operand(list, span, "__builtin_va_arg")?;
+                let resolved = self.resolve(ty, span)?;
+                let ty = self.complete_tag_type(resolved, span)?;
+                if !ty.is_object() || ty.is_array() || ty.is_variably_modified()
+                    || ty.size_bytes(self.target).is_none()
+                {
+                    return Err(type_error(span,
+                        "__builtin_va_arg requires a complete non-array object type"));
+                }
+                Ok(CheckedExpr::value(ty,
+                    CheckedExprKind::BuiltinVaArg { list: Box::new(list) }))
+            }
             Expr::StringLiteral(bytes) => {
                 let len = u64::try_from(bytes.len())
                     .map_err(|_| type_error(span, "string literal exceeds target object size"))?;
@@ -4187,7 +4411,7 @@ impl Checker {
                 let category = match symbol.kind {
                     SymbolKind::Typedef => return Err(type_error(span, format!("typedef name '{name}' used as expression"))),
                     SymbolKind::Enumerator => return Ok(CheckedExpr::value(
-                        CType::int(), CheckedExprKind::EnumConstant(
+                        symbol.ty.clone(), CheckedExprKind::EnumConstant(
                             symbol.enum_value.expect("enumerator has a value")))),
                     SymbolKind::Function => Category::Function,
                     SymbolKind::Object => Category::LValue,
@@ -4535,12 +4759,8 @@ impl Checker {
                 if let Some(name) = direct_name {
                     self.write_warning_binding(name);
                 }
-                // C assignment returns a value, not a qualified atomic
-                // lvalue. Keep the lvalue itself qualified inside the AST
-                // for the TypeId emitter to select ordered atomic storage.
-                let result_ty=if lhs.ty.is_atomic() {
-                    lhs.ty.unqualified().clone()
-                } else {lhs.ty.clone()};
+                // Assignment yields an unqualified value; the target retains its storage qualifiers.
+                let result_ty = lhs.ty.unqualified().clone();
                 Ok(CheckedExpr::value(result_ty, CheckedExprKind::Assign(
                     Box::new(lhs),Box::new(rhs_typed))))
             }
@@ -4652,9 +4872,7 @@ impl Checker {
                     }
                 }
                 let rhs_checked = self.convert(rhs_checked, &rhs_ty);
-                let result_ty = if lhs.ty.is_atomic() {
-                    lhs.ty.unqualified().clone()
-                } else {lhs.ty.clone()};
+                let result_ty = lhs.ty.unqualified().clone();
                 Ok(CheckedExpr::value(result_ty, CheckedExprKind::CompoundAssign(
                     *op, Box::new(lhs), Box::new(rhs_checked), computation_ty)))
             }
@@ -4679,11 +4897,8 @@ impl Checker {
                 } else {
                     checked.integer_promotion_type(self.target)
                 };
-                // Prefix/postfix C atomic updates produce ordinary value
-                // types, although their target remains a qualified lvalue.
-                let ty = if checked.ty.is_atomic() {
-                    checked.ty.unqualified().clone()
-                } else {checked.ty.clone()};
+                // Prefix/postfix updates yield ordinary values; the target retains its qualifiers.
+                let ty = checked.ty.unqualified().clone();
                 Ok(CheckedExpr::value(ty, CheckedExprKind::Update {
                     target: Box::new(checked),
                     increment: *increment,
@@ -4699,11 +4914,37 @@ impl Checker {
                     if let Some((op, fixed)) = builtins::overflow_builtin(name) {
                         return self.check_overflow_builtin(op, fixed, args, span);
                     }
+                    if let Some(spec) = builtins::runtime::lookup_runtime_builtin(name) {
+                        if args.len() != spec.parameters.len() {
+                            return Err(Diagnostic::coded(span,
+                                DiagnosticCode::SemanticWrongArgumentCount,
+                                format!("{name} expects exactly {} arguments", spec.parameters.len())));
+                        }
+                        let params: Vec<_> = spec.parameters.iter().map(|param| match param {
+                            builtins::runtime::RuntimeParameter::SignedInt => CType::int(),
+                        }).collect();
+                        let mut checked_args = Vec::with_capacity(args.len());
+                        for (arg, ty) in args.iter().zip(&params) {
+                            let at = arg.location().unwrap_or(span);
+                            let typed = self.check_expr(arg, at)?;
+                            checked_args.push(self.convert_for_assignment(typed, ty, arg, at)?);
+                        }
+                        let callee = CheckedExpr {
+                            ty: CType::Function { result: Box::new(CType::Void), params },
+                            category: Category::Function,
+                            kind: CheckedExprKind::Name(format!(".mini_c_runtime.{}", spec.source_name)),
+                            source_span: Some(span),
+                        };
+                        return Ok(CheckedExpr::value(CType::Void,
+                            CheckedExprKind::Call(Box::new(callee), checked_args)));
+                    }
                     if let Some(spec) = builtins::lookup(name) {
                         if matches!(spec.lowering, builtins::LoweringClass::AtomicIrRequired
                             | builtins::LoweringClass::AtomicCapabilityQuery
                             | builtins::LoweringClass::FloatNan
-                            | builtins::LoweringClass::FloatClassify)
+                            | builtins::LoweringClass::FloatClassify
+                            | builtins::LoweringClass::VarArgsIrRequired
+                            | builtins::LoweringClass::NoReturnIrRequired)
                             || self.lookup(name).is_none()
                         {
                             if args.len() != spec.argument_count {
@@ -4802,9 +5043,50 @@ impl Checker {
                                     let argument=self.convert(typed,&ty);
                                     return Ok(CheckedExpr::value(ty,CheckedExprKind::BuiltinByteSwap(bits,Box::new(argument))));
                                 }
+                                builtins::BuiltinId::BuiltinVaStart => {
+                                    let list = self.check_va_list_operand(&args[0], span,
+                                        "__builtin_va_start")?;
+                                    // GNU C requires the last named parameter here,
+                                    // but it is checked as an unevaluated operand.
+                                    self.check_expr(&args[1],
+                                        args[1].location().unwrap_or(span))?;
+                                    return Ok(CheckedExpr::value(CType::Void,
+                                        CheckedExprKind::BuiltinVaStart(Box::new(list))));
+                                }
+                                builtins::BuiltinId::BuiltinVaEnd => {
+                                    let list = self.check_va_list_operand(&args[0], span,
+                                        "__builtin_va_end")?;
+                                    return Ok(CheckedExpr::value(CType::Void,
+                                        CheckedExprKind::BuiltinVaEnd(Box::new(list))));
+                                }
+                                builtins::BuiltinId::Unreachable => {
+                                    return Ok(CheckedExpr::value(CType::Void,
+                                        CheckedExprKind::BuiltinUnreachable));
+                                }
+                                builtins::BuiltinId::BitManip(kind,bits) => {
+                                    let rank=[IntRank::Int,IntRank::Long,IntRank::LongLong]
+                                        .into_iter().find(|&rank| self.target.bits(rank)==u16::from(bits))
+                                        .ok_or_else(||type_error(span,format!("{name} requires an exact {bits}-bit integer type")))?;
+                                    let ty=CType::Integer{rank,unsigned:true};
+                                    let mut checked=Vec::with_capacity(args.len());
+                                    for argument in args {
+                                        let at=argument.location().unwrap_or(span);
+                                        let value=self.check_expr(argument,at)?.rvalue();
+                                        if !value.ty.is_integer() {
+                                            return Err(type_error(at,format!("{name} requires integer arguments")));
+                                        }
+                                        checked.push(self.convert(value,&ty));
+                                    }
+                                    return Ok(CheckedExpr::value(ty,
+                                        CheckedExprKind::BuiltinBitManip(kind,bits,checked)));
+                                }
                                 _ => return self.check_atomic_builtin(spec, args, span),
                             }
                         }
+                    } else if name == "__builtin_va_arg" {
+                        return Err(Diagnostic::coded(span,
+                            DiagnosticCode::SemanticInvalidOperatorOperands,
+                            "__builtin_va_arg requires its type-name syntax and is not an ordinary call"));
                     } else if builtins::reserved_name(name)
                         && !(name.starts_with("__builtin_") && self.lookup(name).is_some_and(|symbol|
                             symbol.kind == SymbolKind::Function && symbol.linkage == Linkage::Internal
@@ -4825,6 +5107,11 @@ impl Checker {
                     callee
                 } else {
                     callee.rvalue()
+                };
+                let mut callee = callee;
+                callee.ty = match callee.ty.clone() {
+                    CType::Pointer(inner) => CType::Pointer(Box::new(self.try_complete_tag_type(*inner)?)),
+                    other => self.try_complete_tag_type(other)?,
                 };
                 let signature = match &callee.ty {
                     CType::Function { result, params } => Some((result.as_ref(), params.as_slice(), false)),
@@ -4859,9 +5146,13 @@ impl Checker {
                 // C default argument promotions apply to ellipsis and non-prototype arguments.
                 for arg in args.iter().skip(params.len()) {
                     let typed = self.check_expr(arg, span)?.rvalue();
+                    if matches!(typed.ty.unqualified(), CType::Struct { .. } | CType::Union { .. }) {
+                        checked_args.push(typed);
+                        continue;
+                    }
                     if !typed.ty.is_scalar() {
                         return Err(type_error(arg.location().unwrap_or(span),
-                            "variadic argument requires a supported scalar type"));
+                            "variadic argument requires a scalar or complete aggregate type"));
                     }
                     let promoted = if matches!(typed.ty, CType::Floating(mini_c_syntax::ast::FloatRank::Float)) {
                         CType::Floating(mini_c_syntax::ast::FloatRank::Double)

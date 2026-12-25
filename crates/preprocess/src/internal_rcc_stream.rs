@@ -31,6 +31,8 @@ pub struct OwnedPpToken {
 
 enum Message {
     Tokens(Vec<OwnedPpToken>),
+    Diagnostic(rcc_preprocess::DiagnosticPragmaEvent),
+    Pack(rcc_preprocess::PackPragmaEvent),
     Error(String),
     Complete,
 }
@@ -45,12 +47,28 @@ pub struct TokenStream {
     pending: VecDeque<OwnedPpToken>,
     worker: Option<JoinHandle<()>>,
     finished: bool,
+    diagnostic_events: Vec<rcc_preprocess::DiagnosticPragmaEvent>,
+    pack_events: Vec<rcc_preprocess::PackPragmaEvent>,
+}
+
+impl TokenStream {
+    /// Take events preceding the most recently delivered token (or EOF).
+    pub(crate) fn take_diagnostic_events(&mut self) -> Vec<rcc_preprocess::DiagnosticPragmaEvent> {
+        std::mem::take(&mut self.diagnostic_events)
+    }
+
+    /// Take `#pragma pack` events preceding the most recently delivered token (or EOF).
+    pub(crate) fn take_pack_events(&mut self) -> Vec<rcc_preprocess::PackPragmaEvent> {
+        std::mem::take(&mut self.pack_events)
+    }
 }
 
 impl Iterator for TokenStream {
     type Item = Result<OwnedPpToken, String>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        self.diagnostic_events.clear();
+        self.pack_events.clear();
         loop {
             if let Some(token) = self.pending.pop_front() {
                 return Some(Ok(token));
@@ -68,6 +86,8 @@ impl Iterator for TokenStream {
             };
             match message {
                 Message::Tokens(tokens) => self.pending = tokens.into(),
+                Message::Diagnostic(event) => self.diagnostic_events.push(event),
+                Message::Pack(event) => self.pack_events.push(event),
                 Message::Error(message) => {
                     self.finished = true;
                     self.receiver.take();
@@ -117,13 +137,17 @@ pub fn start(path: &Path, args: &[OsString]) -> Result<TokenStream, String> {
         pending: VecDeque::new(),
         worker: Some(worker),
         finished: false,
+        diagnostic_events: Vec::new(),
+        pack_events: Vec::new(),
     })
 }
 
 fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
     -> Result<(), String>
 {
-    let opts = options_from_args(args)?;
+    let restricted = args.iter().any(|arg| arg == "--cpp-restricted-preview");
+    let cpp_args: Vec<_> = args.iter().filter(|arg| *arg != "--cpp-restricted-preview").cloned().collect();
+    let opts = options_from_args(&cpp_args)?;
     let (mut session, captured) = Session::for_test();
     session.opts = opts;
     // SourceMap still owns the root text; do not impose an artificial byte cap.
@@ -136,8 +160,11 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
         .add_file(path.to_path_buf(), Arc::from(source));
 
     let mut pp = rcc_preprocess::Preprocessor::new(&mut session);
+    if restricted { pp.restrict_preview_directives(); }
     pp.enable_large_streaming_inputs();
     pp.enable_expansion_traces();
+    pp.enable_diagnostic_events();
+    pp.enable_pack_events();
     let mut by_file: HashMap<u32, Arc<str>> = HashMap::new();
     let mut buffered = Vec::with_capacity(TOKENS_PER_BATCH);
     let mut output_error = None;
@@ -157,7 +184,34 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
             }
         };
         let mut frame_cache = HashMap::new();
+        let mut events = context.diagnostic_events().iter().peekable();
+        let mut pack_events = context.pack_events().iter().peekable();
+        // Flush preceding tokens before each event; channel order is source order.
+        let send_event = |buffered: &mut Vec<OwnedPpToken>, event: &rcc_preprocess::DiagnosticPragmaEvent| {
+            (buffered.is_empty() || sender.send(Message::Tokens(std::mem::take(buffered))).is_ok())
+                && sender.send(Message::Diagnostic(event.clone())).is_ok()
+        };
+        let send_pack = |buffered: &mut Vec<OwnedPpToken>, event: rcc_preprocess::PackPragmaEvent| {
+            (buffered.is_empty() || sender.send(Message::Tokens(std::mem::take(buffered))).is_ok())
+                && sender.send(Message::Pack(event)).is_ok()
+        };
         for (index, token) in chunk.into_iter().enumerate() {
+            while events.peek().is_some_and(|(position, _)| *position == index) {
+                let (_, event) = events.next().expect("peeked event");
+                if !send_event(&mut buffered, event) {
+                    disconnected = true;
+                    context.request_cancel();
+                    return;
+                }
+            }
+            while pack_events.peek().is_some_and(|(position, _)| *position == index) {
+                let (_, event) = pack_events.next().expect("peeked pack event");
+                if !send_pack(&mut buffered, *event) {
+                    disconnected = true;
+                    context.request_cancel();
+                    return;
+                }
+            }
             if matches!(token.kind,
                 PpTokenKind::Whitespace | PpTokenKind::Newline | PpTokenKind::Eof)
             {
@@ -195,6 +249,22 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
                 disconnected = true;
                 context.request_cancel();
                 break;
+            }
+        }
+        if !disconnected && output_error.is_none() {
+            for (_, event) in events {
+                if !send_event(&mut buffered, event) {
+                    disconnected = true;
+                    context.request_cancel();
+                    return;
+                }
+            }
+            for (_, event) in pack_events {
+                if !send_pack(&mut buffered, *event) {
+                    disconnected = true;
+                    context.request_cancel();
+                    return;
+                }
             }
         }
         // Directive boundaries and macro-free chunks are useful natural
@@ -259,6 +329,38 @@ mod tests {
     }
 
     #[test]
+    fn rv64_directives_are_validated_in_active_stream_including_headers() {
+        let dir = directory();
+        let root = dir.join("root.c");
+        let header = dir.join("local.h");
+        let args = [OsString::from("--cpp-target=rv64izba"), OsString::from("-nostdinc"),
+            OsString::from("--cpp-restricted-preview")];
+        for (source, included, expected) in [
+            ("#include \"local.h\"\nint x;\n", "#pragma pack(1)\n", Some("#pragma")),
+            ("#define P _Pragma(\"pack(1)\")\nP\nint x;\n", "", Some("#pragma")),
+            ("#warning unsupported\nint x;\n", "", Some("#warning")),
+            ("#define W warning\n#W unsupported\nint x;\n", "", Some("unknown")),
+            ("#define X include_next\n#X \"local.h\"\nint x;\n", "", Some("unknown")),
+            ("#include_next \"local.h\"\nint x;\n", "", Some("#include_next")),
+            ("#pragma STDC FP_CONTRACT OFF\n#pragma GCC diagnostic push\n#pragma GCC diagnostic pop\n#line 42 \"logical.c\"\nint x = __LINE__;\n", "", None),
+            ("#include \"local.h\"\n#include \"local.h\"\n#pragma push_macro(\"A\")\n#define A 1\n#pragma pop_macro(\"A\")\n#ifdef A\n#error macro leaked\n#endif\n#line 42 \"logical.c\"\nint x = __LINE__;\n", "#pragma once\n", None),
+            ("#if 0\n#pragma pack(1)\n#endif\n#line 42 \"logical.c\"\nint x = __LINE__;\n", "", None),
+        ] {
+            std::fs::write(&root, source).unwrap();
+            std::fs::write(&header, included).unwrap();
+            let result = start(&root, &args).unwrap().collect::<Result<Vec<_>, _>>();
+            if let Some(needle) = expected {
+                assert!(result.unwrap_err().contains(needle));
+            } else {
+                let tokens = result.unwrap();
+                assert!(tokens.iter().any(|t| t.spelling.as_ref() == "42"));
+                assert!(tokens.iter().any(|t| t.spelling.as_ref() == "x" && t.line == 42 && t.file.as_ref() == "logical.c"));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn streaming_accepts_root_larger_than_legacy_sixteen_megabytes() {
         let dir = directory();
         let root = dir.join("large.c");
@@ -290,6 +392,23 @@ mod tests {
     }
 
     #[test]
+    fn dollar_identifiers_remain_single_preprocessing_tokens() {
+        let dir = directory();
+        let root = dir.join("dollar.c");
+        std::fs::write(&root,
+            "#define V a$b\n#define CAT(a,b) a ## b\nint V; int CAT(c,$d); int $e;\n")
+            .unwrap();
+        let tokens = start(&root, &[OsString::from("-E"), OsString::from("-nostdinc")])
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(
+            tokens.iter().map(|t| t.spelling.as_ref()).collect::<Vec<_>>(),
+            ["int", "a$b", ";", "int", "c$d", ";", "int", "$e", ";"]
+        );
+        assert!(tokens[1].expansion.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn late_error_fails_even_after_valid_tokens_were_delivered() {
         let dir = directory();
         let root = dir.join("late.c");
@@ -317,6 +436,8 @@ mod tests {
             pending: VecDeque::new(),
             worker: None,
             finished: false,
+            diagnostic_events: Vec::new(),
+            pack_events: Vec::new(),
         };
         let error = stream.next().unwrap().unwrap_err();
         assert!(error.contains("before completion"), "{error}");

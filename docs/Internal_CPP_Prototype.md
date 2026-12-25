@@ -112,9 +112,10 @@ pass the Mini-C frontend or backend.
 `crates/preprocess` has an optional `internal-rcc` feature using a
 **narrow local patch** of the `rcc_preprocess` C99 preprocessing engine from
 [noname0310/rcc](https://github.com/noname0310/rcc), pinned to revision
-`aa7ba4115a986cd533965ae297de6490315c35cb`. Only the preprocessor
-crate is copied into `vendor/rcc_preprocess`; its other runtime dependencies
-continue to come from the pinned upstream Git revision. The original
+`aa7ba4115a986cd533965ae297de6490315c35cb`. The preprocessor
+and lexer crates are copied into `vendor/rcc_preprocess` and
+`vendor/rcc_lexer` for macro origins and GNU dollar identifiers; other runtime
+dependencies continue to come from the pinned upstream Git revision. The original
 `rcc_preprocess` Cargo metadata is MIT OR Apache-2.0. This adds a
 compile-time dependency only when requested. It **does not** embed the rcc parser, semantic
 analysis, IR or backend. Neither `mini-c-syntax` nor `mini-c-sema` depends

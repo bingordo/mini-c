@@ -4,8 +4,7 @@ use mini_c_syntax::ast::{FloatRank, Span, TagKind};
 use mini_c_syntax::diag::Diagnostic;
 use mini_c_syntax::integer_literal::IntegerLiteral;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum IntRank { Bool, Char, Short, Int, Long, LongLong }
+pub use c_builtin_contracts::IntRank;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitField {
@@ -400,6 +399,20 @@ pub fn layout_struct(
 pub fn layout_struct_with_bits(
     tag: Option<String>, fields: Vec<(String, CType, Option<u8>)>, target: Target,
 ) -> Result<CType, &'static str> {
+    layout_struct_with_alignment(tag,
+        fields.into_iter().map(|(name, ty, bits)| (name, ty, bits, 1)).collect(), target)
+}
+
+pub fn layout_struct_with_alignment(
+    tag: Option<String>, fields: Vec<(String, CType, Option<u8>, u64)>, target: Target,
+) -> Result<CType, &'static str> {
+    layout_struct_with_pack(tag, fields, target, None)
+}
+
+pub fn layout_struct_with_pack(
+    tag: Option<String>, fields: Vec<(String, CType, Option<u8>, u64)>, target: Target,
+    pack: Option<u64>,
+) -> Result<CType, &'static str> {
     if fields.is_empty() { return Err("empty structures are unsupported"); }
     let mut size = 0u64;
     let mut align = 1u64;
@@ -407,7 +420,7 @@ pub fn layout_struct_with_bits(
     let mut members = Vec::with_capacity(fields.len());
     let mut seen = std::collections::HashSet::new();
     let field_count = fields.len();
-    for (index, (name, ty, bit_width)) in fields.into_iter().enumerate() {
+    for (index, (name, ty, bit_width, minimum)) in fields.into_iter().enumerate() {
         let unnamed = name.is_empty();
         if unnamed && bit_width.is_none() {
             return Err("unnamed aggregate member requires a bit-field width");
@@ -425,7 +438,11 @@ pub fn layout_struct_with_bits(
             {
                 return Err("invalid flexible array member");
             }
-            let field_align = element.align_bytes(target).ok_or("incomplete flexible array element")?;
+            let mut field_align = element.align_bytes(target).ok_or("incomplete flexible array element")?;
+            if let Some(pack) = pack {
+                field_align = field_align.min(pack);
+            }
+            field_align = field_align.max(minimum);
             align = align.max(field_align);
             let offset = align_up(size, field_align).ok_or("structure member layout overflow")?;
             size = offset;
@@ -433,7 +450,11 @@ pub fn layout_struct_with_bits(
             continue;
         }
         let field_size = ty.size_bytes(target).ok_or("structure member has incomplete type")?;
-        let field_align = ty.align_bytes(target).ok_or("structure member has incomplete type")?;
+        let mut field_align = ty.align_bytes(target).ok_or("structure member has incomplete type")?;
+        if let Some(pack) = pack {
+            field_align = field_align.min(pack);
+        }
+        field_align = field_align.max(minimum);
         if !ty.is_object() {
             return Err("structure member must have a complete object type");
         }
@@ -516,12 +537,26 @@ pub fn layout_union(
 pub fn layout_union_with_bits(
     tag: Option<String>, fields: Vec<(String, CType, Option<u8>)>, target: Target,
 ) -> Result<CType, &'static str> {
+    layout_union_with_alignment(tag,
+        fields.into_iter().map(|(name, ty, bits)| (name, ty, bits, 1)).collect(), target)
+}
+
+pub fn layout_union_with_alignment(
+    tag: Option<String>, fields: Vec<(String, CType, Option<u8>, u64)>, target: Target,
+) -> Result<CType, &'static str> {
+    layout_union_with_pack(tag, fields, target, None)
+}
+
+pub fn layout_union_with_pack(
+    tag: Option<String>, fields: Vec<(String, CType, Option<u8>, u64)>, target: Target,
+    pack: Option<u64>,
+) -> Result<CType, &'static str> {
     if fields.is_empty() { return Err("empty unions are unsupported"); }
     let mut size = 0u64;
     let mut align = 1u64;
     let mut members = Vec::with_capacity(fields.len());
     let mut seen = std::collections::HashSet::new();
-    for (name, ty, bit_width) in fields {
+    for (name, ty, bit_width, minimum) in fields {
         let unnamed = name.is_empty();
         if unnamed && bit_width.is_none() {
             return Err("unnamed aggregate member requires a bit-field width");
@@ -530,7 +565,11 @@ pub fn layout_union_with_bits(
             return Err("duplicate union member");
         }
         let field_size = ty.size_bytes(target).ok_or("union member has incomplete type")?;
-        let field_align = ty.align_bytes(target).ok_or("union member has incomplete type")?;
+        let mut field_align = ty.align_bytes(target).ok_or("union member has incomplete type")?;
+        if let Some(pack) = pack {
+            field_align = field_align.min(pack);
+        }
+        field_align = field_align.max(minimum);
         if !ty.is_object() {
             return Err("union member must have a complete object type");
         }
@@ -599,6 +638,19 @@ impl Target {
 
     pub fn bits(self, rank: IntRank) -> u16 {
         match rank { IntRank::Bool | IntRank::Char => 8, IntRank::Short => 16, IntRank::Int => self.int_bits, IntRank::Long => self.long_bits, IntRank::LongLong => 64 }
+    }
+
+    /// Select the default GNU C enum representation from its complete range.
+    pub fn enum_integer(self, min: i128, max: i128) -> Option<CType> {
+        let unsigned = min >= 0;
+        for rank in [IntRank::Int, IntRank::Long, IntRank::LongLong] {
+            let bits = self.bits(rank);
+            let bound = 1i128 << (if unsigned { bits } else { bits - 1 });
+            if max < bound && (unsigned || min >= -bound) {
+                return Some(CType::Integer { rank, unsigned });
+            }
+        }
+        None
     }
 
     pub fn promote(self, ty: &CType) -> CType {

@@ -95,11 +95,13 @@ mod tests {
     fn delivers_many_functions_without_collecting() {
         let functions = (0..1000).map(|i| {
             ExternalItem::Function(Function {
+                symbol_attributes: Default::default(),
             storage: StorageClass::Default,
                 name: format!("f{i}"),
                 name_span: None,
                 result: Type::Int,
                 old_style: false,
+                variadic: false,
                 is_inline: false,
                 params: vec![],
                 body: Stmt::Block(vec![]),
@@ -127,11 +129,13 @@ mod tests {
             }
         }
         let function = ExternalItem::Function(Function {
+                symbol_attributes: Default::default(),
             storage: StorageClass::Default,
             name: "f".into(),
             name_span: None,
             result: Type::Int,
             old_style: false,
+            variadic: false,
                 is_inline: false,
             params: vec![],
             body: Stmt::Block(vec![]),

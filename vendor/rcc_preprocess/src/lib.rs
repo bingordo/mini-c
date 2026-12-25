@@ -67,10 +67,23 @@ pub enum DiagnosticPragmaEvent {
     Error(String),
 }
 
+/// An active `#pragma pack` directive, in expanded token-stream order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackPragmaEvent {
+    /// Save the current pack alignment; optionally set a new cap.
+    Push(Option<u32>),
+    /// Restore the previously pushed pack alignment (or default).
+    Pop,
+    /// Set the current pack alignment cap (`None` resets to natural alignment).
+    Set(Option<u32>),
+}
+
 /// Stateful preprocessor. One per compilation unit.
 pub struct Preprocessor<'a> {
     /// Compilation session (source map, diagnostics, options).
     pub session: &'a mut Session,
+    /// Explicit restricted integer-source preview policy, independent of target macros.
+    restricted_directives: bool,
     /// All known macros.
     pub macros: MacroTable,
     /// Include-guard cache: file -> guard symbol.
@@ -135,6 +148,8 @@ pub struct Preprocessor<'a> {
     pub diagnostic_warning_stack: Vec<WarningConfig>,
     track_diagnostic_events: bool,
     diagnostic_events: Vec<(usize, DiagnosticPragmaEvent)>,
+    track_pack_events: bool,
+    pack_events: Vec<(usize, PackPragmaEvent)>,
     /// Expansion state for the `__COUNTER__` predefined extension.
     pub counter: Cell<u32>,
     /// Cumulative preprocessing token-visits, shared across nested macro
@@ -190,6 +205,7 @@ impl<'a> Preprocessor<'a> {
         let diagnostic_warning_config = session.opts.warning_config.clone();
         Self {
             session,
+            restricted_directives: false,
             macros: MacroTable::default(),
             include_guards: FxHashMap::default(),
             guard_scanned: FxHashMap::default(),
@@ -209,6 +225,8 @@ impl<'a> Preprocessor<'a> {
             diagnostic_warning_stack: Vec::new(),
             track_diagnostic_events: false,
             diagnostic_events: Vec::new(),
+            track_pack_events: false,
+            pack_events: Vec::new(),
             counter: Cell::new(0),
             expansion_steps: Cell::new(0),
             expansion_step_limit: 64_000_000,
@@ -226,6 +244,23 @@ impl<'a> Preprocessor<'a> {
             track_expansions: false,
             output_traces: Vec::new(),
         }
+    }
+
+    /// Opt into the compiler's restricted integer-source directive policy.
+    /// Unsupported directives are errors, but ordinary preprocessing (even
+    /// with RV64 target macros) retains its full directive semantics.
+    pub fn restrict_preview_directives(&mut self) {
+        self.restricted_directives = true;
+    }
+
+    /// Report a preview admission error without treating it as a C #error.
+    fn reject_preview_directive(&mut self, span: Span, name: &str) {
+        let mut diagnostic = error_directive(span,
+            &format!("RV64 Mini-C preprocessing rejects unsupported directive #{name}"));
+        diagnostic.code = None;
+        diagnostic.message = format!("RV64 Mini-C preprocessing rejects unsupported directive #{name}");
+        diagnostic.notes.clear();
+        self.session.handler.emit(&diagnostic);
     }
 
     /// Increase the cumulative resource ceilings for the opt-in bounded
@@ -353,6 +388,16 @@ impl<'a> Preprocessor<'a> {
     /// index equal to chunk length denotes events after its final token.
     pub fn diagnostic_events(&self) -> &[(usize, DiagnosticPragmaEvent)] {
         &self.diagnostic_events
+    }
+
+    /// Request `#pragma pack` events in subsequent context-sink callbacks.
+    pub fn enable_pack_events(&mut self) {
+        self.track_pack_events = true;
+    }
+
+    /// Pack pragma events before the indexed token in the current output chunk.
+    pub fn pack_events(&self) -> &[(usize, PackPragmaEvent)] {
+        &self.pack_events
     }
 
     /// Internal include-recursive variant. The same cumulative budget follows
@@ -730,10 +775,11 @@ impl<'a> Preprocessor<'a> {
             return;
         }
         *emitted_tokens += additional.len();
-        if !additional.is_empty() || !self.diagnostic_events.is_empty() {
+        if !additional.is_empty() || !self.diagnostic_events.is_empty() || !self.pack_events.is_empty() {
             sink(self, additional);
         }
         self.diagnostic_events.clear();
+        self.pack_events.clear();
     }
 
     /// Entry point for expanding a single pre-tokenised token into its
@@ -804,8 +850,12 @@ impl<'a> Preprocessor<'a> {
             match self.parse_pragma_operator(&tokens, i) {
                 Ok((body, span, next)) => {
                     let first_event = self.diagnostic_events.len();
+                    let first_pack_event = self.pack_events.len();
                     self.dispatch_pragma_operator_body(span, &body);
                     for (index, _) in &mut self.diagnostic_events[first_event..] {
+                        *index = out.len();
+                    }
+                    for (index, _) in &mut self.pack_events[first_pack_event..] {
                         *index = out.len();
                     }
                     i = next;
@@ -1013,12 +1063,12 @@ impl<'a> Preprocessor<'a> {
         // These preprocessing-only triples carry the selected RV64 ISA.
         // The placeholder Arch is not a native code-generation target.
         let rv64 = target.triple.as_str().split('-').next().unwrap_or("");
-        if matches!(rv64, "rv64i" | "rv64izmmul" | "rv64im") {
+        if matches!(rv64, "rv64i" | "rv64izmmul" | "rv64im" | "rv64izba") {
             self.install_static_predefined("__riscv", "1");
             self.install_static_predefined("__riscv_xlen", "64");
             self.install_static_predefined("__riscv_float_abi_soft", "1");
             self.install_static_predefined("__riscv_i", "2001000");
-            if rv64 != "rv64i" {
+            if matches!(rv64, "rv64im" | "rv64izmmul") {
                 self.install_static_predefined("__riscv_mul", "1");
             }
             if rv64 == "rv64im" {
@@ -1027,6 +1077,8 @@ impl<'a> Preprocessor<'a> {
                 self.install_static_predefined("__riscv_muldiv", "1");
             } else if rv64 == "rv64izmmul" {
                 self.install_static_predefined("__riscv_zmmul", "1000000");
+            } else if rv64 == "rv64izba" {
+                self.install_static_predefined("__riscv_zba", "1000000");
             }
         } else { match target.arch {
             Arch::X86_64 => {
@@ -1087,13 +1139,13 @@ impl<'a> Preprocessor<'a> {
         );
         let signed_max = |bytes: u64| (1_u128 << (bytes * 8 - 1) as u32) - 1;
         self.install_static_predefined(
-            "__INT_MAX__", &signed_max(target.layouts.int.size).to_string(),
+            "__INT_MAX__", &format!("0x{:x}", signed_max(target.layouts.int.size)),
         );
         self.install_static_predefined(
-            "__LONG_MAX__", &format!("{}L", signed_max(target.layouts.long.size)),
+            "__LONG_MAX__", &format!("0x{:x}L", signed_max(target.layouts.long.size)),
         );
         self.install_static_predefined(
-            "__LONG_LONG_MAX__", &format!("{}LL", signed_max(target.layouts.long_long.size)),
+            "__LONG_LONG_MAX__", &format!("0x{:x}LL", signed_max(target.layouts.long_long.size)),
         );
         let size_type = if target.layouts.pointer.size == target.layouts.long.size {
             "long unsigned int"
@@ -1103,12 +1155,161 @@ impl<'a> Preprocessor<'a> {
             "unsigned int"
         };
         self.install_static_predefined("__SIZE_TYPE__", size_type);
+        // GCC x86-64 Linux LP64 integer ABI facts, independent of builtin
+        // call support. Other ABIs require their own verified type choices.
+        if target.data_model == DataModel::Lp64
+            && target.os == Os::Linux && target.arch == Arch::X86_64
+        {
+            for (name, value) in [
+                ("__CHAR16_TYPE__", "short unsigned int"),
+                ("__CHAR32_TYPE__", "unsigned int"),
+                ("__WCHAR_TYPE__", "int"),
+                ("__WINT_TYPE__", "unsigned int"),
+                ("__PTRDIFF_TYPE__", "long int"),
+                ("__INTPTR_TYPE__", "long int"),
+                ("__UINTPTR_TYPE__", "long unsigned int"),
+                ("__INTMAX_TYPE__", "long int"),
+                ("__UINTMAX_TYPE__", "long unsigned int"),
+                ("__SIG_ATOMIC_TYPE__", "int"),
+                ("__SIG_ATOMIC_MAX__", "0x7fffffff"),
+                ("__SIG_ATOMIC_MIN__", "(-__SIG_ATOMIC_MAX__ - 1)"),
+                ("__SIG_ATOMIC_WIDTH__", "32"),
+                ("__ELF__", "1"),
+                ("__x86_64", "1"),
+                ("__amd64", "1"),
+                ("__linux", "1"),
+                ("__unix", "1"),
+                ("__unix__", "1"),
+            ] {
+                self.install_static_predefined(name, value);
+            }
+            // Integer limits and widths for the same verified LP64 ABI.
+            for (name, value) in [
+                ("__SCHAR_MAX__", "0x7f"),
+                ("__SHRT_MAX__", "0x7fff"),
+                ("__WCHAR_MAX__", "0x7fffffff"),
+                ("__WCHAR_MIN__", "(-__WCHAR_MAX__ - 1)"),
+                ("__WINT_MAX__", "0xffffffffU"),
+                ("__WINT_MIN__", "0U"),
+                ("__SIZE_MAX__", "0xffffffffffffffffUL"),
+                ("__PTRDIFF_MAX__", "0x7fffffffffffffffL"),
+                ("__INTPTR_MAX__", "0x7fffffffffffffffL"),
+                ("__UINTPTR_MAX__", "0xffffffffffffffffUL"),
+                ("__INTMAX_MAX__", "0x7fffffffffffffffL"),
+                ("__UINTMAX_MAX__", "0xffffffffffffffffUL"),
+                ("__SIZEOF_SHORT__", "2"),
+                ("__SIZEOF_SIZE_T__", "8"),
+                ("__SIZEOF_PTRDIFF_T__", "8"),
+                ("__SIZEOF_WCHAR_T__", "4"),
+                ("__SIZEOF_WINT_T__", "4"),
+                ("__SCHAR_WIDTH__", "8"),
+                ("__SHRT_WIDTH__", "16"),
+                ("__INT_WIDTH__", "32"),
+                ("__LONG_WIDTH__", "64"),
+                ("__LONG_LONG_WIDTH__", "64"),
+                ("__SIZE_WIDTH__", "64"),
+                ("__PTRDIFF_WIDTH__", "64"),
+                ("__INTPTR_WIDTH__", "64"),
+                ("__INTMAX_WIDTH__", "64"),
+                ("__WCHAR_WIDTH__", "32"),
+                ("__WINT_WIDTH__", "32"),
+            ] {
+                self.install_static_predefined(name, value);
+            }
+            // Exact, minimum-width and fastest types have the same ABI
+            // source of truth for their limits and widths. GCC uses hex
+            // integer literals with the appropriate promoted type suffix.
+            for (bits, signed, unsigned, signed_max, unsigned_max) in [
+                (8, "signed char", "unsigned char", "0x7f", "0xff"),
+                (16, "short int", "short unsigned int", "0x7fff", "0xffff"),
+                (32, "int", "unsigned int", "0x7fffffff", "0xffffffffU"),
+                (64, "long int", "long unsigned int", "0x7fffffffffffffffL", "0xffffffffffffffffUL"),
+            ] {
+                for family in ["", "_LEAST", "_FAST"] {
+                    let (width, signed, unsigned, signed_max, unsigned_max) =
+                        if family == "_FAST" && bits != 8 {
+                            (64, "long int", "long unsigned int",
+                             "0x7fffffffffffffffL", "0xffffffffffffffffUL")
+                        } else {
+                            (bits, signed, unsigned, signed_max, unsigned_max)
+                        };
+                    self.install_static_predefined(&format!("__INT{family}{bits}_TYPE__"), signed);
+                    self.install_static_predefined(&format!("__UINT{family}{bits}_TYPE__"), unsigned);
+                    self.install_static_predefined(&format!("__INT{family}{bits}_MAX__"), signed_max);
+                    self.install_static_predefined(&format!("__UINT{family}{bits}_MAX__"), unsigned_max);
+                    if !family.is_empty() {
+                        self.install_static_predefined(
+                            &format!("__INT{family}{bits}_WIDTH__"), &width.to_string());
+                    }
+                }
+            }
+            // GCC's integer constant constructors use token pasting where
+            // the LP64 C type needs a suffix, otherwise the promoted int.
+            for (name, body) in [
+                ("__INT8_C", "c"), ("__UINT8_C", "c"),
+                ("__INT16_C", "c"), ("__UINT16_C", "c"),
+                ("__INT32_C", "c"), ("__UINT32_C", "c ## U"),
+                ("__INT64_C", "c ## L"), ("__UINT64_C", "c ## UL"),
+                ("__INTMAX_C", "c ## L"), ("__UINTMAX_C", "c ## UL"),
+            ] {
+                self.install_function_predefined(name, &["c"], false, body);
+            }
+            // SysV x86-64 formats: binary32, binary64, padded x87 extended.
+            // These describe representations, not compiler IEC 60559,
+            // additional floating-type, or arithmetic capability claims.
+            for (name, value) in [
+                ("__DBL_DECIMAL_DIG__", "17"),
+                ("__DBL_DENORM_MIN__", "((double)4.94065645841246544176568792868221372e-324L)"),
+                ("__DBL_DIG__", "15"),
+                ("__DBL_EPSILON__", "((double)2.22044604925031308084726333618164062e-16L)"),
+                ("__DBL_MANT_DIG__", "53"),
+                ("__DBL_MAX_10_EXP__", "308"),
+                ("__DBL_MAX_EXP__", "1024"),
+                ("__DBL_MAX__", "((double)1.79769313486231570814527423731704357e+308L)"),
+                ("__DBL_MIN_10_EXP__", "(-307)"),
+                ("__DBL_MIN_EXP__", "(-1021)"),
+                ("__DBL_MIN__", "((double)2.22507385850720138309023271733240406e-308L)"),
+                ("__DBL_NORM_MAX__", "((double)1.79769313486231570814527423731704357e+308L)"),
+                ("__DECIMAL_DIG__", "21"),
+                ("__FLOAT_WORD_ORDER__", "__ORDER_LITTLE_ENDIAN__"),
+                ("__FLT_DECIMAL_DIG__", "9"),
+                ("__FLT_DENORM_MIN__", "1.40129846432481707092372958328991613e-45F"),
+                ("__FLT_DIG__", "6"),
+                ("__FLT_EPSILON__", "1.19209289550781250000000000000000000e-7F"),
+                ("__FLT_MANT_DIG__", "24"),
+                ("__FLT_MAX_10_EXP__", "38"),
+                ("__FLT_MAX_EXP__", "128"),
+                ("__FLT_MAX__", "3.40282346638528859811704183484516925e+38F"),
+                ("__FLT_MIN_10_EXP__", "(-37)"),
+                ("__FLT_MIN_EXP__", "(-125)"),
+                ("__FLT_MIN__", "1.17549435082228750796873653722224568e-38F"),
+                ("__FLT_NORM_MAX__", "3.40282346638528859811704183484516925e+38F"),
+                ("__FLT_RADIX__", "2"),
+                ("__LDBL_DECIMAL_DIG__", "21"),
+                ("__LDBL_DENORM_MIN__", "3.64519953188247460252840593361941982e-4951L"),
+                ("__LDBL_DIG__", "18"),
+                ("__LDBL_EPSILON__", "1.08420217248550443400745280086994171e-19L"),
+                ("__LDBL_MANT_DIG__", "64"),
+                ("__LDBL_MAX_10_EXP__", "4932"),
+                ("__LDBL_MAX_EXP__", "16384"),
+                ("__LDBL_MAX__", "1.18973149535723176502126385303097021e+4932L"),
+                ("__LDBL_MIN_10_EXP__", "(-4931)"),
+                ("__LDBL_MIN_EXP__", "(-16381)"),
+                ("__LDBL_MIN__", "3.36210314311209350626267781732175260e-4932L"),
+                ("__LDBL_NORM_MAX__", "1.18973149535723176502126385303097021e+4932L"),
+                ("__SIZEOF_DOUBLE__", "8"),
+                ("__SIZEOF_FLOAT__", "4"),
+                ("__SIZEOF_LONG_DOUBLE__", "16"),
+            ] {
+                self.install_static_predefined(name, value);
+            }
+        }
         self.install_static_predefined("__ORDER_LITTLE_ENDIAN__", "1234");
         self.install_static_predefined("__ORDER_BIG_ENDIAN__", "4321");
         self.install_static_predefined("__ORDER_PDP_ENDIAN__", "3412");
         let byte_order = match target.endianness {
-            Endianness::Little => "1234",
-            Endianness::Big => "4321",
+            Endianness::Little => "__ORDER_LITTLE_ENDIAN__",
+            Endianness::Big => "__ORDER_BIG_ENDIAN__",
         };
         self.install_static_predefined("__BYTE_ORDER__", byte_order);
     }
@@ -1130,7 +1331,7 @@ impl<'a> Preprocessor<'a> {
         self.install_static_predefined("__builtin_strncpy", "strncpy");
         self.install_static_predefined("__builtin_strchr", "strchr");
         self.install_static_predefined("__builtin_strlen", "strlen");
-        self.install_variadic_predefined("__builtin_prefetch", &["addr"], "((void)(addr))");
+        self.install_function_predefined("__builtin_prefetch", &["addr"], true, "((void)(addr))");
     }
 
     fn install_static_predefined(&mut self, name: &str, body_src: &str) {
@@ -1155,7 +1356,7 @@ impl<'a> Preprocessor<'a> {
         });
     }
 
-    fn install_variadic_predefined(&mut self, name: &str, params: &[&str], body_src: &str) {
+    fn install_function_predefined(&mut self, name: &str, params: &[&str], variadic: bool, body_src: &str) {
         let file_label = format!("<predefined:{name}>");
         let file_id = {
             let mut sm = self.session.source_map.write().unwrap();
@@ -1173,7 +1374,7 @@ impl<'a> Preprocessor<'a> {
             name: name_sym,
             kind: MacroKind::FunctionLike {
                 params: param_syms,
-                variadic: true,
+                variadic,
                 named_variadic: None,
             },
             body,
@@ -1294,7 +1495,7 @@ impl<'a> Preprocessor<'a> {
                 // `#undef` of an undefined macro is a no-op per C99
                 // §6.10.5p2; the `bool` return from `undef_user` is
                 // intentionally ignored here. Attempting to `#undef`
-                // a predefined macro is a constraint violation per
+                // a protected standard or dynamic macro is a constraint violation per
                 // §6.10.8p2 and yields E0027.
                 match macros::undef_user(name, span, &mut self.macros, &self.session.interner) {
                     Ok(true) => self.bump_macro_revision(),
@@ -1306,6 +1507,9 @@ impl<'a> Preprocessor<'a> {
                 self.process_include_with_sink(
                     &header, is_system, span, line[0].span.file, emitted_tokens, sink,
                 );
+            }
+            Ok(directive::Directive::IncludeNext { span, .. }) if self.restricted_directives => {
+                self.reject_preview_directive(span, "include_next");
             }
             Ok(directive::Directive::IncludeNext { span, is_system, header }) => {
                 self.process_include_next_with_sink(
@@ -1332,6 +1536,9 @@ impl<'a> Preprocessor<'a> {
             }
             Ok(directive::Directive::Error { span, message }) => {
                 self.dispatch_error_directive(span, &message);
+            }
+            Ok(directive::Directive::Warning { span, .. }) if self.restricted_directives => {
+                self.reject_preview_directive(span, "warning");
             }
             Ok(directive::Directive::Warning { span, message }) => {
                 self.dispatch_warning_directive(span, &message);
@@ -1418,6 +1625,16 @@ impl<'a> Preprocessor<'a> {
             PpTokenKind::Ident => Some(&src[tok.span.lo.0 as usize..tok.span.hi.0 as usize]),
             _ => None,
         });
+        // Preserve token-only pragma semantics, including include guards and
+        // macro snapshots and known diagnostic pragmas. Reject unmodeled layout directives
+        // before they can silently change the restricted RV64 preview.
+        if self.restricted_directives && !tokens.is_empty()
+            && !matches!(first_name, Some("once" | "STDC" | "push_macro" | "pop_macro"))
+            && !(first_name == Some("GCC") && is_gcc_diagnostic_candidate(tokens, src))
+        {
+            self.reject_preview_directive(span, "pragma");
+            return;
+        }
         match first_name {
             // Bare `#pragma` (no body) — silently ignored, matching
             // gcc/clang. Nothing to warn about.
@@ -1439,7 +1656,7 @@ impl<'a> Preprocessor<'a> {
             Some("GCC") if is_gcc_diagnostic_candidate(tokens, src) => {
                 self.dispatch_gcc_diagnostic_pragma(span, tokens, src);
             }
-            Some("pack") if self.session.opts.gnu_pragma_pack => {
+            Some("pack") if self.track_pack_events || self.session.opts.gnu_pragma_pack => {
                 self.dispatch_pack_pragma(tokens, src);
             }
             _ => {
@@ -1531,10 +1748,22 @@ impl<'a> Preprocessor<'a> {
     }
 
     fn dispatch_pack_pragma(&mut self, tokens: &[PpToken], src: &str) {
-        match parse_pack_pragma(tokens, src) {
+        let parsed = parse_pack_pragma(tokens, src);
+        if self.track_pack_events {
+            let event = match parsed {
+                Some(PackPragma::Push(value)) => Some(PackPragmaEvent::Push(value)),
+                Some(PackPragma::Pop) => Some(PackPragmaEvent::Pop),
+                Some(PackPragma::Set(value)) => Some(PackPragmaEvent::Set(value)),
+                None => None,
+            };
+            if let Some(event) = event { self.pack_events.push((0, event)); }
+        }
+        match parsed {
             Some(PackPragma::Push(value)) => {
                 self.pragma_pack_stack.push(self.pragma_pack);
-                self.pragma_pack = value;
+                if let Some(value) = value {
+                    self.pragma_pack = Some(value);
+                }
             }
             Some(PackPragma::Pop) => {
                 self.pragma_pack = self.pragma_pack_stack.pop().flatten();
@@ -1547,7 +1776,7 @@ impl<'a> Preprocessor<'a> {
     }
 
     fn apply_pragma_pack(&mut self, tokens: Vec<PpToken>, traces: &mut Vec<Option<Arc<expand::ExpansionFrame>>>) -> Vec<PpToken> {
-        if self.pragma_pack != Some(1) {
+        if self.track_pack_events || !self.session.opts.gnu_pragma_pack || self.pragma_pack != Some(1) {
             return tokens;
         }
         let packed_attr = self.packed_attribute_tokens();
@@ -3233,6 +3462,41 @@ mod run_tests {
         let diags = cap.diagnostics();
         assert_eq!(diags.len(), 1, "exactly one E0027 expected, got {diags:?}");
         assert_eq!(diags[0].code, Some(E0027));
+    }
+
+    #[test]
+    fn equivalent_implementation_predefined_repetition_is_benign() {
+        let (mut sess, id, cap) = seed(
+            "#define __INT64_C(c) c ## L\n#define __SIZEOF_POINTER__ 8\n__INT64_C(7)\n");
+        let constructor = sess.interner.intern("__INT64_C");
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        assert_eq!(joined_text(&pp, &out), "7L");
+        assert!(pp.macros.get(constructor).unwrap().is_predefined);
+        assert!(cap.diagnostics().is_empty(), "{:?}", cap.diagnostics());
+    }
+
+    #[test]
+    fn changed_target_or_identical_standard_predefined_is_rejected() {
+        use rcc_errors::codes::E0027;
+        let (mut sess, id, cap) = seed(
+            "#define __INT64_C(c) c ## LL\n#define __STDC__ 1\n__INT64_C(7)\n");
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        assert_eq!(joined_text(&pp, &out), "7L");
+        let diags = cap.diagnostics();
+        assert_eq!(diags.len(), 2, "{diags:?}");
+        assert!(diags.iter().all(|diag| diag.code == Some(E0027)));
+    }
+
+    #[test]
+    fn hosted_header_can_undef_and_replace_target_constructor() {
+        let (mut sess, id, cap) = seed(
+            "#undef __INT64_C\n#ifdef __INT64_C\n#error still defined\n#endif\n#define __INT64_C(c) c ## L\n__INT64_C(7)\n#undef __SIZEOF_POINTER__\n#ifdef __SIZEOF_POINTER__\n#error still defined\n#endif\n");
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        assert_eq!(joined_text(&pp, &out), "7L");
+        assert!(cap.diagnostics().is_empty(), "{:?}", cap.diagnostics());
     }
 
     #[test]

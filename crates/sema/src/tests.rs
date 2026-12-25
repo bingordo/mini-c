@@ -59,6 +59,50 @@ fn c99_func_is_a_const_static_array_with_one_function_scoped_identity() {
     reject("int n=sizeof __func__;", "undeclared identifier");
 }
 
+#[test]
+fn gnu_pretty_function_aliases_c99_func() {
+    let items = check(concat!(
+        "int worker(void){return sizeof __PRETTY_FUNCTION__;}",
+        "const char *label(void){return __PRETTY_FUNCTION__;}"
+    )).expect("__PRETTY_FUNCTION__ aliases __func__ in C");
+    let CheckedItem::Function(worker) = &items[0] else {panic!("worker")};
+    let CheckedStmt::Block(statements) = &worker.body else {panic!("worker block")};
+    let CheckedStmt::Return(Some(size)) = &statements[0] else {panic!("worker return")};
+    assert_eq!(const_eval::evaluate(size, Target::default()), Ok(7));
+    let CheckedItem::Function(label) = &items[1] else {panic!("label")};
+    let CheckedStmt::Block(statements) = &label.body else {panic!("label block")};
+    let CheckedStmt::Return(Some(pointer)) = &statements[0] else {panic!("label return")};
+    let CheckedExprKind::ArrayDecay(inner) = &pointer.kind else {
+        panic!("__PRETTY_FUNCTION__ must decay to const char * in value context");
+    };
+    assert!(matches!(&inner.kind, CheckedExprKind::Name(name)
+        if name == &implicit_function_name_symbol("label")));
+
+    check("int f(void){return __PRETTY_FUNCTION__==__func__;}").unwrap();
+    reject("int f(void){__PRETTY_FUNCTION__[0]='x';return 0;}", "modifiable");
+    reject("int f(void){int __PRETTY_FUNCTION__;return 0;}", "duplicate declaration");
+    reject("int n=sizeof __PRETTY_FUNCTION__;", "undeclared identifier");
+}
+
+#[test]
+fn extern_object_asm_label_is_checked_and_preserved() {
+    let items = check(
+        "extern int environ_alias __asm__(\"environ\"); extern int environ_alias __asm__(\"environ\");"
+    ).unwrap();
+    let CheckedItem::Declaration(first) = &items[0] else { panic!("expected decl"); };
+    let CheckedItem::Declaration(second) = &items[1] else { panic!("expected decl"); };
+    assert_eq!(first.asm_label.as_deref(), Some("environ"));
+    assert_eq!(second.asm_label.as_deref(), Some("environ"));
+    reject(
+        "extern int x __asm__(\"a\"); extern int x __asm__(\"b\");",
+        "conflicting asm linkage symbol",
+    );
+    reject(
+        "extern int x __asm__(\"a\") = 1;",
+        "extern object declaration",
+    );
+}
+
 /// The semantic checker preserves C11 atomic integer object storage
 /// identity. Native codegen must still admit those effects separately.
 #[test]
@@ -2029,19 +2073,29 @@ fn enumerators_constant_expressions_and_scope() {
     assert_eq!(value.ty, CType::int());
     assert!(matches!(&value.initializer, Some(CheckedExpr { kind: CheckedExprKind::EnumConstant(9), .. })));
     check("int main(void) { enum Local { A=-1, B, C=B+4 }; enum Local x=C; return x-A-5; }").unwrap();
-    reject("enum Bad { A=2147483648 };", "exceeds supported signed int range");
+    check("enum Wide { A=2147483648 }; enum Wide x=A;").unwrap();
     reject("enum Bad { A, A };", "multiple definitions");
     reject("int Same; enum Bad { Same };", "conflicting declaration");
     reject("struct Tag; enum Tag { E };", "conflicting tag kind");
 }
 
 #[test]
-fn enum_tag_reference_uses_scalar_int_type() {
+fn enum_tag_reference_uses_compatible_integer_type() {
     let items = check("enum Status { A=3 }; enum Status inc(enum Status x) { return x+1; }").unwrap();
     let CheckedItem::Function(f) = &items[1] else { panic!("function expected") };
+    let uint = CType::Integer { rank: IntRank::Int, unsigned: true };
     assert_eq!(f.signature, CType::Function {
-        result: Box::new(CType::int()), params: vec![CType::int()],
+        result: Box::new(uint.clone()), params: vec![uint],
     });
+}
+
+#[test]
+fn wide_enum_object_layout() {
+    let items = check("enum E { A=-1099511627775LL, B=1099511627775LL }; enum E x=B;").unwrap();
+    let CheckedItem::Declaration(x) = &items[1] else { panic!("enum object expected") };
+    assert_eq!(x.ty, CType::Integer { rank: IntRank::Long, unsigned: false });
+    assert_eq!(x.ty.size_bytes(Target::default()), Some(8));
+    check("enum U { C=4294967295U, D }; enum U x=D;").unwrap();
 }
 
 #[test]
@@ -2059,6 +2113,60 @@ fn tag_completion_rolls_back_after_failed_function() {
     assert!(checker.check_item_recovering(item).is_err());
     assert!(checker.tag_definitions.borrow().is_empty());
     assert_eq!(checker.tags.borrow().len(), 1);
+}
+
+#[test]
+fn check_item_recovering_rolls_back_and_commits_tags_and_definitions() {
+    let mut checker = Checker::new(Target::default()).unwrap();
+
+    // Forward-declare an incomplete file-scope struct tag.
+    let fwd = Parser::new("struct Existing;").next_item().unwrap().unwrap();
+    checker.check_item_recovering(fwd).unwrap();
+    let existing_id = checker.tags.borrow()[0]["Existing"].identity;
+    assert!(checker.tags.borrow()[0]["Existing"].complete.is_none());
+    assert!(!checker.tag_definitions.borrow().contains_key(&existing_id));
+
+    // A failing declaration that completes `struct Existing` and introduces
+    // a new `struct NewTag` must roll both back cleanly.
+    let bad_decl = Parser::new(
+        "struct Existing { int x; } f(struct NewTag { int y; } p) { return missing; }"
+    ).next_item().unwrap().unwrap();
+    assert!(checker.check_item_recovering(bad_decl).is_err());
+    assert_eq!(checker.tags.borrow().len(), 1);
+    assert_eq!(checker.tags.borrow()[0]["Existing"].identity, existing_id);
+    assert!(checker.tags.borrow()[0]["Existing"].complete.is_none());
+    assert!(!checker.tags.borrow()[0].contains_key("NewTag"));
+    assert!(checker.tag_definitions.borrow().is_empty());
+
+    // A failing enum definition in a file-scope item must also roll back.
+    let bad_enum = Parser::new("enum E { A = 1, B = missing_const };")
+        .next_item().unwrap().unwrap();
+    assert!(checker.check_item_recovering(bad_enum).is_err());
+    assert!(!checker.tags.borrow()[0].contains_key("E"));
+    assert!(checker.tag_definitions.borrow().is_empty());
+
+    // A failing `check_item_diagnostics` must roll back tag mutations too.
+    let bad_diag = Parser::new(
+        "struct Existing { int x; } g(void) { struct Inner { int z; }; return missing; }"
+    ).next_item().unwrap().unwrap();
+    assert!(!checker.check_item_diagnostics(bad_diag, 4).is_empty());
+    assert_eq!(checker.tags.borrow().len(), 1);
+    assert!(checker.tags.borrow()[0]["Existing"].complete.is_none());
+    assert!(checker.tag_definitions.borrow().is_empty());
+
+    // A succeeding `check_item_recovering` commits the completion and new tag.
+    let good_decl = Parser::new("struct Existing { int x; };")
+        .next_item().unwrap().unwrap();
+    checker.check_item_recovering(good_decl).unwrap();
+    assert!(checker.tags.borrow()[0]["Existing"].complete.is_some());
+    assert!(checker.tag_definitions.borrow().contains_key(&existing_id));
+
+    let good_enum = Parser::new("enum E { A = 1, B = 2 };")
+        .next_item().unwrap().unwrap();
+    checker.check_item_recovering(good_enum).unwrap();
+    let enum_id = checker.tags.borrow()[0]["E"].identity;
+    assert!(checker.tags.borrow()[0]["E"].complete.is_some());
+    assert!(checker.tag_definitions.borrow().contains_key(&enum_id));
 }
 
 #[test]
@@ -5390,10 +5498,23 @@ fn aggregate_alignment_uses_shared_tag_and_typename_layout() {
             }
         }
     }
+    for (kind, members, requested, size) in [
+        ("struct", "char c;", 2, 2),
+        ("struct", "char c; int x;", 8, 8),
+        ("struct", "char c; char d;", 8, 8),
+        ("union", "char c; int x;", 8, 8),
+        ("struct", "int x;", 16, 16),
+        ("struct", "char c; int x;", 32, 32),
+        ("union", "char c; int x;", 64, 64),
+    ] {
+        let source = format!("typedef {kind} R {{ {members} }} __attribute__((aligned({requested}))) R_t; typedef char a[(_Alignof(R_t)=={requested})?1:-1]; typedef char b[(sizeof(R_t)=={size})?1:-1]; typedef char c[(sizeof(R_t[3])==3*{size})?1:-1];");
+        check(&source).unwrap();
+    }
+    check("struct R { char c; } __attribute__((aligned(8))); struct Outer { char c; struct R r; char d; }; typedef char a[(_Alignof(struct Outer)==8)?1:-1]; typedef char b[(sizeof(struct Outer)==24)?1:-1];").unwrap();
+    check("struct R { char c; } __attribute__((aligned(32))); struct Outer { char c; struct R r; char d; }; typedef char a[(_Alignof(struct Outer)==32)?1:-1]; typedef char b[(sizeof(struct Outer)==96)?1:-1];").unwrap();
     for invalid in [
         "struct R { int x; } __attribute__((aligned(3)));",
         "union R { long x; } __attribute__((aligned(0)));",
-        "struct R { int x; } __attribute__((aligned(16)));",
     ] {
         assert!(check(invalid).is_err(), "unsupported alignment accepted: {invalid}");
     }
@@ -5483,6 +5604,262 @@ fn gnu_case_ranges_are_compact_checked_intervals(){
     reject("int f(int x){switch(x){case 1 ... x:break;}return 0;}","integer constant expression");
 }
 
+
+#[test]
+fn enum_unsigned_64bit_boundaries() {
+    let items = check("enum U { A=18446744073709551614ULL, B }; enum U x=B;").unwrap();
+    let CheckedItem::Declaration(x) = &items[1] else { panic!("enum object expected") };
+    assert_eq!(x.ty, CType::Integer { rank: IntRank::Long, unsigned: true });
+    assert!(matches!(&x.initializer, Some(CheckedExpr {
+        kind: CheckedExprKind::EnumConstant(18446744073709551615), ..
+    })));
+    check("enum U { A=18446744073709551615ULL, B=A-1 }; enum U x=B;").unwrap();
+    reject("enum U { A=18446744073709551615ULL, B };", "enumerator value out of range");
+    reject("enum U { A=-1, B=18446744073709551615ULL };", "enum range has no compatible integer type");
+}
+
+#[test]
+fn gnu_increased_member_alignment_preserves_member_type_and_layout() {
+    check("struct A { unsigned char a __attribute__((aligned(8))); }; typedef char s[sizeof(struct A)==8?1:-1]; typedef char a[_Alignof(struct A)==8?1:-1];").unwrap();
+    check("struct B { _Bool a; signed char b __attribute__((aligned(8))); }; typedef char s[sizeof(struct B)==16?1:-1]; typedef char a[_Alignof(struct B)==8?1:-1];").unwrap();
+    check("union U { char c __attribute__((aligned(8))); }; typedef char s[sizeof(union U)==8?1:-1];").unwrap();
+}
+
+#[test]
+fn variadic_definition_signature_and_va_builtins() {
+    use mini_c_syntax::ast::FloatRank;
+    let source = r#"
+        typedef __builtin_va_list va_list;
+        int collect(int count, ...) {
+            va_list ap;
+            __builtin_va_start(ap, count);
+            long double value = __builtin_va_arg(ap, long double);
+            __builtin_va_end(ap);
+            return (int)value;
+        }
+    "#;
+    let items = check(source).unwrap();
+    let CheckedItem::Function(function) = &items[1] else {
+        panic!("expected variadic function definition");
+    };
+    let CType::VariadicFunction { result, params } = &function.signature else {
+        panic!("expected variadic signature, got {:?}", function.signature);
+    };
+    assert_eq!(**result, CType::int());
+    assert_eq!(params, &vec![CType::int()]);
+    let CheckedStmt::Block(statements) = &function.body else {
+        panic!("expected function body");
+    };
+    let CheckedStmt::Expr(Some(start)) = &statements[1] else {
+        panic!("expected va_start expression statement");
+    };
+    assert_eq!(start.ty, CType::Void);
+    let CheckedExprKind::BuiltinVaStart(start_list) = &start.kind else {
+        panic!("expected checked va_start, got {:?}", start.kind);
+    };
+    let CType::Pointer(tag) = start_list.ty.unqualified() else {
+        panic!("va_start list must normalize to a pointer");
+    };
+    assert!(matches!(tag.unqualified(), CType::Struct { tag: Some(name), .. }
+        if name == "__va_list_tag"));
+    assert_eq!(start_list.category, Category::Value);
+
+    let CheckedStmt::Decl(value) = &statements[2] else {
+        panic!("expected long double local");
+    };
+    let arg = value.initializer.as_ref().unwrap();
+    assert_eq!(arg.ty, CType::Floating(FloatRank::LongDouble));
+    assert_eq!(arg.category, Category::Value);
+    let CheckedExprKind::BuiltinVaArg { list } = &arg.kind else {
+        panic!("expected checked va_arg, got {:?}", arg.kind);
+    };
+    assert!(matches!(list.ty.unqualified(), CType::Pointer(tag)
+        if matches!(tag.unqualified(), CType::Struct { tag: Some(name), .. }
+            if name == "__va_list_tag")));
+
+    let CheckedStmt::Expr(Some(end)) = &statements[3] else {
+        panic!("expected va_end expression statement");
+    };
+    assert_eq!(end.ty, CType::Void);
+    assert!(matches!(&end.kind, CheckedExprKind::BuiltinVaEnd(list)
+        if matches!(list.ty.unqualified(), CType::Pointer(tag)
+            if matches!(tag.unqualified(), CType::Struct { tag: Some(name), .. }
+                if name == "__va_list_tag"))));
+}
+
+#[test]
+fn va_builtins_require_variadic_definition_and_va_list_operand() {
+    for source in [
+        "typedef __builtin_va_list va_list; int f(int x) { va_list ap; __builtin_va_start(ap, x); return 0; }",
+        "typedef __builtin_va_list va_list; int f(int x) { va_list ap; __builtin_va_arg(ap, int); return 0; }",
+        "typedef __builtin_va_list va_list; int f(int x) { va_list ap; __builtin_va_end(ap); return 0; }",
+    ] {
+        reject(source, "variadic function definition");
+    }
+    for source in [
+        "int f(int count, ...) { int x = 0; __builtin_va_start(x, count); return 0; }",
+        "int f(int count, ...) { int x = 0; __builtin_va_arg(x, int); return x; }",
+        "int f(int count, ...) { int x = 0; __builtin_va_end(x); return 0; }",
+    ] {
+        reject(source, "__builtin_va_list");
+    }
+    reject("int f(int count, ...) { long double x = __builtin_va_arg(1, long double); return 0; }",
+        "__builtin_va_list");
+    reject("int f(int count, ...) { unsigned long x = __builtin_va_arg(missing, unsigned long); return 0; }",
+        "undeclared identifier");
+}
+
+#[test]
+fn va_arg_rejects_invalid_object_types_and_checks_second_va_start_argument() {
+    for (ty, message) in [
+        ("void", "complete non-array object type"),
+        ("int[2]", "complete non-array object type"),
+        ("struct Missing", "incomplete struct, union or enum tag"),
+    ] {
+        let source = format!(
+            "typedef __builtin_va_list va_list; int f(int count, ...) {{ \
+             va_list ap; __builtin_va_arg(ap, {ty}); return 0; }}"
+        );
+        reject(&source, message);
+    }
+    let items = check(
+        "typedef __builtin_va_list va_list; int f(int count, ...) { \
+         va_list ap; __builtin_va_start(ap, count + 1); return 0; }"
+    ).unwrap();
+    let CheckedItem::Function(function) = &items[1] else {
+        panic!("expected variadic function");
+    };
+    let CheckedStmt::Block(statements) = &function.body else {
+        panic!("expected function body");
+    };
+    let CheckedStmt::Expr(Some(start)) = &statements[1] else {
+        panic!("expected va_start expression statement");
+    };
+    let CheckedExprKind::BuiltinVaStart(list) = &start.kind else {
+        panic!("expected checked va_start");
+    };
+    assert!(matches!(list.kind, CheckedExprKind::ArrayDecay(_)));
+    reject(
+        "typedef __builtin_va_list va_list; int f(int count, ...) { \
+         va_list ap; __builtin_va_start(ap, missing); return 0; }",
+        "undeclared identifier");
+}
+
+#[test]
+fn portable_bitmanip_builtins_preserve_width_arity_and_checked_operands() {
+    use builtins::BitManipKind::*;
+    for (name,kind,bits,arity) in [
+        ("__builtin_pdep32",Pdep,32,2),("__builtin_pdep64",Pdep,64,2),
+        ("__builtin_pext32",Pext,32,2),("__builtin_pext64",Pext,64,2),
+        ("__builtin_bextr32",Bextr,32,3),("__builtin_bextr64",Bextr,64,3),
+        ("__builtin_bzhi32",Bzhi,32,2),("__builtin_bzhi64",Bzhi,64,2),
+    ] {
+        let args=if arity==3 {"1,2,3"} else {"1,2"};
+        let return_ty=if bits==64 {"unsigned long"} else {"unsigned"};
+        let source=format!("{return_ty} f(void){{return {name}({args});}}");
+        let items=check(&source).unwrap();
+        let CheckedItem::Function(fun)=&items[0] else {panic!("function")};
+        let CheckedStmt::Block(stmts)=&fun.body else {panic!("block")};
+        let CheckedStmt::Return(Some(result))=&stmts[0] else {panic!("return")};
+        let CheckedExprKind::BuiltinBitManip(actual,width,operands)=&result.kind else {panic!("bitmanip: {:?}",result.kind)};
+        assert_eq!((*actual,*width,operands.len()),(kind,bits,arity));
+        assert!(operands.iter().all(|op|matches!(op.ty.unqualified(),
+            CType::Integer{unsigned:true,..})));
+        reject(&format!("unsigned f(void){{return {name}(1);}}"),"expects exactly");
+    }
+}
+
+#[test]
+fn shared_hosted_termination_builtins() {
+    for (source, symbol, count) in [
+        ("void f(void){__builtin_abort();}", "abort", 0),
+        ("void f(void){__builtin_exit(7L);}", "exit", 1),
+    ] {
+        let items = check(source).unwrap();
+        let CheckedItem::Function(fun) = &items[0] else { panic!("function"); };
+        let CheckedStmt::Block(stmts) = &fun.body else { panic!("body"); };
+        let CheckedStmt::Expr(Some(expr)) = &stmts[0] else { panic!("expression"); };
+        assert_eq!(expr.ty, CType::Void);
+        let CheckedExprKind::Call(callee, args) = &expr.kind else { panic!("call"); };
+        assert!(matches!(&callee.kind, CheckedExprKind::Name(name)
+            if runtime_builtin_callee(name).is_some_and(|spec| spec.library_symbol == symbol)));
+        let checker = Checker::new(Target::default()).unwrap();
+        assert!(checker.direct_callee_noreturn(callee));
+        assert_eq!(args.len(), count);
+        for arg in args { assert_eq!(arg.ty, CType::int()); }
+    }
+    reject("void f(void){__builtin_abort(1);}", "expects exactly 0 arguments");
+    reject("void f(void){__builtin_exit();}", "expects exactly 1 arguments");
+    reject("void f(void){__builtin_exit((void*)0);}", "incompatible");
+    check("int exit(int); int f(void){return exit(7);}").unwrap();
+}
+
+#[test]
+fn builtin_unreachable_contract() {
+    for source in [
+        "void f(void){__builtin_unreachable();}",
+        "int f(int x){ if (x) return x; __builtin_unreachable(); }",
+    ] {
+        let items = check(source).unwrap();
+        let CheckedItem::Function(fun) = &items[0] else { panic!("function"); };
+        let CheckedStmt::Block(stmts) = &fun.body else { panic!("body"); };
+        let stmt = if stmts.len() == 1 { &stmts[0] } else { &stmts[1] };
+        let CheckedStmt::Expr(Some(expr)) = stmt else { panic!("expression"); };
+        assert_eq!(expr.ty, CType::Void);
+        assert!(matches!(expr.kind, CheckedExprKind::BuiltinUnreachable));
+    }
+    reject("void f(void){__builtin_unreachable(1);}", "expects exactly 0 arguments");
+    reject("int f(void){return __builtin_unreachable();}", "incompatible");
+}
+
+#[test]
+fn asm_cpuid_contract_accepts_only_reviewed_shape() {
+    for src in [
+        r#"unsigned int f(unsigned int leaf, unsigned int subleaf) {
+            unsigned int eax, ebx, ecx, edx;
+            __asm__("cpuid" : "=a" (eax), "=b" (ebx), "=c" (ecx), "=d" (edx) : "a" (leaf), "c" (subleaf));
+            return eax ^ ebx ^ ecx ^ edx;
+        }"#,
+        r#"int f(int leaf, int subleaf) {
+            int eax, ebx, ecx, edx;
+            __asm__("  cpuid  " : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(leaf), "c"(subleaf));
+            return eax;
+        }"#,
+    ] {
+        let items = check(src).expect("reviewed cpuid extended asm should pass sema");
+        let CheckedItem::Function(fun) = &items[0] else { panic!("function expected") };
+        let CheckedStmt::Block(stmts) = &fun.body else { panic!("block expected") };
+        let asm = stmts.iter().find(|s| matches!(s, CheckedStmt::ExtendedAsm { .. }))
+            .expect("extended asm expected");
+        let CheckedStmt::ExtendedAsm { template, outputs, inputs, clobbers, .. } = asm else { unreachable!() };
+        assert_eq!(template.trim(), "cpuid");
+        assert_eq!(outputs.iter().map(|o| o.constraint.as_str()).collect::<Vec<_>>(), ["=a", "=b", "=c", "=d"]);
+        assert_eq!(inputs.iter().map(|i| i.constraint.as_str()).collect::<Vec<_>>(), ["a", "c"]);
+        assert!(clobbers.is_empty());
+    }
+    for src in [
+        // Wrong template
+        r#"unsigned int f(unsigned int l, unsigned int s) { unsigned int a,b,c,d; __asm__("cpuid; nop" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l), "c"(s)); return a; }"#,
+        // Wrong output constraints
+        r#"unsigned int f(unsigned int l, unsigned int s) { unsigned int a,b,c,d; __asm__("cpuid" : "=a"(a), "=d"(d), "=c"(c), "=b"(b) : "a"(l), "c"(s)); return a; }"#,
+        // Wrong input constraints
+        r#"unsigned int f(unsigned int l, unsigned int s) { unsigned int a,b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l), "d"(s)); return a; }"#,
+        // Missing input
+        r#"unsigned int f(unsigned int l) { unsigned int a,b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l)); return a; }"#,
+        // Non-32-bit output
+        r#"unsigned int f(unsigned int l, unsigned int s) { unsigned long a; unsigned int b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l), "c"(s)); return b; }"#,
+        // Non-32-bit input
+        r#"unsigned int f(unsigned long l, unsigned int s) { unsigned int a,b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l), "c"(s)); return a; }"#,
+        // Incompatible GP clobber
+        r#"unsigned int f(unsigned int l, unsigned int s) { unsigned int a,b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l), "c"(s) : "eax"); return a; }"#,
+        // Const output
+        r#"unsigned int f(unsigned int l, unsigned int s) { const unsigned int a=0; unsigned int b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l), "c"(s)); return b; }"#,
+    ] {
+        assert!(check(src).is_err(), "accepted invalid cpuid asm: {src}");
+    }
+}
+
+
 #[test]
 fn recovery_suppresses_invalid_local_dependency_chains() {
     let mut parser = Parser::new_with_spans(
@@ -5531,4 +5908,17 @@ fn recovery_valid_global_redeclaration_restores_binding() {
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(checker.global("bad").is_some());
     assert!(checker.global("f").is_some());
+}
+
+#[test]
+fn recovery_rejects_attributes_from_damaged_function() {
+    let source = "void f(void); __attribute__((noreturn)) void f(void) { missing; } void good(void);";
+    let mut parser = Parser::new_with_spans(source);
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let errors = diagnose_stream_recovering(&mut parser, &mut checker, 10);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].message.contains("missing"));
+    assert!(checker.global("f").is_some());
+    assert!(!checker.symbol_attributes("f").noreturn);
+    assert!(checker.global("good").is_some());
 }

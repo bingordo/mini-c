@@ -29,12 +29,14 @@ pub(super) fn check(
 ) -> Result<(), String> {
     let stream = stream::start(Path::new(path), &config.args)?;
     let origins = Rc::new(RefCell::new(TokenOrigins::default()));
-    let source = CppTokens::new(stream, Rc::clone(&origins));
+    let pack_policy = Rc::new(RefCell::new(mini_c_syntax::pack::SourcePackPolicy::default()));
+    let source = CppTokens::new(stream, Rc::clone(&origins)).with_pack_policy(Rc::clone(&pack_policy));
     // Unknown end offset is updated from the actually pulled tokens.
     let mut parser = Parser::from_parser_token_source(source, 0)
         .with_expression_spans().with_gnu_extensions(mode);
     let mut checker = Checker::new(Target::default())
         .expect("valid default target");
+    checker.set_shared_pack_policy(pack_policy);
     if let Some(limit) = max_errors {
         let errors = mini_c_sema::diagnose_stream_recovering(
             &mut parser, &mut checker, limit,

@@ -1,0 +1,10 @@
+Runtime source copy of crates/rcc_lexer from
+https://github.com/noname0310/rcc at aa7ba4115a986cd533965ae297de6490315c35cb,
+declared MIT OR Apache-2.0 in the upstream Cargo workspace.
+
+Mini-C changes only the ASCII identifier-start/continue predicates to
+accept GNU C dollar identifiers. The same lexer handles source tokens,
+macro arguments and token pasting. UCN constraints are unchanged.
+The other rcc crates remain pinned to the same upstream revision; both
+the adapter and vendored preprocessor must use this same lexer package.
+Run Mini-C's internal CPP differential and streaming tests before updating.

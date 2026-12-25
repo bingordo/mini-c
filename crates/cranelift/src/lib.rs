@@ -40,6 +40,99 @@ fn scalar_type(ty: &CType) -> Result<ir::Type> {
     }
 }
 
+/// Select memory semantics from the accessed object, not its rvalue or pointee.
+fn memory_flags(ty: &CType) -> ir::MemFlagsData {
+    ir::MemFlagsData::new().with_volatile(ty.is_volatile())
+}
+
+/// Detect volatile storage within an object, not within pointer pointees.
+fn has_volatile_storage(ty: &CType) -> bool {
+    ty.is_volatile() || match ty.unqualified() {
+        CType::Array(element, _) | CType::VariableArray(element, _) =>
+            has_volatile_storage(element),
+        CType::Struct { members, .. } | CType::Union { members, .. } =>
+            members.iter().any(|field| has_volatile_storage(&field.ty)),
+        _ => false,
+    }
+}
+
+/// Reject whole-object accesses until aggregate copy lowering preserves
+/// volatile member access widths and counts.
+fn check_aggregate_access(ty: &CType) -> Result<()> {
+    if is_aggregate(ty) && has_volatile_storage(ty) {
+        return Err("volatile aggregate memory accesses are unsupported".into());
+    }
+    Ok(())
+}
+
+fn unsupported_volatile_type(ty: &CType) -> bool {
+    match ty.unqualified() {
+        CType::Struct { members, .. } | CType::Union { members, .. } =>
+            members.iter().any(|field| unsupported_volatile_type(&field.ty)),
+        // Element accesses use ordinary checked scalar lvalues. Retain the
+        // guard for top-level qualified array typedefs until decay preserves
+        // their qualification, and for arrays of unsupported aggregates.
+        CType::Array(element, _) | CType::VariableArray(element, _) =>
+            ty.is_volatile() || unsupported_volatile_type(element),
+        CType::Pointer(inner) => unsupported_volatile_type(inner),
+        CType::Function { result, params } | CType::VariadicFunction { result, params } =>
+            unsupported_volatile_type(result) || params.iter().any(unsupported_volatile_type),
+        CType::UnprototypedFunction { result } => unsupported_volatile_type(result),
+        _ => false,
+    }
+}
+
+/// Volatile storage in an array, excluding qualifiers on pointer pointees.
+fn volatile_array_element(ty: &CType) -> bool {
+    match ty.unqualified() {
+        CType::Array(element, _) | CType::VariableArray(element, _) =>
+            volatile_array_element(element),
+        _ => ty.is_volatile(),
+    }
+}
+
+enum ArrayInitValue<'a> {
+    Expr(&'a CheckedExpr),
+    Byte(u8),
+}
+
+/// Normalize checked dense, sparse and deep array initializers into scalar
+/// stores. A later designator may replace a byte of an earlier string.
+fn collect_array_init<'a>(
+    ty: &CType, init: &'a CheckedExpr, offset: u64,
+    entries: &mut std::collections::BTreeMap<u64, ArrayInitValue<'a>>,
+) -> Result<()> {
+    if let Some(bytes) = char_array_initializer_bytes(ty, init)? {
+        for (i, byte) in bytes.into_iter().enumerate() {
+            let at = offset.checked_add(i as u64).ok_or("array initializer offset overflow")?;
+            entries.insert(at, ArrayInitValue::Byte(byte));
+        }
+        return Ok(());
+    }
+    let mut child = |path: &[usize], value: &'a CheckedExpr| -> Result<()> {
+        let (element, delta, bits) = initializer_subobject(ty, path)?;
+        if bits.is_some() { return Err("volatile array bit-field initializer unsupported".into()); }
+        collect_array_init(&element, value,
+            offset.checked_add(delta).ok_or("array initializer offset overflow")?, entries)
+    };
+    match &init.kind {
+        CheckedExprKind::Initializer(values) => {
+            for (index, value) in values.iter().enumerate() { child(&[index], value)?; }
+        }
+        CheckedExprKind::SparseInitializer(values) => {
+            for (index, value) in values { child(&[*index], value)?; }
+        }
+        CheckedExprKind::DeepInitializer(values) => {
+            for (path, value) in values { child(path, value)?; }
+        }
+        _ => {
+            scalar_type(ty)?;
+            entries.insert(offset, ArrayInitValue::Expr(init));
+        }
+    }
+    Ok(())
+}
+
 fn is_aggregate(ty: &CType) -> bool {
     matches!(ty.unqualified(), CType::Struct { .. } | CType::Union { .. })
 }
@@ -47,6 +140,13 @@ fn is_aggregate(ty: &CType) -> bool {
 /// An aggregate's ABI class, independent of whether it is returned or passed.
 /// Large objects and unaligned fields must use the MEMORY class.
 fn aggregate_class(ty: &CType) -> Result<sysv_aggregate::AggregateAbi> {
+    check_aggregate_access(ty)?;
+    // StructArgument records a byte count, not an explicit stack alignment.
+    // Until the stack argument path can transport alignment above eight
+    // bytes, do not silently use an under-aligned ABI slot.
+    if ty.align_bytes(Target::default()).is_some_and(|align| align > 8) {
+        return Err("unsupported SysV aggregate-by-value ABI: over-aligned stack transport".into());
+    }
     sysv_aggregate::classify_aggregate(ty)
 }
 
@@ -100,6 +200,10 @@ fn signature(module: &ObjectModule, ty: &CType) -> Result<ir::Signature> {
         CType::UnprototypedFunction { result } => (&[][..], result),
         _ => return Err("function declaration requires a function type".into()),
     };
+    signature_for_params(module, params, result)
+}
+
+fn signature_for_params(module: &ObjectModule, params: &[CType], result: &CType) -> Result<ir::Signature> {
     let mut sig = module.make_signature();
     // MEMORY-class results are returned into a caller-provided object. The
     // hidden pointer consumes RDI and the callee returns it in RAX.
@@ -302,6 +406,14 @@ fn static_relocation_source(expr: &CheckedExpr) -> Option<RelocationSource> {
 /// are rejected explicitly. Relocations remain separate from raw bytes.
 type StaticAggregate = (Vec<u8>, Vec<(u32, RelocationSource)>);
 
+fn static_fp_initializer_bytes(ty: &CType, init: &CheckedExpr) -> Result<Option<Vec<u8>>> {
+    match ty.unqualified() {
+        CType::Floating(FloatRank::Float) => Ok(Some((mini_c_sema::const_eval::evaluate_float(init, Target::default())? as f32).to_le_bytes().to_vec())),
+        CType::Floating(FloatRank::Double) => Ok(Some(mini_c_sema::const_eval::evaluate_float(init, Target::default())?.to_le_bytes().to_vec())),
+        _ => Ok(None),
+    }
+}
+
 fn static_initializer_bytes(
     ty: &CType, init: &CheckedExpr,
 ) -> Result<Option<StaticAggregate>> {
@@ -423,6 +535,8 @@ fn static_initializer_bytes(
             _ => {
                 if let Some(string) = char_array_initializer_bytes(ty, init)? {
                     out[offset..end].copy_from_slice(&string);
+                } else if let Some(bytes) = static_fp_initializer_bytes(ty, init)? {
+                    out[offset..end].copy_from_slice(&bytes);
                 } else if ty.is_integer() {
                     let value = mini_c_sema::const_eval::evaluate(init, Target::default())
                         .map_err(|e| format!("nonconstant aggregate initializer: {e}"))?;
@@ -582,6 +696,7 @@ impl Compiler {
             CheckedExprKind::StaticCompoundLiteral { symbol, initializer } => {
                 if !self.data.contains_key(symbol) {
                     self.declare_object(CheckedDecl {
+                        symbol_attributes: Default::default(),
                         runtime_bounds: Box::default(),
                         name: symbol.clone(),
                         storage: StorageClass::Static,
@@ -628,6 +743,8 @@ impl Compiler {
         let mut aggregate_relocations = Vec::new();
         let initialized = if let Some(init) = &decl.initializer {
             if let Some(bytes) = char_array_initializer_bytes(&decl.ty, init)? {
+                Some(bytes)
+            } else if let Some(bytes) = static_fp_initializer_bytes(&decl.ty, init)? {
                 Some(bytes)
             } else if let Some((bytes, relocations)) =
                 static_initializer_bytes(&decl.ty, init)?
@@ -720,7 +837,7 @@ impl Compiler {
         } else {
             ClLinkage::Import
         };
-        let id = self.module.declare_data(&name, linkage, true, thread_local)
+        let id = self.module.declare_data(decl.asm_label.as_deref().unwrap_or(&name), linkage, true, thread_local)
             .map_err(|e| format!("declaring global '{name}': {e}"))?;
         self.data.insert(name, KnownData {
             id, ty: decl.ty, linkage: decl.linkage, thread_local, initialized,
@@ -746,6 +863,15 @@ impl Compiler {
 
     /// Register declarations and compile one complete checked function.
     pub fn add(&mut self, item: CheckedItem) -> Result<()> {
+        // Do not silently emit strong/default-visible symbols for unsupported ELF attributes.
+        let attributes = match &item {
+            CheckedItem::Declaration(d) => d.symbol_attributes,
+            CheckedItem::Function(f) => f.symbol_attributes,
+            _ => Default::default(),
+        };
+        if attributes.has_elf_annotations() {
+            return Err("Cranelift does not yet support GNU ELF symbol attributes".into());
+        }
         // Type-only declarations have already been checked and emit no
         // storage, ABI signature or memory operation. Keep the checker-owned
         // qualifier intact; any subsequent executable use is checked below.
@@ -762,11 +888,8 @@ impl Compiler {
                 return Ok(());
             }
         }
-        // Volatile reads and writes are observable C side effects.
-        // Never emit an ordinary load/store in lieu of a volatile operation.
-        // The canonical native TypeId IR support is compiler#1047.
-        if item.contains_volatile_type() {
-            return Err("native volatile memory accesses are unsupported until compiler IR #1047".into());
+        if item.contains_memory_qualifier(unsupported_volatile_type) {
+            return Err("volatile aggregate memory accesses are unsupported".into());
         }
         // Checked C11 atomic integer types retain their distinct storage
         // contract through semantic analysis. Do not let ordinary Cranelift
@@ -824,6 +947,7 @@ impl Compiler {
                 // have been seen; a non-inline or extern declaration makes
                 // this TU responsible for emitting the external definition.
                 self.add(CheckedItem::Declaration(CheckedDecl {
+                    symbol_attributes: function.symbol_attributes,
                     runtime_bounds: Box::default(),
                     storage: StorageClass::Default, is_inline: true,
                     name: function.name.clone(), ty: function.signature.clone(),
@@ -987,6 +1111,7 @@ impl Compiler {
                 unsigned: !Target::default().char_is_signed }.with_const()),
             Some(bytes_len));
         self.declare_object(CheckedDecl {
+                        symbol_attributes: Default::default(),
             runtime_bounds: Box::default(),
             storage: StorageClass::Static,
             is_inline: false,
@@ -1357,18 +1482,16 @@ struct Lower<'a> {
 }
 
 impl Lower<'_> {
-    /// Current x86-64 LP64 object model: use explicit storage for all local
-    /// objects so that aliases through &x, p[i], and *p stay coherent.
-    fn alignment(ty: &CType) -> u8 {
-        match ty.unqualified() {
-            CType::Struct { align, .. } | CType::Union { align, .. } =>
-                u8::try_from(align.trailing_zeros()).unwrap_or(3),
-            CType::Array(element, _) | CType::VariableArray(element, _) => Self::alignment(element),
-            CType::Integer { rank: IntRank::Bool | IntRank::Char, .. } => 0,
-            CType::Integer { rank: IntRank::Short, .. } => 1,
-            CType::Integer { rank: IntRank::Int, .. } => 2,
-            _ => 3,
+    /// Stack slots use the checker's exact ABI alignment. The x86-64 stack
+    /// frame is guaranteed 16-byte alignment; larger alignments need explicit
+    /// realignment support rather than an unproven slot alignment.
+    fn stack_alignment(ty: &CType) -> Result<u8> {
+        let align = ty.align_bytes(Target::default())
+            .ok_or("stack object requires complete alignment")?;
+        if !align.is_power_of_two() || align > 16 {
+            return Err("over-aligned automatic storage requires stack realignment".into());
         }
+        Ok(align.trailing_zeros() as u8)
     }
 
     /// Allocate a stack slot and bind the source name without emitting an
@@ -1380,7 +1503,7 @@ impl Lower<'_> {
             .ok_or_else(|| format!("M2.5 cannot allocate incomplete or non-object type {ty:?}"))?;
         let size = u32::try_from(size).map_err(|_| "M2.5 stack object exceeds 4GiB")?;
         let slot = b.create_sized_stack_slot(ir::StackSlotData::new(
-            ir::StackSlotKind::ExplicitSlot, size, Self::alignment(ty),
+            ir::StackSlotKind::ExplicitSlot, size, Self::stack_alignment(ty)?,
         ));
         self.scopes.last_mut().expect("scope exists").insert(name.to_owned(), Local { slot });
         Ok(())
@@ -1392,8 +1515,8 @@ impl Lower<'_> {
         // edges from an earlier declaration or parameter block.
         let address = self.object_address(b, name)?;
         if let Some(value) = value {
-            b.ins().store(ir::MemFlagsData::new(), value, address, 0);
-        } else if !matches!(ty.unqualified(), CType::Array(..) | CType::Struct { .. } | CType::Union { .. }) {
+            b.ins().store(memory_flags(ty), value, address, 0);
+        } else if !ty.is_volatile() && !matches!(ty.unqualified(), CType::Array(..) | CType::Struct { .. } | CType::Union { .. }) {
             // Deterministic choice for otherwise-indeterminate scalar locals,
             // not a promise about C uninitialized reads.
             let zero = match ty.unqualified() {
@@ -1497,7 +1620,7 @@ impl Lower<'_> {
         let rounded = stack_aggregate_size(ty)?;
         if actual == u64::from(rounded) { return Ok(source); }
         let slot = b.create_sized_stack_slot(ir::StackSlotData::new(
-            ir::StackSlotKind::ExplicitSlot, rounded, Self::alignment(ty).max(3),
+            ir::StackSlotKind::ExplicitSlot, rounded, Self::stack_alignment(ty)?.max(3),
         ));
         let address = b.ins().stack_addr(types::I64, slot, 0);
         self.copy_bytes(b, address, source, actual)?;
@@ -1616,7 +1739,7 @@ impl Lower<'_> {
                         .map_err(|_| "bit-field allocation unit too wide")?,
                 _ => return Err("bit-field requires an integer base type".into()),
             };
-            Self::store_bit_field(b, address, value, info.shift, info.width, signed, unit_bits);
+            Self::store_bit_field(b, address, value, (info.shift, info.width, signed, unit_bits), (memory_flags(ty), (0, unit_bits)), None);
             Ok(())
         } else {
             self.initialize_object(b, address, ty, init)
@@ -1629,6 +1752,50 @@ impl Lower<'_> {
         &mut self, b: &mut FunctionBuilder<'_>, address: Value,
         ty: &CType, initializer: &CheckedExpr,
     ) -> Result<()> {
+        if matches!(&initializer.kind, CheckedExprKind::Initializer(_) | CheckedExprKind::SparseInitializer(_)) {
+            if let CType::Struct { members, .. } = ty.unqualified() {
+                if members.iter().all(|m| m.bit_field.is_none() && scalar_type(&m.ty).is_ok()) {
+                    let mut entries = std::collections::BTreeMap::new();
+                    match &initializer.kind {
+                        CheckedExprKind::Initializer(values) => {
+                            entries.extend(values.iter().enumerate());
+                        }
+                        CheckedExprKind::SparseInitializer(values) => {
+                            entries.extend(values.iter().map(|(index, value)| (*index, value)));
+                        }
+                        _ => return Err("volatile aggregate memory accesses are unsupported".into()),
+                    }
+                    for (index, member) in members.iter().enumerate() {
+                        let machine_ty = scalar_type(&member.ty)?;
+                        let value = if let Some(value) = entries.get(&index) {
+                            self.expression(b, value)?
+                        } else if machine_ty == types::F32 {
+                            b.ins().f32const(ir::immediates::Ieee32::with_bits(0))
+                        } else if machine_ty == types::F64 {
+                            b.ins().f64const(ir::immediates::Ieee64::with_bits(0))
+                        } else {
+                            b.ins().iconst(machine_ty, 0)
+                        };
+                        let offset = i64::try_from(member.offset).map_err(|_| "oversized member offset")?;
+                        let addr = b.ins().iadd_imm_s(address, offset);
+                        let flags = memory_flags(&member.ty).with_volatile(ty.is_volatile() || member.ty.is_volatile());
+                        b.ins().store(flags, value, addr, 0);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        check_aggregate_access(ty)?;
+        if matches!(ty.unqualified(), CType::Array(..) | CType::VariableArray(..))
+            && has_volatile_storage(ty) && !volatile_array_element(ty)
+        {
+            return Err("volatile aggregate memory accesses are unsupported".into());
+        }
+        if matches!(ty.unqualified(), CType::Array(..) | CType::VariableArray(..))
+            && volatile_array_element(ty)
+        {
+            return self.initialize_volatile_array(b, address, ty, initializer);
+        }
         if let Some(bytes) = char_array_initializer_bytes(ty, initializer)? {
             return Self::store_array_bytes(b, address, &bytes);
         }
@@ -1711,9 +1878,78 @@ impl Lower<'_> {
                 .ok_or("incomplete struct initializer")?;
             self.copy_bytes(b, address, value, size)
         } else {
-            b.ins().store(ir::MemFlagsData::new(), value, address, 0);
+            b.ins().store(memory_flags(ty), value, address, 0);
             Ok(())
         }
+    }
+
+    /// Store each scalar element exactly once, including implicit zeros.
+    /// Zero runs are emitted as loops rather than unrolling large arrays.
+    fn initialize_volatile_array(
+        &mut self, b: &mut FunctionBuilder<'_>, address: Value,
+        ty: &CType, init: &CheckedExpr,
+    ) -> Result<()> {
+        let mut leaf = ty;
+        while let CType::Array(element, _) = leaf.unqualified() { leaf = element; }
+        let machine_ty = scalar_type(leaf)?;
+        let width = leaf.size_bytes(Target::default()).ok_or("incomplete array element")?;
+        let size = ty.size_bytes(Target::default()).ok_or("incomplete volatile array")?;
+        let flags = memory_flags(leaf);
+        let mut entries = std::collections::BTreeMap::new();
+        collect_array_init(ty, init, 0, &mut entries)?;
+        let mut cursor = 0u64;
+        for (offset, entry) in entries {
+            if offset < cursor || offset % width != 0 ||
+                offset.checked_add(width).is_none_or(|end| end > size)
+            {
+                return Err("invalid volatile array initializer offset".into());
+            }
+            Self::zero_volatile_elements(b, address, cursor, offset, width, machine_ty, flags)?;
+            let value = match entry {
+                ArrayInitValue::Expr(expr) => self.expression(b, expr)?,
+                ArrayInitValue::Byte(byte) => b.ins().iconst(machine_ty, i64::from(byte)),
+            };
+            let at = b.ins().iadd_imm_s(address,
+                i64::try_from(offset).map_err(|_| "array offset exceeds i64")?);
+            b.ins().store(flags, value, at, 0);
+            cursor = offset + width;
+        }
+        Self::zero_volatile_elements(b, address, cursor, size, width, machine_ty, flags)
+    }
+
+    fn zero_volatile_elements(
+        b: &mut FunctionBuilder<'_>, address: Value, start: u64, end: u64,
+        width: u64, ty: ir::Type, flags: ir::MemFlagsData,
+    ) -> Result<()> {
+        if start == end { return Ok(()); }
+        let start = i64::try_from(start).map_err(|_| "array offset exceeds i64")?;
+        let end = i64::try_from(end).map_err(|_| "array offset exceeds i64")?;
+        let zero = match ty {
+            types::F32 => b.ins().f32const(ir::immediates::Ieee32::with_bits(0)),
+            types::F64 => b.ins().f64const(ir::immediates::Ieee64::with_bits(0)),
+            _ => b.ins().iconst(ty, 0),
+        };
+        let offset = b.ins().iconst(types::I64, start);
+        if end - start == width as i64 {
+            let at = b.ins().iadd(address, offset);
+            b.ins().store(flags, zero, at, 0);
+            return Ok(());
+        }
+        let cursor = b.declare_var(types::I64);
+        b.def_var(cursor, offset);
+        let body = b.create_block();
+        let done = b.create_block();
+        b.ins().jump(body, &[]);
+        b.switch_to_block(body);
+        let offset = b.use_var(cursor);
+        let at = b.ins().iadd(address, offset);
+        b.ins().store(flags, zero, at, 0);
+        let next = b.ins().iadd_imm_s(offset, width as i64);
+        b.def_var(cursor, next);
+        let more = b.ins().icmp_imm_s(IntCC::UnsignedLessThan, next, end);
+        b.ins().brif(more, body, &[], done, &[]);
+        b.switch_to_block(done);
+        Ok(())
     }
 
     fn store_array_bytes(
@@ -1765,9 +2001,16 @@ impl Lower<'_> {
     fn load_bit_field(
         b: &mut FunctionBuilder<'_>, address: Value,
         shift: u8, width: u8, signed: bool, unit_bits: u8,
+        access: (ir::MemFlagsData, (i32, u8)),
     ) -> Value {
-        let unit = Self::bit_field_unit(unit_bits);
-        let raw = b.ins().load(unit, ir::MemFlagsData::new(), address, 0);
+        let raw = Self::read_bit_field_unit(b, address, unit_bits, access.0, access.1);
+        Self::extract_bit_field(b, raw, shift, width, signed, unit_bits)
+    }
+
+    fn extract_bit_field(
+        b: &mut FunctionBuilder<'_>, raw: Value,
+        shift: u8, width: u8, signed: bool, unit_bits: u8,
+    ) -> Value {
         let shifted = if shift == 0 { raw } else {
             b.ins().ushr_imm_s(raw, i64::from(shift))
         };
@@ -1786,19 +2029,24 @@ impl Lower<'_> {
     /// the narrowed logical value (including sign-extension for signed fields).
     fn store_bit_field(
         b: &mut FunctionBuilder<'_>, address: Value, value: Value,
-        shift: u8, width: u8, signed: bool, unit_bits: u8,
+        details: (u8, u8, bool, u8),
+        access: (ir::MemFlagsData, (i32, u8)), prior: Option<Value>,
     ) -> Value {
-        let unit = Self::bit_field_unit(unit_bits);
+        let (shift, width, signed, unit_bits) = details;
+        let (flags, window) = access;
         let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
         let word_mask = mask << shift;
-        let old = b.ins().load(unit, ir::MemFlagsData::new(), address, 0);
+        let old = prior.unwrap_or_else(|| Self::read_bit_field_unit(b, address, unit_bits, flags, window));
         let cleared = b.ins().band_imm_s(old, (!word_mask) as i64);
         let truncated = b.ins().band_imm_s(value, mask as i64);
         let shifted = if shift == 0 { truncated } else {
             b.ins().ishl_imm_s(truncated, i64::from(shift))
         };
         let packed = b.ins().bor(cleared, shifted);
-        b.ins().store(ir::MemFlagsData::new(), packed, address, 0);
+        let (delta, access_bits) = window;
+        let packed = if delta == 0 { packed } else { b.ins().ushr_imm_s(packed, i64::from(delta) * 8) };
+        let packed = if access_bits < unit_bits { b.ins().ireduce(Self::bit_field_unit(access_bits), packed) } else { packed };
+        b.ins().store(flags, packed, address, delta);
         if signed && width < unit_bits {
             let pad = i64::from(unit_bits - width);
             let high = b.ins().ishl_imm_s(truncated, pad);
@@ -1806,6 +2054,41 @@ impl Lower<'_> {
         } else {
             truncated
         }
+    }
+
+    // (byte displacement, memory width). Prefer the declared allocation
+    // unit, but never touch an ordinary neighboring struct member.
+    fn bit_field_window(expr: &CheckedExpr) -> Result<(i32, u8)> {
+        let CheckedExprKind::BitFieldMember(base, offset, shift, width) = &expr.kind else {
+            return Err("expected bit-field".into());
+        };
+        let (_, _, _, bits) = Self::bit_field_details(expr).ok_or("invalid bit-field")?;
+        if !expr.ty.is_volatile() { return Ok((0, bits)); }
+        let CType::Struct { members, size, .. } = base.ty.unqualified() else {
+            return Ok((0, bits));
+        };
+        for bytes in [8u64, 4, 2, 1] {
+            if bytes > u64::from(bits / 8) { continue; }
+            for delta in 0..=u64::from(bits / 8)-bytes {
+                if delta * 8 > u64::from(*shift)
+                    || (delta + bytes) * 8 < u64::from(*shift) + u64::from(*width) { continue; }
+                let begin = offset + delta;
+                let end = begin + bytes;
+                if end > *size { continue; }
+                if members.iter().any(|m| m.bit_field.is_none() && m.offset < end
+                    && m.offset.saturating_add(m.ty.size_bytes(Target::default()).unwrap_or(0)) > begin) { continue; }
+                return Ok((delta as i32, (bytes * 8) as u8));
+            }
+        }
+        Err("volatile bit-field has no safe single access window".into())
+    }
+
+    fn read_bit_field_unit(b: &mut FunctionBuilder<'_>, address: Value,
+        bits: u8, flags: ir::MemFlagsData, window: (i32, u8)) -> Value {
+        let (delta, access_bits) = window;
+        let raw = b.ins().load(Self::bit_field_unit(access_bits), flags, address, delta);
+        let raw = if access_bits < bits { b.ins().uextend(Self::bit_field_unit(bits), raw) } else { raw };
+        if delta == 0 { raw } else { b.ins().ishl_imm_s(raw, i64::from(delta) * 8) }
     }
 
     fn bit_field_details(expr: &CheckedExpr) -> Option<(u8, u8, bool, u8)> {
@@ -1821,6 +2104,13 @@ impl Lower<'_> {
     }
 
     fn place(&mut self, b: &mut FunctionBuilder<'_>, expr: &CheckedExpr) -> Result<Value> {
+        // Select a safe access window for volatile bit-fields. The logical
+        // value retains its declared integer type; only memory width changes.
+        if let CheckedExprKind::BitFieldMember(..) = &expr.kind {
+            if expr.ty.is_volatile() {
+                Self::bit_field_window(expr)?;
+            }
+        }
         match &expr.kind {
             CheckedExprKind::Name(name) => self.object_address(b, name),
             CheckedExprKind::StaticCompoundLiteral { .. } =>
@@ -1836,7 +2126,7 @@ impl Lower<'_> {
                 let size = u32::try_from(size)
                     .map_err(|_| "compound literal stack object exceeds 4GiB")?;
                 let slot = b.create_sized_stack_slot(ir::StackSlotData::new(
-                    ir::StackSlotKind::ExplicitSlot, size, Self::alignment(&expr.ty),
+                    ir::StackSlotKind::ExplicitSlot, size, Self::stack_alignment(&expr.ty)?,
                 ));
                 let address = b.ins().stack_addr(types::I64, slot, 0);
                 self.initialize_object(b, address, &expr.ty, initializer)?;
@@ -2083,7 +2373,7 @@ impl Lower<'_> {
                     _ => Err("unsupported extended floating-point literal ABI".into()),
                 }
             },
-            CheckedExprKind::EnumConstant(n) => Ok(b.ins().iconst(scalar_type(&expr.ty)?, *n)),
+            CheckedExprKind::EnumConstant(n) => Ok(b.ins().iconst(scalar_type(&expr.ty)?, *n as i64)),
             CheckedExprKind::StringLiteral(_) | CheckedExprKind::Member(..) |
             CheckedExprKind::BitFieldMember(..) => self.place(b, expr),
             CheckedExprKind::StaticCompoundLiteral { .. } =>
@@ -2095,21 +2385,22 @@ impl Lower<'_> {
                 {
                     Ok(address)
                 } else {
-                    Ok(b.ins().load(scalar_type(&expr.ty)?, ir::MemFlagsData::new(), address, 0))
+                    Ok(b.ins().load(scalar_type(&expr.ty)?, memory_flags(&expr.ty), address, 0))
                 }
             }
             CheckedExprKind::Name(name) => self.object_address(b, name),
             CheckedExprKind::Load(inner) => {
+                check_aggregate_access(&inner.ty)?;
                 let address = self.place(b, inner)?;
                 if let Some((shift, width, signed, unit_bits)) = Self::bit_field_details(inner) {
-                    return Ok(Self::load_bit_field(b, address, shift, width, signed, unit_bits));
+                    return Ok(Self::load_bit_field(b, address, shift, width, signed, unit_bits, (memory_flags(&inner.ty), Self::bit_field_window(inner)?)));
                 }
                 if matches!(&expr.ty, CType::Struct { .. } | CType::Union { .. }) {
                     // Aggregate values are represented by their source address
                     // until the explicit copy in assignment/initialization.
                     Ok(address)
                 } else {
-                    Ok(b.ins().load(scalar_type(&expr.ty)?, ir::MemFlagsData::new(), address, 0))
+                    Ok(b.ins().load(scalar_type(&expr.ty)?, memory_flags(&inner.ty), address, 0))
                 }
             }
             CheckedExprKind::ArrayDecay(inner) => self.place(b, inner),
@@ -2126,6 +2417,87 @@ impl Lower<'_> {
             }
             CheckedExprKind::BuiltinAtomic(_) => Err(
                 "GNU atomic builtin requires native TypeId atomic legalization; Cranelift cannot emit an ordinary memory access or external call".into()),
+            CheckedExprKind::BuiltinVaStart(_) | CheckedExprKind::BuiltinVaArg { .. }
+            | CheckedExprKind::BuiltinVaEnd(_) => Err(
+                "GNU variadic builtin requires explicit native variadic-frame lowering; Cranelift cannot emit an ordinary call or memory access".into()),
+            CheckedExprKind::BuiltinUnreachable => {
+                b.ins().trap(ir::TrapCode::unwrap_user(1));
+                let dead = b.create_block();
+                b.switch_to_block(dead);
+                Ok(b.ins().iconst(types::I32, 0))
+            }
+            CheckedExprKind::BuiltinBitManip(kind,bits,operands) => {
+                use mini_c_sema::builtins::BitManipKind as B;
+                let ty=match bits {32=>types::I32,64=>types::I64,
+                    _=>return Err("unsupported bit manipulation width".into())};
+                let expected=if *kind==B::Bextr {3}else{2};
+                if operands.len()!=expected {
+                    return Err("invalid checked bit manipulation arity".into());
+                }
+                let mut values=Vec::with_capacity(operands.len());
+                for operand in operands {
+                    let value=self.integer_value(b,operand)?;
+                    if b.func.dfg.value_type(value)!=ty {
+                        return Err("bit manipulation operand width changed after checking".into());
+                    }
+                    values.push(value);
+                }
+                let zero=b.ins().iconst(ty,0);
+                let one=b.ins().iconst(ty,1);
+                let extract_range=|b:&mut FunctionBuilder<'_>,source,start,width| {
+                    let limit=b.ins().iconst(ty,i64::from(*bits));
+                    let in_range=b.ins().icmp(IntCC::UnsignedLessThan,start,limit);
+                    let shifted=b.ins().ushr(source,start);
+                    let remaining=b.ins().isub(limit,start);
+                    let shorter=b.ins().icmp(IntCC::UnsignedLessThan,width,remaining);
+                    let take=b.ins().select(shorter,width,remaining);
+                    let shift=b.ins().isub(limit,take);
+                    let all=b.ins().iconst(ty,-1);
+                    let candidate_mask=b.ins().ushr(all,shift);
+                    let nonzero=b.ins().icmp(IntCC::NotEqual,take,zero);
+                    let mask=b.ins().select(nonzero,candidate_mask,zero);
+                    let result=b.ins().band(shifted,mask);
+                    b.ins().select(in_range,result,zero)
+                };
+                Ok(match kind {
+                    B::Bextr=>extract_range(b,values[0],values[1],values[2]),
+                    B::Bzhi=>extract_range(b,values[0],zero,values[1]),
+                    B::Pext=>{
+                        let source=values[0];let control=values[1];
+                        let mut out=zero;let mut out_bit=one;
+                        for index in 0..*bits {
+                            let bit=b.ins().iconst(ty,(1u64<<index) as i64);
+                            let control_bit=b.ins().band(control,bit);
+                            let selected=b.ins().icmp(IntCC::NotEqual,control_bit,zero);
+                            let source_bit=b.ins().band(source,bit);
+                            let set=b.ins().icmp(IntCC::NotEqual,source_bit,zero);
+                            let contribution=b.ins().select(set,out_bit,zero);
+                            let contribution=b.ins().select(selected,contribution,zero);
+                            out=b.ins().bor(out,contribution);
+                            let advance=b.ins().select(selected,one,zero);
+                            out_bit=b.ins().ishl(out_bit,advance);
+                        }
+                        out
+                    }
+                    B::Pdep=>{
+                        let source=values[0];let control=values[1];
+                        let mut out=zero;let mut source_bit=one;
+                        for index in 0..*bits {
+                            let bit=b.ins().iconst(ty,(1u64<<index) as i64);
+                            let control_bit=b.ins().band(control,bit);
+                            let selected=b.ins().icmp(IntCC::NotEqual,control_bit,zero);
+                            let source_selected=b.ins().band(source,source_bit);
+                            let set=b.ins().icmp(IntCC::NotEqual,source_selected,zero);
+                            let contribution=b.ins().select(set,bit,zero);
+                            let contribution=b.ins().select(selected,contribution,zero);
+                            out=b.ins().bor(out,contribution);
+                            let advance=b.ins().select(selected,one,zero);
+                            source_bit=b.ins().ishl(source_bit,advance);
+                        }
+                        out
+                    }
+                })
+            },
             CheckedExprKind::BuiltinIsInfSign(_) =>
                 Err("GNU isinf_sign requires native TypeId FP predicate lowering".into()),
             CheckedExprKind::BuiltinIsNan(_) =>
@@ -2250,17 +2622,18 @@ impl Lower<'_> {
                 self.expression(b, right)
             }
             CheckedExprKind::Assign(lhs, rhs) => {
+                check_aggregate_access(&lhs.ty)?;
                 let address = self.place(b, lhs)?;
                 let rhs_value = self.expression(b, rhs)?;
-                if matches!(&lhs.ty, CType::Struct { .. } | CType::Union { .. }) {
+                if is_aggregate(&lhs.ty) {
                     let size = lhs.ty.size_bytes(Target::default())
                         .ok_or("incomplete struct assignment")?;
                     self.copy_bytes(b, address, rhs_value, size)?;
                     Ok(address)
                 } else if let Some((shift, width, signed, unit_bits)) = Self::bit_field_details(lhs) {
-                    Ok(Self::store_bit_field(b, address, rhs_value, shift, width, signed, unit_bits))
+                    Ok(Self::store_bit_field(b, address, rhs_value, (shift, width, signed, unit_bits), (memory_flags(&lhs.ty), Self::bit_field_window(lhs)?), None))
                 } else {
-                    b.ins().store(ir::MemFlagsData::new(), rhs_value, address, 0);
+                    b.ins().store(memory_flags(&lhs.ty), rhs_value, address, 0);
                     Ok(rhs_value)
                 }
             }
@@ -2269,11 +2642,14 @@ impl Lower<'_> {
                 // Postfix yields the loaded old value; prefix the stored new one.
                 let address = self.place(b, target)?;
                 let details = Self::bit_field_details(target);
+                let mut prior = None;
                 let old = if let Some((shift, width, signed, unit_bits)) = details {
-                    Self::load_bit_field(b, address, shift, width, signed, unit_bits)
+                    let raw = Self::read_bit_field_unit(b, address, unit_bits, memory_flags(&target.ty), Self::bit_field_window(target)?);
+                    prior = Some(raw);
+                    Self::extract_bit_field(b, raw, shift, width, signed, unit_bits)
                 } else {
                     b.ins().load(scalar_type(&target.ty)?,
-                        ir::MemFlagsData::new(), address, 0)
+                        memory_flags(&target.ty), address, 0)
                 };
                 let stored = if let CType::Pointer(element) = computation_ty {
                     let width = self.object_size(b, element)?;
@@ -2300,9 +2676,9 @@ impl Lower<'_> {
                     Self::convert(b, computed, computation_ty, &target.ty)?
                 };
                 let stored = if let Some((shift, width, signed, unit_bits)) = details {
-                    Self::store_bit_field(b, address, stored, shift, width, signed, unit_bits)
+                    Self::store_bit_field(b, address, stored, (shift, width, signed, unit_bits), (memory_flags(&target.ty), Self::bit_field_window(target)?), prior)
                 } else {
-                    b.ins().store(ir::MemFlagsData::new(), stored, address, 0);
+                    b.ins().store(memory_flags(&target.ty), stored, address, 0);
                     stored
                 };
                 Ok(if *postfix { old } else { stored })
@@ -2312,11 +2688,17 @@ impl Lower<'_> {
                 // or member expression may compute an address with side effects.
                 let address = self.place(b, lhs)?;
                 let details = Self::bit_field_details(lhs);
+                // Evaluate the RHS before reading the shared storage unit:
+                // it may modify a neighboring bit-field in that same unit.
+                let bit_rhs = if details.is_some() { Some(self.expression(b, rhs)?) } else { None };
+                let mut prior = None;
                 let old = if let Some((shift, width, signed, unit_bits)) = details {
-                    Self::load_bit_field(b, address, shift, width, signed, unit_bits)
+                    let raw = Self::read_bit_field_unit(b, address, unit_bits, memory_flags(&lhs.ty), Self::bit_field_window(lhs)?);
+                    prior = Some(raw);
+                    Self::extract_bit_field(b, raw, shift, width, signed, unit_bits)
                 } else {
                     b.ins().load(scalar_type(&lhs.ty)?,
-                        ir::MemFlagsData::new(), address, 0)
+                        memory_flags(&lhs.ty), address, 0)
                 };
                 if let CType::Pointer(element) = computation_ty {
                     // C pointer +=/-= scales by the complete element size.
@@ -2330,18 +2712,22 @@ impl Lower<'_> {
                         BinOp::Sub => b.ins().isub(old, displacement),
                         _ => return Err("invalid pointer compound operator".into()),
                     };
-                    b.ins().store(ir::MemFlagsData::new(), result, address, 0);
+                    b.ins().store(memory_flags(&lhs.ty), result, address, 0);
                     return Ok(result);
                 }
                 let left = Self::convert(b, old, &lhs.ty, computation_ty)?;
                 if matches!(computation_ty.unqualified(), CType::Floating(_)) {
-                    let right = self.expression(b, rhs)?;
+                    let right = match bit_rhs { Some(v) => v, None => self.expression(b, rhs)? };
                     let computed = Self::float_binary(b, *op, left, right)?;
                     let stored = Self::convert(b, computed, computation_ty, &lhs.ty)?;
-                    b.ins().store(ir::MemFlagsData::new(), stored, address, 0);
-                    return Ok(stored);
+                    return Ok(if let Some((shift, width, signed, unit_bits)) = details {
+                        Self::store_bit_field(b, address, stored, (shift, width, signed, unit_bits), (memory_flags(&lhs.ty), Self::bit_field_window(lhs)?), prior)
+                    } else {
+                        b.ins().store(memory_flags(&lhs.ty), stored, address, 0);
+                        stored
+                    });
                 }
-                let mut right = self.integer_value(b, rhs)?;
+                let mut right = match bit_rhs { Some(v) => v, None => self.integer_value(b, rhs)? };
                 if matches!(op, BinOp::Shl | BinOp::Shr) &&
                     b.func.dfg.value_type(right) != b.func.dfg.value_type(left)
                 {
@@ -2366,9 +2752,9 @@ impl Lower<'_> {
                 };
                 let stored = Self::convert(b, computed, computation_ty, &lhs.ty)?;
                 let stored = if let Some((shift, width, signed, unit_bits)) = details {
-                    Self::store_bit_field(b, address, stored, shift, width, signed, unit_bits)
+                    Self::store_bit_field(b, address, stored, (shift, width, signed, unit_bits), (memory_flags(&lhs.ty), Self::bit_field_window(lhs)?), prior)
                 } else {
-                    b.ins().store(ir::MemFlagsData::new(), stored, address, 0);
+                    b.ins().store(memory_flags(&lhs.ty), stored, address, 0);
                     stored
                 };
                 // Assignment expressions yield the value actually stored,
@@ -2482,7 +2868,10 @@ impl Lower<'_> {
                         result.as_ref(),
                     _ => unreachable!(),
                 };
-                let call_sig = if variadic { None } else {
+                let call_sig = if variadic {
+                    let params: Vec<_> = args.iter().map(|arg| arg.ty.clone()).collect();
+                    Some(signature_for_params(self.module, &params, result_ty)?)
+                } else {
                     Some(signature(self.module, function_ty)?)
                 };
                 // Hidden MEMORY-class return address must be the first ABI
@@ -2492,7 +2881,7 @@ impl Lower<'_> {
                         .ok_or("incomplete SysV MEMORY return aggregate")?)
                         .map_err(|_| "oversized SysV MEMORY call result")?;
                     let slot = b.create_sized_stack_slot(ir::StackSlotData::new(
-                        ir::StackSlotKind::ExplicitSlot, size, Self::alignment(result_ty),
+                        ir::StackSlotKind::ExplicitSlot, size, Self::stack_alignment(result_ty)?,
                     ));
                     Some(b.ins().stack_addr(types::I64, slot, 0))
                 } else { None };
@@ -2502,9 +2891,6 @@ impl Lower<'_> {
                 for arg in args {
                     let value = self.expression(b, arg)?;
                     if is_aggregate(&arg.ty) {
-                        if variadic {
-                            return Err("unsupported SysV aggregate-by-value ABI in variadic call".into());
-                        }
                         if matches!(call_sig.as_ref().and_then(|sig| sig.params.get(abi_index))
                             .map(|p| p.purpose),
                             Some(ir::ArgumentPurpose::StructArgument(_)))
@@ -2530,21 +2916,22 @@ impl Lower<'_> {
                     }
                 }
                 let inst = if variadic {
-                    if is_aggregate(result_ty) {
-                        return Err("unsupported aggregate result in SysV variadic or non-prototype call".into());
-                    }
-                    let mut sig = self.module.make_signature();
+                    let mut sig = call_sig.ok_or("missing variadic call signature")?;
                     let mut sse_count = 0u8;
                     let mut gp_count = 0u8;
                     let mut stack_slots = 0i32;
-                    for arg in args {
-                        let ty = scalar_type(&arg.ty)?;
+                    for param in &sig.params {
+                        if let ir::ArgumentPurpose::StructArgument(size) = param.purpose {
+                            let slots = i32::try_from(size / 8).map_err(|_| "too many SysV stack arguments")?;
+                            stack_slots = stack_slots.checked_add(slots).ok_or("too many SysV stack arguments")?;
+                            continue;
+                        }
+                        let ty = param.value_type;
                         if ty == types::F32 || ty == types::F64 {
                             if sse_count == 8 { stack_slots += 1; }
                             else { sse_count += 1; }
                         } else if gp_count == 6 { stack_slots += 1; }
                         else { gp_count += 1; }
-                        sig.params.push(AbiParam::new(ty));
                     }
                     let target = if let (CheckedExprKind::Name(name),
                         CType::VariadicFunction { .. } | CType::UnprototypedFunction { .. }) = (&callee.kind, &callee.ty)
@@ -2566,9 +2953,6 @@ impl Lower<'_> {
                                 .and_then(|n| n.checked_add(8)).ok_or("too many SysV stack arguments")?)
                         }
                     };
-                    if result_ty.unqualified() != &CType::Void {
-                        sig.returns.push(AbiParam::new(scalar_type(result_ty)?));
-                    }
                     let wrapper_name = format!("__mini_c_sysv_gpvar_{}", self.vararg_thunks.len());
                     let wrapper = self.module.declare_function(
                         &wrapper_name, ClLinkage::Import, &sig
@@ -2579,9 +2963,15 @@ impl Lower<'_> {
                 } else if let (CheckedExprKind::Name(name), CType::Function { .. }) =
                     (&callee.kind, &callee.ty)
                 {
-                    let id = self.functions.get(name)
-                        .map(|known| known.id)
-                        .ok_or_else(|| format!("missing function declaration for '{name}'"))?;
+                    let id = if let Some(spec) = mini_c_sema::runtime_builtin_callee(name) {
+                        let sig = call_sig.as_ref().ok_or("missing runtime builtin signature")?;
+                        self.module.declare_function(spec.library_symbol, ClLinkage::Import, sig)
+                            .map_err(|e| format!("declaring runtime builtin: {e}"))?
+                    } else {
+                        self.functions.get(name)
+                            .map(|known| known.id)
+                            .ok_or_else(|| format!("missing function declaration for '{name}'"))?
+                    };
                     let refid = self.module.declare_func_in_func(id, b.func);
                     b.ins().call(refid, &values)
                 } else {
@@ -2606,7 +2996,7 @@ impl Lower<'_> {
                         .ok_or("incomplete aggregate call result")?)
                         .map_err(|_| "aggregate call result too large")?;
                     let slot = b.create_sized_stack_slot(ir::StackSlotData::new(
-                        ir::StackSlotKind::ExplicitSlot, size, Self::alignment(result_ty),
+                        ir::StackSlotKind::ExplicitSlot, size, Self::stack_alignment(result_ty)?,
                     ));
                     let address = b.ins().stack_addr(types::I64, slot, 0);
                     Self::store_aggregate_registers(b, address, result_ty, &results)?;
@@ -2940,7 +3330,13 @@ impl Lower<'_> {
                 "GNU basic asm is preserved by the parser but unsupported by the Cranelift backend; use the native ASM2 path once implemented".into()
             ),
             CheckedStmt::Expr(expr) => {
-                if let Some(expr) = expr { self.expression(b, expr)?; }
+                if let Some(expr) = expr {
+                    if matches!(expr.kind, CheckedExprKind::BuiltinUnreachable) {
+                        b.ins().trap(ir::TrapCode::unwrap_user(1));
+                        return Ok(false);
+                    }
+                    self.expression(b, expr)?;
+                }
                 Ok(true)
             }
             CheckedStmt::MustTailReturn(_) => Err(
@@ -3102,6 +3498,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gnu_overaligned_static_objects_preserve_elf_alignment() {
+        use object::{Object, ObjectSection, ObjectSymbol};
+        let source = "struct S { int x; } __attribute__((aligned(32))); struct S a = { 7 }; union U { int x; char c; } __attribute__((aligned(64))); union U b;";
+        let bytes = compile_source(source).unwrap();
+        let elf = object::File::parse(bytes.as_slice()).unwrap();
+        for (name, alignment) in [("a", 32u64), ("b", 64u64)] {
+            let symbol = elf.symbols().find(|s| s.name().ok() == Some(name)).unwrap();
+            let section = elf.section_by_index(symbol.section_index().unwrap()).unwrap();
+            assert_eq!(symbol.size(), alignment);
+            assert!(section.align() >= alignment);
+            assert_eq!(symbol.address() % alignment, 0);
+        }
+    }
+
+    #[test]
+    fn gnu_overaligned_stack_and_abi_fail_closed() {
+        let prefix = "struct S { int x; } __attribute__((aligned(32))); ";
+        let local = format!("{prefix}int f(void) {{ struct S s = {{7}}; return s.x; }}");
+        assert!(compile_source(&local).unwrap_err().contains("stack realignment"));
+        let by_value = format!("{prefix}int f(struct S s) {{ return s.x; }}");
+        assert!(compile_source(&by_value).unwrap_err().contains("over-aligned stack transport"));
+    }
+
+    #[test]
     fn native_goto_compiles_direct_forward_backward_and_label_chains() {
         for source in [
             "int f(int x) { if(x) goto done; x=3; done: return x; }",
@@ -3244,6 +3664,84 @@ mod tests {
             "expected xor eax,eax; jmp rdx with target after two GP arguments");
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn gcc_variadic_stack_aggregate_interop() {
+        use std::{fs, process::Command};
+        let dir = std::env::temp_dir().join(format!("mini-c-vararg-abi-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let object = compile_source(concat!(
+            "struct S {long x[3];}; ",
+            "int g(int (*f)(int,...)) {struct S s={{11,22,33}}; ",
+            "return f(1,2,3,4,5,6,s,77);}"
+        )).unwrap();
+        fs::write(dir.join("caller.o"), object).unwrap();
+        fs::write(dir.join("callee.c"), r#"
+#include <stdarg.h>
+struct S { long x[3]; };
+extern int g(int (*f)(int,...));
+static int check(int n, ...) {
+    va_list ap;
+    va_start(ap,n);
+    int ok = n == 1;
+    for (int i=2;i<=6;i++) if (va_arg(ap,int)!=i) ok=0;
+    struct S s=va_arg(ap,struct S);
+    int tail=va_arg(ap,int);
+    va_end(ap);
+    return !(ok && s.x[0]==11 && s.x[1]==22 && s.x[2]==33 && tail==77);
+}
+int main(void) { return g(check); }
+"#).unwrap();
+        let link = Command::new("gcc").current_dir(&dir)
+            .args(["caller.o", "callee.c", "-o", "check"]).output().unwrap();
+        assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+        let status = Command::new(dir.join("check")).status().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(status.success(), "GCC variadic callee returned {status}");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn gcc_variadic_aggregate_register_and_return_interop() {
+        use std::{fs, process::Command};
+        let dir = std::env::temp_dir().join(format!("mini-c-vararg-return-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let object = compile_source(concat!(
+            "struct M {double x; long y;}; struct B {long x[3];}; ",
+            "extern struct M mixed(int,...); extern struct B big(int,...); ",
+            "int g(void) {struct M m={1.25,42}; struct M r=mixed(7,m,2.5); ",
+            "struct B b=big(9,m); ",
+            "return !(r.x==3.75 && r.y==49 && b.x[0]==9 && b.x[1]==42 && b.x[2]==125);}"
+        )).unwrap();
+        fs::write(dir.join("caller.o"), object).unwrap();
+        fs::write(dir.join("callee.c"), r#"
+#include <stdarg.h>
+struct M { double x; long y; };
+struct B { long x[3]; };
+struct M mixed(int n, ...) {
+    va_list ap; va_start(ap,n);
+    struct M m=va_arg(ap,struct M);
+    double d=va_arg(ap,double);
+    va_end(ap);
+    return (struct M){m.x+d,m.y+n};
+}
+struct B big(int n, ...) {
+    va_list ap; va_start(ap,n);
+    struct M m=va_arg(ap,struct M);
+    va_end(ap);
+    return (struct B){{n,m.y,(long)(m.x*100)}};
+}
+extern int g(void);
+int main(void) { return g(); }
+"#).unwrap();
+        let link = Command::new("gcc").current_dir(&dir)
+            .args(["caller.o", "callee.c", "-o", "check"]).output().unwrap();
+        assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+        let status = Command::new(dir.join("check")).status().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(status.success(), "GCC aggregate ABI returned {status}");
+    }
+
     #[test]
     fn c99_inline_external_definition_depends_on_all_file_declarations() {
         use object::{Object, ObjectSymbol};
@@ -3304,17 +3802,33 @@ mod tests {
     }
 
     #[test]
-    fn scalar_variadic_calls_supported_and_aggregate_abi_fails_closed() {
+    fn variadic_aggregate_results() {
+        for source in [
+            "struct S {int x;}; extern struct S f(int, ...); int g(void) {return f(1,2).x;}",
+            "struct S {long x[3];}; extern struct S f(int, ...); int g(void) {struct S s=f(1,2); return s.x[0];}",
+            "struct S {long x[3];}; int g(struct S (*f)(int,...)) {struct S s=f(1,2); return s.x[0];}",
+        ] {
+            assert!(!compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}")).is_empty());
+        }
+    }
+
+    #[test]
+    fn scalar_and_aggregate_variadic_calls_supported() {
+        compile_source("struct S {long x[3];}; int g(int (*f)(int,...)) {struct S s={{1,2,3}}; return f(1,2,3,4,5,6,s,7);}")
+            .unwrap_or_else(|e| panic!("{e}"));
         assert!(compile_source(
             "extern int printf(const char *, ...); int main(void) { return printf(\"%s\", \"hi\"); }"
         ).is_ok());
         assert!(compile_source(
             "int invoke(int (*callback)(const char *, ...)) { return callback(\"%s\", \"hi\"); }"
         ).is_ok());
-        let error = compile_source(
-            "struct S {int x;}; extern int f(struct S, ...); int g(void) {struct S s={1}; return f(s,2);}"
-        ).unwrap_err();
-        assert!(error.contains("unsupported SysV aggregate-by-value ABI in variadic call"), "{error}");
+        for source in [
+            "struct S {int x;}; extern int f(struct S, ...); int g(void) {struct S s={1}; return f(s,2);}",
+            "struct S {double x; long y;}; extern int f(int, ...); int g(void) {struct S s={1.0,2}; return f(1,s);}",
+            "struct S {long x[3];}; extern int f(int, ...); int g(void) {struct S s={{1,2,3}}; return f(1,s);}",
+        ] {
+            compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        }
         assert!(compile_source(
             "extern int puts(const char *); int main(void) { return puts(\"hello\"); }"
         ).is_ok());
@@ -3487,6 +4001,16 @@ mod tests {
     }
 
     #[test]
+    fn compiles_hosted_runtime_builtins_without_source_declarations() {
+        for source in [
+            "void f(void) { __builtin_abort(); }",
+            "void f(void) { __builtin_exit(7); }",
+        ] {
+            assert!(!compile_source(source).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn compiles_functions_calls_recursive_control_flow() {
         let src = "int fact(int n) { if (n <= 1) return 1; return n * fact(n - 1); }\
                    int main(void) { return fact(5); }";
@@ -3500,6 +4024,18 @@ mod tests {
                    x = x + 1; if (x == 2) continue; if (x == 8) break; \
                    } return x; } int main(void) { return f(10); }";
         assert!(!compile_source(src).unwrap().is_empty());
+    }
+
+    #[test]
+    fn emits_static_fp_literals() {
+        compile_source("static float f=-1.5f+2.0f; static double d=3*2.5; struct S {double x;}; static struct S s={1.0/2.0}; int g(void){return f==0.5f && d==7.5 && s.x==0.5;}").unwrap();
+        for source in [
+            "float x = 1.25f; double y = 2.5; int main(void) { return x != 1.25f || y != 2.5; }",
+            "struct S { float x; double y; }; struct S s = {1.25f, 2.5}; int main(void) { return s.x != 1.25f || s.y != 2.5; }",
+        ] {
+            let object = compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert_eq!(&object[..4], b"\x7fELF");
+        }
     }
 
     #[test]
@@ -3919,26 +4455,170 @@ mod tests {
                 .unwrap_or_else(|why| panic!("{source}: {why}"));
             assert_eq!(&elf[..4], b"\x7fELF", "{source}");
         }
-        // Executable volatile accesses must still fail closed, even when
-        // their values are discarded by a legitimate C99 void cast.
-        let error = compile_source("volatile int x; void f(void){(void)x;}")
-            .expect_err("volatile codegen must not silently discard a read");
-        assert!(error.contains("native volatile memory accesses are unsupported"), "{error}");
+        assert!(compile_source("volatile int x; void f(void){(void)x;}").is_ok());
     }
 
     #[test]
-    fn c99_volatile_objects_fail_closed_before_native_output() {
+    fn c99_volatile_scalar_objects() {
         for source in [
             "volatile int x; int f(void) { return x + x; }",
             "int f(volatile int *p) { return *p; }",
             "int f(void) { int *volatile p = 0; return p != 0; }",
-            "struct S { int x; }; volatile struct S s; int f(void) { return s.x; }",
+            "volatile int x; void f(void) { x=1; x=2; ++x; x+=3; (void)x; }",
+            "int f(volatile int x) { return x++; }",
+            "int f(volatile int *p) { return (*p=1, *p+=2, ++*p); }",
+            "int f(volatile int *p) { int a=(*p=1); int b=(*p+=2); return a+b; }",
+            "int f(volatile double *p) { *p += 1.0; return *p != 0.0; }",
         ] {
-            let err = compile_source(source).expect_err("volatile native code must reject");
-            assert!(err.contains("native volatile memory accesses are unsupported"),
-                "{source}: {err}");
+            let elf = compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert_eq!(&elf[..4], b"\x7fELF", "{source}");
         }
-        assert!(compile_source("int f(int x) { return x + 1; }").is_ok());
+        for source in [
+            "struct S { int x; }; volatile struct S s; int f(void) { return s.x; }",
+            "struct S { volatile int x; int y; }; struct S s; int f(void) { s.x=2; return ++s.x+s.y; }",
+            "union U {int x; double y;}; volatile union U u; int f(void){u.x=1; return u.x;}",
+            "struct S {int a[2];}; volatile struct S s; int f(void){s.a[0]=2; return s.a[0];}",
+            "struct S {int x;}; int f(volatile struct S *p){return p->x++;}",
+            "struct S {volatile int *p;}; int f(void){int x=2; struct S s={&x}; return *s.p;}",
+            "struct S {volatile int x; double y;}; int f(void){struct S s={1}; return s.x+s.y;}",
+            "struct S {int x; float y;}; int f(void){volatile struct S s={.y=2}; return s.x+s.y;}",
+        ] {
+            let elf = compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert_eq!(&elf[..4], b"\x7fELF");
+        }
+        for source in [
+            "struct S {int x;}; volatile struct S s; void f(void){(void)s;}",
+            "struct S {int x;}; volatile struct S s; void f(void){struct S t={1}; s=t;}",
+            "struct S {volatile int x;}; int f(struct S s){return s.x;}",
+        ] {
+            let err = compile_source(source).expect_err("volatile aggregate remains unsupported");
+            assert!(err.contains("volatile aggregate memory accesses"), "{source}: {err}");
+        }
+        for source in [
+            "struct S {volatile unsigned x:3;}; struct S s; int f(void){return s.x;}",
+            "struct S {unsigned x:3,y:5;}; volatile struct S s; int f(void){s.x=2; return ++s.x;}",
+            "struct S {volatile signed x:5; unsigned y:4;}; struct S s; int f(void){s.x=-3; return s.x++;}",
+            "struct S {volatile unsigned x:4; unsigned y:4;}; struct S s; int f(void){s.x+=2.0; return s.x;}",
+        ] {
+            let elf = compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert_eq!(&elf[..4], b"\x7fELF");
+        }
+        for source in [
+            "struct S {char c; volatile unsigned x:3;}; struct S s; int f(void){return ++s.x;}",
+            "struct S {volatile unsigned x:3; char c;}; struct S s; int f(void){s.x=2; return s.x;}",
+        ] {
+            let elf = compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert_eq!(&elf[..4], b"\x7fELF");
+        }
+        let plain = CType::Integer { rank: IntRank::Int, unsigned: false };
+        let qualified = CType::Volatile(Box::new(plain.clone()));
+        assert!(memory_flags(&qualified).volatile());
+        assert!(!memory_flags(&CType::Pointer(Box::new(qualified))).volatile());
+        assert!(!memory_flags(&plain).volatile());
+    }
+
+    #[test]
+    fn volatile_array_elements() {
+        for source in [
+            "volatile int a[4]; int f(int i){ a[i]=42; return a[i]; }",
+            "int f(void){ volatile int a[2]; a[0]=3; return ++a[0]; }",
+            "int f(int i){ volatile int a[2][3]; a[i][1]=7; return a[i][1]; }",
+        ] {
+            let elf = compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert_eq!(&elf[..4], b"\x7fELF");
+        }
+        for source in [
+            "int f(void){ volatile int a[2]={1,2}; return a[0]; }",
+            "int f(void){ volatile int a[8]={[3]=9}; return a[0]+a[3]+a[7]; }",
+            "int f(void){ volatile int a[2][3]={[1][1]=5}; return a[1][1]; }",
+            "int f(void){ volatile char a[5]=\"hi\"; return a[2]; }",
+            "int f(void){ volatile double a[4]={2.0}; return a[3]!=0.0; }",
+        ] {
+            let elf = compile_source(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert_eq!(&elf[..4], b"\x7fELF");
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn volatile_accesses_survive_codegen() {
+        use std::{fs, process::Command};
+        let dir = std::env::temp_dir().join(format!("mini-c-volatile-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let object = compile_source(concat!(
+            "struct Bits {unsigned x:4,y:4;}; ",
+            "int bit_update(volatile struct Bits *p){return ++p->x;} ",
+            "struct Lead {char c; unsigned x:4,y:4;}; ",
+            "struct Trail {unsigned x:4,y:4; char c;}; ",
+            "int lead_update(volatile struct Lead *p){return ++p->x;} ",
+            "int trail_update(volatile struct Trail *p){return ++p->x;} ",
+            "void read_twice(volatile int *p){(void)*p; (void)*p;} ",
+            "void write_twice(volatile int *p){*p=1; *p=2;} ",
+            "int update(volatile int *p){int old=(*p)++; *p+=3; return old;} ",
+            "volatile int a[2]; int array_update(void){a[1]=6; return ++a[1];} ",
+            "int array_init(void){volatile int a[8]={[3]=9}; return a[0]+a[3]+a[7];} ",
+            "int array_dense(void){volatile int a[2][3]={{1,2},{3}}; return a[0][1]+a[1][0]+a[1][2];} ",
+            "int record_init(void){struct R {volatile int x; double y; int z;}; struct R r={.z=7,.x=2}; return r.x+r.y+r.z;}"
+        )).unwrap();
+        let path = dir.join("volatile.o");
+        fs::write(&path, object).unwrap();
+        // Inspect both otherwise-dead accesses. Ignore pointer spill/reload
+        // traffic: the pointed-to objects are 32-bit, not pointer-sized.
+        for name in ["read_twice", "write_twice", "bit_update"] {
+            let output = Command::new("objdump").args(["-d", "-M", "intel"])
+                .arg(format!("--disassemble={name}")).arg(&path).output().unwrap();
+            assert!(output.status.success());
+            let asm = String::from_utf8_lossy(&output.stdout);
+            let accesses = asm.lines().filter(|line| line.contains("DWORD PTR [")
+                && !line.contains("rsp") && !line.contains("rbp")).count();
+            assert_eq!(accesses, 2, "{name}: {asm}");
+        }
+        for name in ["lead_update", "trail_update"] {
+            let output = Command::new("objdump").args(["-d", "-M", "intel"])
+                .arg(format!("--disassemble={name}")).arg(&path).output().unwrap();
+            assert!(output.status.success());
+            let asm = String::from_utf8_lossy(&output.stdout);
+            let accesses: Vec<_> = asm.lines().filter(|line| line.contains(" PTR [")
+                && !line.contains("rsp") && !line.contains("rbp")).collect();
+            assert_eq!(accesses.len(), 2, "{name}: {asm}");
+            assert!(accesses.iter().all(|line| line.contains("BYTE PTR [")
+                || line.contains("WORD PTR [") && !line.contains("DWORD PTR [")
+                    && !line.contains("QWORD PTR [")), "{name}: {asm}");
+        }
+        fs::write(dir.join("check.c"), r#"
+struct Lead {char c; unsigned x:4,y:4;};
+struct Trail {unsigned x:4,y:4; char c;};
+extern int lead_update(volatile struct Lead *);
+extern int trail_update(volatile struct Trail *);
+struct Bits {unsigned x:4,y:4;};
+extern int bit_update(volatile struct Bits *);
+extern void read_twice(volatile int *);
+extern void write_twice(volatile int *);
+extern int update(volatile int *);
+extern int array_update(void);
+extern int array_init(void);
+extern int array_dense(void);
+extern int record_init(void);
+int main(void) {
+    volatile struct Lead lead = {91,7,11};
+    volatile struct Trail trail = {7,11,92};
+    if (lead_update(&lead) != 8 || lead.x != 8 || lead.y != 11 || lead.c != 91) return 3;
+    if (trail_update(&trail) != 8 || trail.x != 8 || trail.y != 11 || trail.c != 92) return 4;
+    volatile struct Bits bits = {7,11};
+    if (bit_update(&bits) != 8 || bits.x != 8 || bits.y != 11) return 2;
+    volatile int x = 9;
+    read_twice(&x);
+    write_twice(&x);
+    if (x != 2 || update(&x) != 2 || x != 6) return 1;
+    return array_update() != 7 || array_init() != 9 || array_dense() != 5 || record_init() != 9;
+}
+"#).unwrap();
+        let link = Command::new("gcc").current_dir(&dir)
+            .args(["volatile.o", "check.c", "-o", "check"]).output().unwrap();
+        assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+        let status = Command::new(dir.join("check")).status().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(status.success(), "volatile executable returned {status}");
     }
 
     #[test]
@@ -3975,5 +4655,18 @@ fn static_compound_pointer_arithmetic_materializes_backing_objects() {
         "int *p[2]={(int[]){1,2}+1,(int[]){3,4}+1}; int main(void){return *p[0]!=2||*p[1]!=4;}",
     ] {
         compile_source(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn builtin_unreachable_lowers_to_trap() {
+    for source in [
+        "void f(void){__builtin_unreachable();}",
+        "int f(int x){ if (x) return x; __builtin_unreachable(); }",
+        "int g(int x){ return x ? x : (__builtin_unreachable(), 0); }",
+    ] {
+        let object = compile_source(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(&object[..4], b"\x7fELF");
     }
 }

@@ -44,8 +44,38 @@ pub enum Item {
     Function(Function),
     Global(Decl),
 }
+/// Declaration annotations (including ELF symbol annotations) are not C type qualifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolVisibility { Default, Hidden, Protected }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SymbolAttributes {
+    pub weak: bool,
+    pub visibility: Option<SymbolVisibility>,
+    pub comdat: bool,
+    /// A checked function declaration promises not to return normally.
+    /// This fact is independent of the function's ABI signature.
+    pub noreturn: bool,
+}
+impl SymbolAttributes {
+    /// Whether native symbol emission needs non-default ELF annotations.
+    /// A declaration-only control-flow promise has no ELF encoding.
+    pub fn has_elf_annotations(self) -> bool {
+        self.weak || self.visibility.is_some() || self.comdat
+    }
+
+    pub fn merge(self, other: Self) -> Result<Self, &'static str> {
+        if self.visibility.is_some() && other.visibility.is_some() && self.visibility != other.visibility {
+            return Err("conflicting GNU symbol visibility annotations");
+        }
+        Ok(Self { weak: self.weak || other.weak, comdat: self.comdat || other.comdat,
+            visibility: other.visibility.or(self.visibility), noreturn: self.noreturn || other.noreturn })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
+    pub symbol_attributes: SymbolAttributes,
     pub storage: StorageClass,
     pub is_inline: bool,
     pub name: Ident,
@@ -54,12 +84,15 @@ pub struct Function {
     pub result: Type,
     /// An identifier-list or empty-list definition, rather than a prototype.
     pub old_style: bool,
+    /// A prototype definition ending in `...`; named parameters stay in `params`.
+    pub variadic: bool,
     pub params: Vec<Decl>,
     pub body: Stmt,
     pub span: Span,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Decl {
+    pub symbol_attributes: SymbolAttributes,
     pub storage: StorageClass,
     pub is_inline: bool,
     pub name: Ident,
@@ -251,6 +284,9 @@ pub enum Expr {
     Name(Ident),
     /// C sizeof(type-name): operand is a type, never evaluated at runtime.
     SizeofType(Type),
+    /// GNU `__builtin_va_arg(list, type-name)`: the second operand is a type,
+    /// never a runtime expression.
+    BuiltinVaArg { list: Box<Expr>, ty: Type },
     /// C11 _Alignof(type-name) and GNU __alignof__(type-name).
     AlignofType(Type),
     /// ISO C99 sizeof unary-expression: type-check but never evaluate operand.

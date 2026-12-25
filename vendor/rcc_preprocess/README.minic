@@ -3,8 +3,9 @@ from https://github.com/noname0310/rcc at
 aa7ba4115a986cd533965ae297de6490315c35cb, originally
 licensed MIT OR Apache-2.0 according to its Cargo.toml.
 
-Only this preprocessing crate is copied; lexer, session, source maps and other
-rcc dependencies remain pinned at the original upstream commit.
+The lexer also has a narrow source copy in ../rcc_lexer for GNU dollar
+identifiers; session, source maps and other rcc dependencies remain pinned
+at the original upstream commit.
 
 Mini-C patches src/expand.rs to track macro invocation location separately
 from the spelling span through token substitution, rescanning and builtins.

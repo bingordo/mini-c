@@ -529,3 +529,75 @@ int g(void) { int diagnosed = 0; return 1; }
     std::fs::remove_file(path).unwrap();
     assert!(result.is_ok(), "{result:?}");
 }
+
+#[test]
+fn pragma_pack_push_pop_and_nested_restore_alignment() {
+    let path = std::env::temp_dir().join(format!("mini-c-pragma-pack-{}.c", std::process::id()));
+    let source = r#"
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
+
+#pragma pack(push, 1)
+struct u_long { unsigned long x; };
+struct u_16 { uint16_t x; };
+struct epoll_like { uint32_t a; uint64_t b; };
+union u_union { char c; unsigned long l; };
+#pragma pack(pop)
+
+typedef char t_long_s[(sizeof(struct u_long) == sizeof(unsigned long)) ? 1 : -1];
+typedef char t_long_a[(__alignof__(struct u_long) == 1) ? 1 : -1];
+typedef char t_16_s[(sizeof(struct u_16) == 2) ? 1 : -1];
+typedef char t_16_a[(__alignof__(struct u_16) == 1) ? 1 : -1];
+typedef char t_epoll_s[(sizeof(struct epoll_like) == 12) ? 1 : -1];
+typedef char t_epoll_a[(__alignof__(struct epoll_like) == 1) ? 1 : -1];
+typedef char t_union_a[(__alignof__(union u_union) == 1) ? 1 : -1];
+
+struct default_after_pop { unsigned long x; };
+typedef char t_default_a[(__alignof__(struct default_after_pop) == __alignof__(unsigned long)) ? 1 : -1];
+
+#pragma pack(push, 2)
+struct outer_2 { char c; unsigned int i; };
+#pragma pack(push, 1)
+struct inner_1 { char c; unsigned int i; };
+#pragma pack(push)
+struct inner_same_1 { char c; unsigned int i; };
+#pragma pack(pop)
+#pragma pack(pop)
+struct outer_2_restored { char c; unsigned int i; };
+#pragma pack(pop)
+struct back_to_default { char c; unsigned int i; };
+
+typedef char t_outer_2_s[(sizeof(struct outer_2) == 6) ? 1 : -1];
+typedef char t_outer_2_a[(__alignof__(struct outer_2) == 2) ? 1 : -1];
+typedef char t_inner_1_s[(sizeof(struct inner_1) == 5) ? 1 : -1];
+typedef char t_inner_1_a[(__alignof__(struct inner_1) == 1) ? 1 : -1];
+typedef char t_inner_same_1_s[(sizeof(struct inner_same_1) == 5) ? 1 : -1];
+typedef char t_outer_2_restored_a[(__alignof__(struct outer_2_restored) == 2) ? 1 : -1];
+typedef char t_back_to_default_a[(__alignof__(struct back_to_default) == __alignof__(unsigned int)) ? 1 : -1];
+
+#pragma pack(1)
+struct bare_pack { char c; unsigned int i; };
+#pragma pack()
+struct bare_reset { char c; unsigned int i; };
+
+typedef char t_bare_pack_s[(sizeof(struct bare_pack) == 5) ? 1 : -1];
+typedef char t_bare_reset_a[(__alignof__(struct bare_reset) == __alignof__(unsigned int)) ? 1 : -1];
+"#;
+    std::fs::write(&path, source).unwrap();
+    let p = path.to_str().unwrap();
+    assert!(check(p, None).is_ok(), "none: {:?}", check(p, None));
+    #[cfg(feature = "internal-cpp")]
+    {
+        let internal = preprocess::Config { executable: "internal".into(), args: Vec::new() };
+        assert!(check(p, Some(&internal)).is_ok(), "internal: {:?}", check(p, Some(&internal)));
+        let stream = preprocess::Config { executable: "internal-stream".into(), args: Vec::new() };
+        assert!(check(p, Some(&stream)).is_ok(), "internal-stream: {:?}", check(p, Some(&stream)));
+    }
+    let cc = preprocess::Config::default();
+    if std::process::Command::new(&cc.executable).arg("--version").output().is_ok() {
+        assert!(check(p, Some(&cc)).is_ok(), "cc: {:?}", check(p, Some(&cc)));
+    }
+    std::fs::remove_file(path).unwrap();
+}
+

@@ -78,10 +78,11 @@ pub struct MacroDef {
     /// Where it was defined.
     pub def_span: Span,
     /// True for C99 §6.10.8 predefined macros (and any implementation-
-    /// supplied ones); such entries are protected from user `#define`
-    /// or `#undef` redefinition per §6.10.8p2 — attempting either is
-    /// diagnosed as E0027. CLI `-D` flags and user `#define`s install
-    /// entries with this flag cleared.
+    /// supplied ones); such entries reject `#undef` or a changed
+    /// definition. Identical implementation-defined static macros can
+    /// be repeated by hosted headers, unlike the protected standard
+    /// predefined names of §6.10.8p2. CLI `-D` flags and user
+    /// `#define`s install entries with this flag cleared.
     pub is_predefined: bool,
 }
 
@@ -168,6 +169,15 @@ pub fn define_macro(
 ) -> Result<Option<Diagnostic>, Diagnostic> {
     if let Some(existing) = macros.get(def.name) {
         if existing.is_predefined {
+            // C99 protects the standard-defined names, not every
+            // implementation-supplied target definition. Hosted headers
+            // may repeat the latter verbatim (e.g. integer constructors).
+            // Accept only an identical static definition and keep its
+            // predefined flag; explicit undef permits a later definition.
+            let protected = protected_predefined(existing, interner);
+            if !protected && definitions_equivalent(existing, &def, source_map) {
+                return Ok(None);
+            }
             return Err(predefined_tamper_diagnostic(
                 existing,
                 def.def_span,
@@ -199,9 +209,16 @@ enum PredefinedOp {
     Undef,
 }
 
-/// Remove a user-defined macro, honouring C99 §6.10.8p2: predefined
-/// macros (those with [`MacroDef::is_predefined`] set) may not be the
-/// subject of `#undef` and yield E0027 if attempted. Returns
+fn protected_predefined(def: &MacroDef, interner: &Interner) -> bool {
+    let name = interner.get(def.name);
+    def.is_predefined && (name.starts_with("__STDC")
+        || matches!(name, "__DATE__" | "__TIME__")
+        || matches!(&def.kind, MacroKind::Builtin(_)))
+}
+
+/// Remove a macro, protecting standard and dynamic predefined names
+/// under C99 §6.10.8p2. Implementation-defined static target macros
+/// may be explicitly undefined and subsequently redefined. Returns
 /// `Ok(true)` when the entry existed and was removed, `Ok(false)` for
 /// `#undef` of a name that is not currently defined (which is
 /// explicitly legal per §6.10.5p2).
@@ -212,7 +229,7 @@ pub fn undef_user(
     interner: &Interner,
 ) -> Result<bool, Diagnostic> {
     if let Some(existing) = macros.get(name) {
-        if existing.is_predefined {
+        if protected_predefined(existing, interner) {
             return Err(predefined_tamper_diagnostic(
                 existing,
                 directive_span,
@@ -261,11 +278,13 @@ fn bodies_equivalent(a: &[PpToken], b: &[PpToken], source_map: &SourceMap) -> bo
     if a.len() != b.len() {
         return false;
     }
-    for (x, y) in a.iter().zip(b.iter()) {
+    for (index, (x, y)) in a.iter().zip(b.iter()).enumerate() {
         if x.kind != y.kind {
             return false;
         }
-        if x.leading_ws != y.leading_ws {
+        // Only whitespace between replacement-list tokens matters;
+        // whitespace before the first token is outside that separation.
+        if index != 0 && x.leading_ws != y.leading_ws {
             return false;
         }
         if token_text(x, source_map) != token_text(y, source_map) {

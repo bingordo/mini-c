@@ -1,6 +1,6 @@
 //! Incremental parser for the first supported subset of external declarations.
 //! Each complete function body is returned separately; earlier bodies are not retained.
-use crate::ast::{AsmOperand, BinOp, Decl, Designator, Expr, FloatRank, Function, MemberAlignment, Qualifiers, Span, Stmt, StorageClass, TagKind, Type, UnOp};
+use crate::ast::{AsmOperand, BinOp, Decl, Designator, Expr, FloatRank, Function, MemberAlignment, Qualifiers, Span, Stmt, StorageClass, SymbolAttributes, SymbolVisibility, TagKind, Type, UnOp};
 use crate::diag::{Diagnostic, DiagnosticCode};
 use crate::lexer::{BorrowedParserTokenSource, ParserToken, ParserTokenSource, Scanner, TokenKind, TokenSource};
 use crate::stream::{ExternalItem, ItemSource};
@@ -122,7 +122,7 @@ pub struct Parser<'a> {
     // Incremental external comma declarators. Keep only their common base
     // and storage class; each next_item parses/delivers one declaration,
     // without retaining a translation-unit AST or all initializers.
-    pending_file_group: Option<(Type, usize, StorageClass, bool, bool)>,
+    pending_file_group: Option<(Type, usize, StorageClass, bool, bool, SymbolAttributes)>,
 }
 
 impl<'a> Parser<'a> {
@@ -803,8 +803,30 @@ impl<'a> Parser<'a> {
                         t.span, DiagnosticCode::SyntaxIntegerOverflow, reason))?;
                 self.located(expr, t.span)
             }
-            Some(t) if matches!(t.kind, TokenKind::Identifier | TokenKind::TypedefName) =>
-                self.located(Expr::Name(t.text.to_string()), t.span),
+            Some(t) if matches!(t.kind, TokenKind::Identifier | TokenKind::TypedefName) => {
+                if t.text.as_ref() == "__builtin_va_arg" &&
+                    self.peek()?.is_some_and(|next| next.text.as_ref() == "(")
+                {
+                    self.take()?;
+                    let list = self.parse_assign()?;
+                    self.expect(",")?;
+                    let type_span = self.peek()?.map_or(self.eof_span(), |next| next.span);
+                    let (base, _) = self.parse_type()?.ok_or_else(|| Diagnostic::coded(
+                        type_span, DiagnosticCode::SyntaxInvalidDeclaration,
+                        "__builtin_va_arg requires a type name"))?;
+                    let (name, ty, nested, _) = self.parse_declarator_shape(true)?.finish(base);
+                    if !name.is_empty() || nested.is_some() {
+                        return Err(Diagnostic::coded(type_span,
+                            DiagnosticCode::SyntaxInvalidDeclaration,
+                            "__builtin_va_arg requires an abstract type-name declarator"));
+                    }
+                    let close = self.expect(")")?;
+                    self.located(Expr::BuiltinVaArg { list: Box::new(list), ty },
+                        Span { lo: t.span.lo, hi: close.span.hi })
+                } else {
+                    self.located(Expr::Name(t.text.to_string()), t.span)
+                }
+            },
             Some(t) if t.text.as_ref() == "(" => self.parse_parenthesized(t.span)?,
             Some(t) => return Err(Diagnostic::coded(
                 t.span, DiagnosticCode::SyntaxExpectedExpression, "expected expression")),
@@ -932,12 +954,12 @@ impl<'a> Parser<'a> {
     fn parse_gnu_declarator_attributes(&mut self, function_params: Option<(usize, bool)>, decl_type: Option<&mut Type>)
         -> Result<(), Diagnostic>
     {
-        self.parse_gnu_attributes(function_params, decl_type, None)
+        self.parse_gnu_attributes(function_params, decl_type, None, None)
     }
 
     /// Parse the common GNU attribute list with the appropriate layout owner.
     fn parse_gnu_attributes(&mut self, function_params: Option<(usize, bool)>,
-        mut decl_type: Option<&mut Type>, mut aggregate_alignments: Option<&mut Vec<MemberAlignment>>)
+        mut decl_type: Option<&mut Type>, mut aggregate_alignments: Option<&mut Vec<MemberAlignment>>, mut symbol_attributes: Option<&mut SymbolAttributes>)
         -> Result<(), Diagnostic>
     {
         let function = function_params.is_some();
@@ -964,6 +986,32 @@ impl<'a> Parser<'a> {
             count += 1;
             let name = gnu_attribute_spelling(token.text.as_ref());
             match name {
+                "weak" | "compiler_comdat" | "visibility" => {
+                    let attrs = symbol_attributes.as_deref_mut().ok_or_else(||
+                        Diagnostic::new(token.span, "GNU symbol attribute requires a file-scope declarator"))?;
+                    match name {
+                        "weak" => {
+                            if attrs.weak { return Err(Diagnostic::new(token.span, "duplicate weak attribute")); }
+                            attrs.weak = true;
+                        }
+                        "compiler_comdat" => {
+                            if attrs.comdat { return Err(Diagnostic::new(token.span, "duplicate compiler_comdat attribute")); }
+                            attrs.comdat = true;
+                        }
+                        _ => {
+                            if attrs.visibility.is_some() { return Err(Diagnostic::new(token.span, "duplicate visibility attribute")); }
+                            self.expect("(")?;
+                            let value = self.take()?.ok_or_else(|| Diagnostic::new(self.eof_span(), "expected visibility string"))?;
+                            attrs.visibility = Some(match value.text.as_ref() {
+                                "\"default\"" => SymbolVisibility::Default,
+                                "\"hidden\"" => SymbolVisibility::Hidden,
+                                "\"protected\"" => SymbolVisibility::Protected,
+                                _ => return Err(Diagnostic::new(value.span, "unsupported visibility (expected default/hidden/protected)")),
+                            });
+                            self.expect(")")?;
+                        }
+                    }
+                }
                 // These are optional compiler optimization or diagnostic
                 // promises. Ignoring them is conservative for generated code.
                 "malloc" => {
@@ -1002,13 +1050,21 @@ impl<'a> Parser<'a> {
                         self.expect(")")?;
                     }
                 }
-                // noreturn is a promise about control flow; cold only
-                // suggests unlikely execution and size-oriented optimization.
-                // Neither changes the calling convention or object layout.
-                // The frontend does not exploit either annotation, keeping
-                // ordinary call and return lowering conservative. Unlike
-                // returns_twice, these need no special control-flow edges.
-                "nothrow" | "leaf" | "pure" | "const" | "noreturn" | "cold"
+                // Preserve file-scope noreturn as a declaration fact, not a
+                // function type qualifier. Keep other declarator contexts
+                // conservative until they have a checked metadata owner.
+                "noreturn" => {
+                    if self.peek()?.is_some_and(|t| t.text.as_ref() == "(") {
+                        return Err(Diagnostic::coded(token.span,
+                            DiagnosticCode::SyntaxInvalidDeclaration,
+                            "noreturn attribute takes no arguments"));
+                    }
+                    if let Some(attrs) = symbol_attributes.as_deref_mut() {
+                        attrs.noreturn = true;
+                    }
+                }
+                // Other advisory annotations remain conservative.
+                "nothrow" | "leaf" | "pure" | "const" | "cold"
                 | "warn_unused_result" | "unused" | "deprecated"
                 | "returns_nonnull" => {
                     if self.peek()?.is_some_and(|t| t.text.as_ref() == "(") {
@@ -1211,16 +1267,17 @@ impl<'a> Parser<'a> {
                             DiagnosticCode::SyntaxInvalidDeclaration,
                             "GNU word mode requires a complete integer declarator"));
                     };
-                    match declared {
-                        Type::Int => *declared = Type::Long,
+                    let replacement = match &*declared {
+                        Type::Int => Type::Long,
                         Type::Signed(inner) if matches!(inner.as_ref(), Type::Int) =>
-                            *declared = Type::Signed(Box::new(Type::Long)),
+                            Type::Signed(Box::new(Type::Long)),
                         Type::Unsigned(inner) if matches!(inner.as_ref(), Type::Int) =>
-                            *declared = Type::Unsigned(Box::new(Type::Long)),
+                            Type::Unsigned(Box::new(Type::Long)),
                         _ => return Err(Diagnostic::coded(token.span,
                             DiagnosticCode::SyntaxInvalidDeclaration,
                             "GNU word mode requires a signed or unsigned int base type")),
-                    }
+                    };
+                    *declared = replacement;
                 }
                 // Keep returns_twice, packed/vector_size, section
                 // and calling-convention annotations fail-closed: unlike
@@ -1232,7 +1289,8 @@ impl<'a> Parser<'a> {
                     format!("unsupported GNU attribute '{}' (possible ABI or semantic effect)",
                         token.text.as_ref()))),
             }
-            if !function && !matches!(name,"mode"|"aligned") {
+            if !function && !matches!(name,"mode"|"aligned"|"weak"|"visibility"|"compiler_comdat")
+                && !(name == "noreturn" && symbol_attributes.is_some()) {
                 return Err(Diagnostic::coded(token.span,
                     DiagnosticCode::SyntaxInvalidDeclaration,
                     "GNU function attribute requires a function declarator"));
@@ -1262,13 +1320,18 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_declarator_shape_impl(&mut self, allow_abstract: bool, allow_old_style: bool) -> Result<Declarator, Diagnostic> {
+        self.parse_declarator_with_attributes(allow_abstract, allow_old_style, None)
+    }
+
+    fn parse_declarator_with_attributes(&mut self, allow_abstract: bool, allow_old_style: bool,
+        attributes: Option<&mut SymbolAttributes>) -> Result<Declarator, Diagnostic> {
         self.enter_recursion("declarator")?;
-        let result = self.parse_declarator_shape_inner(allow_abstract, allow_old_style);
+        let result = self.parse_declarator_shape_inner(allow_abstract, allow_old_style, attributes);
         self.leave_recursion();
         result
     }
 
-    fn parse_declarator_shape_inner(&mut self, allow_abstract: bool, allow_old_style: bool) -> Result<Declarator, Diagnostic> {
+    fn parse_declarator_shape_inner(&mut self, allow_abstract: bool, allow_old_style: bool, mut attributes: Option<&mut SymbolAttributes>) -> Result<Declarator, Diagnostic> {
         let mut stars = Vec::new();
         while self.peek()?.is_some_and(|token| token.text.as_ref() == "*") {
             self.take()?;
@@ -1290,7 +1353,7 @@ impl<'a> Parser<'a> {
                 Declarator::Function(Box::new(Declarator::Name(String::new(), None)),
                     params, variadic, unprototyped)
             } else {
-                let inner = self.parse_declarator_shape_impl(allow_abstract, allow_old_style)?;
+                let inner = self.parse_declarator_with_attributes(allow_abstract, allow_old_style, attributes.as_deref_mut())?;
                 self.expect(")")?;
                 inner
             }
@@ -1298,7 +1361,7 @@ impl<'a> Parser<'a> {
             matches!(token.kind, TokenKind::Identifier | TokenKind::TypedefName)
                 && !matches!(token.text.as_ref(), "int" | "_Bool" | "char" | "short" | "long" | "_Float128" | "typeof" | "__typeof" | "__typeof__" | "float" | "double" | "void"
                     | "unsigned" | "signed" | "const" | "volatile" | "restrict" | "__restrict" | "__restrict__"
-                    | "typedef" | "static" | "extern" | "register"
+                    | "typedef" | "static" | "extern" | "register" | "_Noreturn"
                     | "struct" | "union" | "enum" | "if" | "else" | "while" | "do" | "for" | "switch" | "case" | "default" | "return" | "break" | "continue")
         }) {
             self.take()?;
@@ -1342,11 +1405,11 @@ impl<'a> Parser<'a> {
                 && self.peek()?.is_some_and(|token|
                     token.text.as_ref() == "__attribute__" || token.text.as_ref() == "__attribute")
             {
-                self.parse_gnu_declarator_attributes(
+                self.parse_gnu_attributes(
                     match &direct {
                         Declarator::Function(_, params, variadic, _) => Some((params.len(), *variadic)),
                         _ => None,
-                    }, None
+                    }, None, None, attributes.as_deref_mut()
                 )?;
             } else {
                 break;
@@ -1418,7 +1481,7 @@ impl<'a> Parser<'a> {
             if params.iter().any(|p| p.name == name) {
                 return Err(Diagnostic::new(token.span, "duplicate old-style parameter identifier"));
             }
-            params.push(Decl { storage: StorageClass::Default, is_inline: false, name,
+            params.push(Decl { symbol_attributes: SymbolAttributes::default(), storage: StorageClass::Default, is_inline: false, name,
                 name_span: self.expression_spans.then_some(token.span), ty: Type::Void,
                 asm_label: None, init: None, span: token.span });
             if !self.peek()?.is_some_and(|t| t.text.as_ref() == ",") { break; }
@@ -1463,7 +1526,7 @@ impl<'a> Parser<'a> {
                 return Err(Diagnostic::coded(token_span, DiagnosticCode::SyntaxExpectedParameter,
                     "parameter cannot have void type"));
             }
-            params.push(Decl {
+            params.push(Decl { symbol_attributes: SymbolAttributes::default(),
                 is_inline: false,
                 storage,
                 name,
@@ -1607,7 +1670,7 @@ impl<'a> Parser<'a> {
             let init=Some(self.parse_initializer()?);
             let end=self.expect(";")?.span.hi;
             self.scopes.declare(&name,Binding::Ordinary);
-            return Ok(vec![Decl{storage,is_inline:false,name,name_span,ty,asm_label:None,init,
+            return Ok(vec![Decl{symbol_attributes: SymbolAttributes::default(),storage,is_inline:false,name,name_span,ty,asm_label:None,init,
                 span:Span{lo:marker.span.lo,hi:end}}]);
         }
         let (base, start) = self.parse_type()?
@@ -1632,7 +1695,7 @@ impl<'a> Parser<'a> {
                         "typedef cannot have an initializer"));
                 }
             }
-            declarations.push(Decl {
+            declarations.push(Decl { symbol_attributes: SymbolAttributes::default(),
                 is_inline: false,
                 storage, name, name_span, ty, asm_label: None, init,
                 span: Span { lo: start, hi: start },
@@ -1664,7 +1727,7 @@ impl<'a> Parser<'a> {
             Some(self.parse_initializer()?)
         } else { None };
         let end = self.expect(";")?.span.hi;
-        Ok(Stmt::Decl(Decl {
+        Ok(Stmt::Decl(Decl { symbol_attributes: SymbolAttributes::default(),
             is_inline: false,
             storage: StorageClass::Default, name, name_span, ty, asm_label: None, init,
             span: Span { lo: start, hi: end },
@@ -2231,7 +2294,7 @@ impl<'a> Parser<'a> {
                 let mut alignments = Vec::new();
                 while self.peek()?.is_some_and(|t|
                     matches!(t.text.as_ref(), "__attribute__" | "__attribute")) {
-                    self.parse_gnu_attributes(None, None, Some(&mut alignments))?;
+                    self.parse_gnu_attributes(None, None, Some(&mut alignments), None)?;
                 }
                 let tag = self.peek()?.filter(|t| matches!(t.kind,
                     TokenKind::Identifier | TokenKind::TypedefName))
@@ -2307,7 +2370,7 @@ impl<'a> Parser<'a> {
                             p.expect(")")?;
                             Type::MemberAligned(Box::new(ty), alignment)
                         } else { ty };
-                        members.push(Decl {
+                        members.push(Decl { symbol_attributes: SymbolAttributes::default(),
                             is_inline: false,
                             storage: StorageClass::Default, name, name_span, ty,
                             asm_label: None, init: None,
@@ -2335,7 +2398,7 @@ impl<'a> Parser<'a> {
                     else { Type::Struct { tag, members } };
                 while self.peek()?.is_some_and(|t|
                     matches!(t.text.as_ref(), "__attribute__" | "__attribute")) {
-                    self.parse_gnu_attributes(None, None, Some(&mut alignments))?;
+                    self.parse_gnu_attributes(None, None, Some(&mut alignments), None)?;
                 }
                 if alignments.is_empty() { aggregate }
                 else { Type::AggregateAligned(Box::new(aggregate), alignments) }
@@ -2471,16 +2534,56 @@ impl ItemSource for Parser<'_> {
 }
 
 impl Parser<'_> {
+    // File-level function specifiers may occur on either side of storage
+    // and the complete return type. GNU prefix attributes share the same
+    // declaration metadata as the equivalent trailing spelling.
+    fn parse_file_function_specifiers(&mut self, is_inline: &mut bool,
+        attributes: &mut SymbolAttributes) -> Result<(), Diagnostic>
+    {
+        loop {
+            match self.peek()?.map(|t| t.text).as_deref() {
+                Some("inline" | "__inline" | "__inline__") => {
+                    self.take()?;
+                    *is_inline = true;
+                }
+                Some("_Noreturn") => {
+                    self.take()?;
+                    attributes.noreturn = true;
+                }
+                Some("__attribute__" | "__attribute") => {
+                    self.parse_gnu_attributes(None, None, None, Some(attributes))?;
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn validate_noreturn_declarator(attrs: SymbolAttributes, ty: &Type, is_typedef: bool,
+        span: Span) -> Result<(), Diagnostic>
+    {
+        // A typedef-name type must be resolved by the checker before its
+        // function/object classification is known.
+        if attrs.noreturn && (is_typedef || !matches!(ty,
+            Type::Function { .. } | Type::VariadicFunction { .. } |
+            Type::UnprototypedFunction { .. } | Type::Alias(_)))
+        {
+            return Err(Diagnostic::coded(span, DiagnosticCode::SyntaxInvalidDeclaration,
+                "noreturn requires a non-typedef function declaration"));
+        }
+        Ok(())
+    }
+
     fn next_item_inner(&mut self) -> Result<Option<ExternalItem>, Diagnostic> {
         self.pending_file_binding = None;
         // A file-scope comma list has a common base/storage but individual
         // declarators, bindings and optional initializers. Consume one on
         // demand so the parser stays incremental even for long lists.
-        if let Some((base, start, storage, is_typedef, is_inline)) =
+        if let Some((base, start, storage, is_typedef, is_inline, prefix_attributes)) =
             self.pending_file_group.take()
         {
+            let mut symbol_attributes = prefix_attributes;
             let (name, mut ty, _, name_span) =
-                self.parse_declarator_shape(false)?.finish(base.clone());
+                self.parse_declarator_with_attributes(false, false, Some(&mut symbol_attributes))?.finish(base.clone());
             let asm_label = self.parse_asm_linkage_label()?;
             if is_inline &&
                 !matches!(&ty, Type::Function { .. } | Type::VariadicFunction { .. } | Type::UnprototypedFunction { .. })
@@ -2497,14 +2600,16 @@ impl Parser<'_> {
                     Type::VariadicFunction { params, .. } => Some((params.len(), true)),
                     _ => None,
                 };
-                self.parse_gnu_declarator_attributes(signature, Some(&mut ty))?;
+                self.parse_gnu_attributes(signature, Some(&mut ty), None, Some(&mut symbol_attributes))?;
             }
+            Self::validate_noreturn_declarator(symbol_attributes, &ty, is_typedef,
+                name_span.unwrap_or(Span { lo: start, hi: start }))?;
             if asm_label.is_some() &&
-                (!matches!(ty, Type::Function { .. } | Type::VariadicFunction { .. } | Type::UnprototypedFunction { .. }) || is_typedef)
+                (is_typedef || (!matches!(ty, Type::Function { .. } | Type::VariadicFunction { .. } | Type::UnprototypedFunction { .. }) && storage != StorageClass::Extern))
             {
                 return Err(Diagnostic::coded(name_span.unwrap_or(Span { lo: start, hi: start }),
                     DiagnosticCode::SyntaxInvalidDeclaration,
-                    "GNU asm linker label requires a non-typedef function declaration"));
+                    "GNU asm linker label requires a non-typedef function or extern object declaration"));
             }
             // The name enters file scope before parsing its own initializer.
             self.pending_file_binding = Some((name.clone(), self.scopes.lookup(&name)));
@@ -2523,12 +2628,12 @@ impl Parser<'_> {
             }
             let end = if self.peek()?.is_some_and(|t| t.text.as_ref() == ",") {
                 let comma = self.take()?.expect("peeked comma");
-                self.pending_file_group = Some((base, start, storage, is_typedef, is_inline));
+                self.pending_file_group = Some((base, start, storage, is_typedef, is_inline, prefix_attributes));
                 comma.span.hi
             } else {
                 self.expect(";")?.span.hi
             };
-            let decl = Decl { storage, is_inline, name, name_span, ty, asm_label, init,
+            let decl = Decl { symbol_attributes, storage, is_inline, name, name_span, ty, asm_label, init,
                 span: Span { lo: start, hi: end } };
             return Ok(Some(if is_typedef {
                 ExternalItem::Typedef(decl)
@@ -2546,13 +2651,16 @@ impl Parser<'_> {
                     "GNU __extension__ requires a following declaration"));
             }
         }
+        let mut prefix_attributes = SymbolAttributes::default();
+        while self.peek()?.is_some_and(|t| matches!(t.text.as_ref(), "__attribute__" | "__attribute")) {
+            self.parse_gnu_attributes(None, None, None, Some(&mut prefix_attributes))?;
+        }
         let is_typedef = self.peek()?.is_some_and(|t| t.text.as_ref() == "typedef");
         if is_typedef { self.take()?; }
         let storage_span = self.peek()?.map_or(self.eof_span(), |t| t.span);
         // Inline and storage-class specifiers may appear in either order.
-        let leading_inline = self.peek()?.is_some_and(|t|
-            matches!(t.text.as_ref(), "inline" | "__inline" | "__inline__"));
-        if leading_inline { self.take()?; }
+        let mut is_inline = false;
+        self.parse_file_function_specifiers(&mut is_inline, &mut prefix_attributes)?;
         let leading_tls = self.peek()?.is_some_and(|t|
             matches!(t.text.as_ref(), "__thread" | "_Thread_local"));
         if leading_tls { let tok=self.take()?.expect("peeked TLS"); if tok.text.as_ref()=="__thread" {self.require_gnu(tok.span,"__thread")?;} }
@@ -2587,36 +2695,26 @@ impl Parser<'_> {
                 "register storage class is not allowed at file scope"));
         }
         // Keep the inline specifier for translation-unit linkage selection.
-        let mut is_inline = leading_inline;
-        while self.peek()?.is_some_and(|t|
-            matches!(t.text.as_ref(), "inline" | "__inline" | "__inline__"))
-        {
-            self.take()?;
-            is_inline = true;
-        }
+        self.parse_file_function_specifiers(&mut is_inline, &mut prefix_attributes)?;
         if is_inline && is_typedef {
             return Err(Diagnostic::coded(storage_span, DiagnosticCode::SyntaxInvalidDeclaration,
                 "inline cannot be combined with typedef"));
         }
         let Some((base, start)) = self.parse_type()? else {
             // EOF only succeeds when no declaration specifiers were consumed.
-            if is_typedef || is_inline || storage != StorageClass::Default {
+            if is_typedef || is_inline || storage != StorageClass::Default || prefix_attributes != SymbolAttributes::default() {
                 return Err(Diagnostic::new(self.eof_span(), "expected type specifier"));
             }
             return Ok(None);
         };
-        // Also accept inline after the complete return type, before the declarator.
-        while self.peek()?.is_some_and(|t|
-            matches!(t.text.as_ref(), "inline" | "__inline" | "__inline__"))
-        {
-            self.take()?;
-            is_inline = true;
-        }
+        // Also accept function specifiers after the complete return type.
+        self.parse_file_function_specifiers(&mut is_inline, &mut prefix_attributes)?;
         if is_inline && is_typedef {
             return Err(Diagnostic::coded(storage_span, DiagnosticCode::SyntaxInvalidDeclaration,
                 "inline cannot be combined with typedef"));
         }
         if self.peek()?.is_some_and(|t| t.text.as_ref() == ";") {
+            if prefix_attributes != SymbolAttributes::default() { return Err(Diagnostic::new(storage_span, "symbol attribute requires a declarator")); }
             if storage.is_thread_local() {
                 return Err(Diagnostic::coded(storage_span, DiagnosticCode::SyntaxInvalidDeclaration,
                     "thread storage requires an object declarator"));
@@ -2638,7 +2736,8 @@ impl Parser<'_> {
             self.take()?;
             return Ok(Some(ExternalItem::Tag(base)));
         }
-        let (name, mut ty, definition_params, name_span) = self.parse_declarator_shape_impl(false, true)?.finish(base.clone());
+        let mut symbol_attributes = prefix_attributes;
+        let (name, mut ty, definition_params, name_span) = self.parse_declarator_with_attributes(false, true, Some(&mut symbol_attributes))?.finish(base.clone());
         let asm_label = self.parse_asm_linkage_label()?;
         if is_inline && !matches!(&ty, Type::Function { .. } | Type::VariadicFunction { .. } | Type::UnprototypedFunction { .. }) {
             return Err(Diagnostic::coded(name_span.unwrap_or(storage_span),
@@ -2654,14 +2753,16 @@ impl Parser<'_> {
                 Type::VariadicFunction { params, .. } => Some((params.len(), true)),
                 _ => None,
             };
-            self.parse_gnu_declarator_attributes(signature, Some(&mut ty))?;
+            self.parse_gnu_attributes(signature, Some(&mut ty), None, Some(&mut symbol_attributes))?;
         }
+        Self::validate_noreturn_declarator(symbol_attributes, &ty, is_typedef,
+            name_span.unwrap_or(storage_span))?;
         if asm_label.is_some() &&
-            (!matches!(ty, Type::Function { .. } | Type::VariadicFunction { .. } | Type::UnprototypedFunction { .. }) || is_typedef)
+            (is_typedef || (!matches!(ty, Type::Function { .. } | Type::VariadicFunction { .. } | Type::UnprototypedFunction { .. }) && storage != StorageClass::Extern))
         {
             return Err(Diagnostic::coded(name_span.unwrap_or(Span { lo: start, hi: start }),
                 DiagnosticCode::SyntaxInvalidDeclaration,
-                "GNU asm linker label requires a non-typedef function declaration"));
+                "GNU asm linker label requires a non-typedef function or extern object declaration"));
         }
         self.pending_file_binding = Some((name.clone(), self.scopes.lookup(&name)));
         self.scopes.declare(&name, if is_typedef { Binding::Typedef } else { Binding::Ordinary });
@@ -2673,9 +2774,12 @@ impl Parser<'_> {
         let old_style = matches!(&ty, Type::UnprototypedFunction { .. });
         let identifier_list = old_style && definition_params.as_ref().is_some_and(|p| !p.is_empty());
         if identifier_list || self.peek()?.is_some_and(|token| token.text.as_ref() == "{") {
-            let (Type::Function { result, .. } | Type::UnprototypedFunction { result }) = ty else {
-                return Err(Diagnostic::coded(self.peek()?.map_or(self.eof_span(), |t| t.span),
-                    DiagnosticCode::SyntaxInvalidDeclaration, "function body requires a function declarator"));
+            let (result, variadic) = match ty {
+                Type::Function { result, .. } => (result, false),
+                Type::VariadicFunction { result, .. } => (result, true),
+                Type::UnprototypedFunction { result } => (result, false),
+                _ => return Err(Diagnostic::coded(self.peek()?.map_or(self.eof_span(), |t| t.span),
+                    DiagnosticCode::SyntaxInvalidDeclaration, "function body requires a function declarator")),
             };
             if is_typedef {
                 return Err(Diagnostic::new(Span { lo: start, hi: start }, "typedef cannot define a function body"));
@@ -2715,12 +2819,14 @@ impl Parser<'_> {
             self.scopes.leave();
             let (body, end) = parsed?;
             return Ok(Some(ExternalItem::Function(Function {
+                symbol_attributes,
                 storage,
                 is_inline,
                 name,
                 name_span,
                 result: *result,
                 old_style,
+                variadic,
                 params,
                 body,
                 span: Span { lo: start, hi: end },
@@ -2741,12 +2847,12 @@ impl Parser<'_> {
         }
         let end = if self.peek()?.is_some_and(|t| t.text.as_ref() == ",") {
             let comma = self.take()?.expect("peeked comma");
-            self.pending_file_group = Some((base, start, storage, is_typedef, is_inline));
+            self.pending_file_group = Some((base, start, storage, is_typedef, is_inline, prefix_attributes));
             comma.span.hi
         } else {
             self.expect(";")?.span.hi
         };
-        let decl = Decl { storage, is_inline, name, name_span, ty, asm_label, init, span: Span { lo: start, hi: end } };
+        let decl = Decl { symbol_attributes, storage, is_inline, name, name_span, ty, asm_label, init, span: Span { lo: start, hi: end } };
         Ok(Some(if is_typedef { ExternalItem::Typedef(decl) } else { ExternalItem::Declaration(decl) }))
     }
 }
@@ -3460,21 +3566,34 @@ mod tests {
     #[test]
     fn m10_glibc_noreturn_advisory_is_not_an_abi_or_control_flow_assumption() {
         // The exact GNU spelling in the Csmith-preprocessed glibc assert.h.
-        // We accept the attribute as advisory and deliberately do not rewrite
-        // function signatures or infer that callsites are unreachable.
+        // Keep the declaration promise without rewriting function types or
+        // changing call lowering in the parser.
         for source in [
             "extern void __assert_fail (const char *__assertion) __attribute__ ((__nothrow__,__leaf__)) __attribute__ ((__noreturn__));",
             "extern void fatal(void) __attribute__((noreturn));",
             "extern int x(int n) __attribute__((__noreturn__,__unused__));",
+            "__attribute__((noreturn)) void fatal(void);",
+            "extern __attribute__((__noreturn__)) void fatal(void);",
+            "_Noreturn extern void fatal(void);",
+            "extern _Noreturn void fatal(void);",
+            "extern void _Noreturn fatal(void);",
+            "void __attribute__((noreturn)) fatal(void);",
         ] {
             let mut parser = Parser::new(source);
-            assert!(parser.next_item().is_ok(), "valid GNU declaration: {source}");
+            let Some(ExternalItem::Declaration(decl)) = parser.next_item().unwrap() else {
+                panic!("expected function declaration: {source}");
+            };
+            assert!(decl.symbol_attributes.noreturn, "{source}");
         }
         // No arguments, never on a data object; unsafe call/ABI-changing
         // attributes remain unsupported rather than silently discarded.
         for source in [
             "extern void bad(void) __attribute__((__noreturn__(1)));",
             "int object __attribute__((__noreturn__));",
+            "__attribute__((noreturn)) int object;",
+            "_Noreturn int object;",
+            "_Noreturn int (*ptr)(void);",
+            "typedef _Noreturn void T(void);",
             "extern void bad(void) __attribute__((__returns_twice__));",
             "extern void bad(void) __attribute__((__ms_abi__));",
         ] {
