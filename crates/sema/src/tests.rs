@@ -5812,3 +5812,51 @@ fn builtin_unreachable_contract() {
     reject("void f(void){__builtin_unreachable(1);}", "expects exactly 0 arguments");
     reject("int f(void){return __builtin_unreachable();}", "incompatible");
 }
+
+#[test]
+fn asm_cpuid_contract_accepts_only_reviewed_shape() {
+    for src in [
+        r#"unsigned int f(unsigned int leaf, unsigned int subleaf) {
+            unsigned int eax, ebx, ecx, edx;
+            __asm__("cpuid" : "=a" (eax), "=b" (ebx), "=c" (ecx), "=d" (edx) : "a" (leaf), "c" (subleaf));
+            return eax ^ ebx ^ ecx ^ edx;
+        }"#,
+        r#"int f(int leaf, int subleaf) {
+            int eax, ebx, ecx, edx;
+            __asm__("  cpuid  " : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(leaf), "c"(subleaf));
+            return eax;
+        }"#,
+    ] {
+        let items = check(src).expect("reviewed cpuid extended asm should pass sema");
+        let CheckedItem::Function(fun) = &items[0] else { panic!("function expected") };
+        let CheckedStmt::Block(stmts) = &fun.body else { panic!("block expected") };
+        let asm = stmts.iter().find(|s| matches!(s, CheckedStmt::ExtendedAsm { .. }))
+            .expect("extended asm expected");
+        let CheckedStmt::ExtendedAsm { template, outputs, inputs, clobbers, .. } = asm else { unreachable!() };
+        assert_eq!(template.trim(), "cpuid");
+        assert_eq!(outputs.iter().map(|o| o.constraint.as_str()).collect::<Vec<_>>(), ["=a", "=b", "=c", "=d"]);
+        assert_eq!(inputs.iter().map(|i| i.constraint.as_str()).collect::<Vec<_>>(), ["a", "c"]);
+        assert!(clobbers.is_empty());
+    }
+    for src in [
+        // Wrong template
+        r#"unsigned int f(unsigned int l, unsigned int s) { unsigned int a,b,c,d; __asm__("cpuid; nop" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l), "c"(s)); return a; }"#,
+        // Wrong output constraints
+        r#"unsigned int f(unsigned int l, unsigned int s) { unsigned int a,b,c,d; __asm__("cpuid" : "=a"(a), "=d"(d), "=c"(c), "=b"(b) : "a"(l), "c"(s)); return a; }"#,
+        // Wrong input constraints
+        r#"unsigned int f(unsigned int l, unsigned int s) { unsigned int a,b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l), "d"(s)); return a; }"#,
+        // Missing input
+        r#"unsigned int f(unsigned int l) { unsigned int a,b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l)); return a; }"#,
+        // Non-32-bit output
+        r#"unsigned int f(unsigned int l, unsigned int s) { unsigned long a; unsigned int b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l), "c"(s)); return b; }"#,
+        // Non-32-bit input
+        r#"unsigned int f(unsigned long l, unsigned int s) { unsigned int a,b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l), "c"(s)); return a; }"#,
+        // Incompatible GP clobber
+        r#"unsigned int f(unsigned int l, unsigned int s) { unsigned int a,b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l), "c"(s) : "eax"); return a; }"#,
+        // Const output
+        r#"unsigned int f(unsigned int l, unsigned int s) { const unsigned int a=0; unsigned int b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l), "c"(s)); return b; }"#,
+    ] {
+        assert!(check(src).is_err(), "accepted invalid cpuid asm: {src}");
+    }
+}
+

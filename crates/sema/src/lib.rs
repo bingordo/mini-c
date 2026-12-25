@@ -2416,6 +2416,10 @@ impl Checker {
                     &inputs.iter().map(|i|i.constraint.as_str()).collect::<Vec<_>>(),
                 );
                 let group_gp_results=group_gp_plan.is_some();
+                let cpuid_contract=template.trim()=="cpuid"
+                    && outputs.len()==4 && inputs.len()==2
+                    && outputs.iter().map(|o|o.constraint.as_str()).eq(["=a","=b","=c","=d"])
+                    && inputs.iter().map(|i|i.constraint.as_str()).eq(["a","c"]);
                 let mixed_gp_memory=outputs.len()==2 && inputs.len()==1
                     && inputs[0].constraint=="r"
                     && outputs.iter().filter(|o|
@@ -2423,7 +2427,7 @@ impl Checker {
                     && outputs.iter().filter(|o|
                         matches!(o.constraint.as_str(),"=m"|"+m")).count()==1;
                 if (!mixed_gp_memory && !dual_gp_results
-                    && !group_gp_results && outputs.len()>1)
+                    && !group_gp_results && !cpuid_contract && outputs.len()>1)
                     || inputs.len()>2 {
                     return Err(type_error(*span,
                         "extended asm supports one output or a reviewed two-output GP/memory pair"));
@@ -2438,7 +2442,8 @@ impl Checker {
                         .or_else(||group_gp_plan.as_ref().map(|plan|
                             plan.output_constraint(output_index)))
                         .unwrap_or(output.constraint.as_str());
-                    if !matches!(effective_constraint,"=r"|"+r"|"=&r"|"=m"|"+m") {
+                    if !cpuid_contract
+                        && !matches!(effective_constraint,"=r"|"+r"|"=&r"|"=m"|"+m") {
                         return Err(type_error(output.span,"extended asm output requires reviewed GP, =m or +m memory constraint"));
                     }
                     // Register results still require a checked local name;
@@ -2455,6 +2460,9 @@ impl Checker {
                         || !matches!(expr.ty.size_bytes(self.target),Some(4|8))
                     {
                         return Err(type_error(output.span,"extended asm output must be writable i32/i64 lvalue"));
+                    }
+                    if cpuid_contract && expr.ty.size_bytes(self.target)!=Some(4) {
+                        return Err(type_error(output.span,"cpuid output must be writable 32-bit integer lvalue"));
                     }
                     checked_outputs.push(CheckedAsmOperand {
                         constraint:effective_constraint.to_owned(),expr,
@@ -2496,7 +2504,7 @@ impl Checker {
                 // the machine allocator must keep its result distinct from
                 // all input registers. Other constraints still fail closed.
                 if !checked_outputs.is_empty() && !mixed_gp_memory
-                    && !dual_gp_results && !group_gp_results {
+                    && !dual_gp_results && !group_gp_results && !cpuid_contract {
                     let out=&checked_outputs[0];
                     if out.constraint=="+r" && !inputs.is_empty() {
                         return Err(type_error(*span,"+r output cannot have a separate input in the bounded ASM2 form"));
@@ -2517,7 +2525,8 @@ impl Checker {
                     let effective_constraint=if let Some(plan)=dual_gp_plan {
                         plan.input_constraint()
                     } else {group_input.as_deref().unwrap_or(input.constraint.as_str())};
-                    if !matches!(effective_constraint,"r"|"0"|"1"|"m")
+                    if !cpuid_contract
+                        && !matches!(effective_constraint,"r"|"0"|"1"|"m")
                         && !(group_gp_results
                             && effective_constraint.parse::<usize>().is_ok())
                     {
@@ -2538,6 +2547,9 @@ impl Checker {
                         || !matches!(expr.ty.size_bytes(self.target),Some(4|8))
                     {
                         return Err(type_error(input.span,"extended asm input must be i32/i64 scalar"));
+                    }
+                    if cpuid_contract && expr.ty.size_bytes(self.target)!=Some(4) {
+                        return Err(type_error(input.span,"cpuid input must be 32-bit integer scalar"));
                     }
                     if gp_memory_read && (expr.category!=Category::LValue
                         || expr.ty.size_bytes(self.target)
