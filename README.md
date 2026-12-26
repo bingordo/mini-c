@@ -16,6 +16,8 @@ cargo run -p mini-c -- check --cpp=none example.c
 
 The checker validates syntax and semantics. The binary uses the internal preprocessor by default; `--cpp=cc`, `--cpp=clang` or a custom executable selects an external preprocessor. Use `--cpp=none` for preprocessed input. Builds without the default internal-preprocessor feature use external preprocessing. See [preprocessing](docs/M6_Preprocessing.md) and [internal CPP limitations](docs/Internal_CPP_Prototype.md).
 
+The checker stops at the first error by default. Use `--max-errors=N` for bounded recovery or `--max-errors=0` for unlimited diagnostics. Recovery can collect independent syntax and semantic errors within function bodies and continue to later declarations.
+
 ## Reference backend and tests
 
 ```sh

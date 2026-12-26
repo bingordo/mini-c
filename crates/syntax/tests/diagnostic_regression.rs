@@ -290,3 +290,48 @@ fn bounded_declarator_mutations_cannot_panic_or_loop() {
         }
     }
 }
+
+#[test]
+fn recovery_collects_independent_block_errors_without_delivering_damaged_function() {
+    use mini_c_syntax::stream::ExternalItem;
+    let source = "int bad(void) { int x = ; { int y = ; } return ; } int good;";
+    let mut parser = Parser::new(source);
+    let mut names = Vec::new();
+    let errors = parser.for_each_item_recovering(8, |item| match item {
+        ExternalItem::Declaration(decl) => names.push(decl.name),
+        ExternalItem::Function(_) => panic!("damaged function delivered"),
+        _ => (),
+    });
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].span.lo < errors[1].span.lo);
+    assert_eq!(names, ["good"]);
+}
+
+#[test]
+fn block_recovery_respects_error_budget_and_preserves_fail_fast_api() {
+    let source = "int bad(void) { int x = ; int y = ; int z = ; } int good;";
+    let mut parser = Parser::new(source);
+    let errors = parser.for_each_item_recovering(2, |_| panic!("unexpected item"));
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(Parser::new(source).next_item().is_err());
+}
+
+#[test]
+fn silent_consumer_rejection_restores_parser_typedef_binding() {
+    use mini_c_syntax::stream::ExternalItem;
+    let mut parser = Parser::new("typedef int T; int f(void) { T = 1; return 0; }");
+    let mut saw_function = false;
+    let errors = parser.for_each_item_diagnosing(8, |item, _, damaged| {
+        assert!(!damaged);
+        match item {
+            ExternalItem::Typedef(_) => (false, Vec::new()),
+            ExternalItem::Function(_) => {
+                saw_function = true;
+                (true, Vec::new())
+            }
+            _ => panic!("unexpected item"),
+        }
+    });
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(saw_function);
+}
