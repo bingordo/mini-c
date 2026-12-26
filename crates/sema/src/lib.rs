@@ -2408,6 +2408,32 @@ impl Checker {
                 let ty = self.complete_string_array(
                     self.try_complete_tag_type(resolved)?,
                     decl.init.as_ref(), decl.span)?;
+                if matches!(ty.unqualified(),
+                    CType::Function { .. } | CType::VariadicFunction { .. } | CType::UnprototypedFunction { .. })
+                {
+                    // C11 6.7.1p7 / 6.2.2p5: block-scope function declarations
+                    // declare a function with linkage rather than a local object.
+                    if !matches!(decl.storage, StorageClass::Default | StorageClass::Extern) {
+                        return Err(type_error(decl.span, "block-scope function declaration cannot have storage class other than extern"));
+                    }
+                    if decl.init.is_some() {
+                        return Err(type_error(decl.span, "function declaration cannot have an initializer"));
+                    }
+                    let name_span = decl.name_span.unwrap_or(decl.span);
+                    self.declare_global(&decl.name, ty, SymbolKind::Function, false, decl.storage, name_span)?;
+                    let global = self.global(&decl.name).expect("registered extern function");
+                    let linkage = global.linkage;
+                    let composite = global.ty.clone();
+                    if let Some(existing) = self.locals.last_mut().expect("local scope").get_mut(&decl.name) {
+                        if existing.kind == SymbolKind::Function && existing.linkage != Linkage::None {
+                            existing.ty = composite;
+                            existing.linkage = linkage;
+                            return Ok(CheckedStmt::Tag);
+                        }
+                    }
+                    self.define_local(&decl.name, composite, SymbolKind::Function, linkage, false, name_span)?;
+                    return Ok(CheckedStmt::Tag);
+                }
                 if ty.is_variably_modified() {
                     if decl.storage == StorageClass::Extern {
                         return Err(type_error(decl.span, "variably modified object cannot have linkage"));

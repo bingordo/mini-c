@@ -5859,6 +5859,47 @@ fn asm_cpuid_contract_accepts_only_reviewed_shape() {
     }
 }
 
+#[test]
+fn block_scope_extern_function_declarations() {
+    let source = r#"
+signed char *__rust_alloc(unsigned long a0, unsigned long a1) {
+    extern signed char *__rdl_alloc(unsigned long a0, unsigned long a1);
+    return __rdl_alloc(a0, a1);
+}
+void __rust_dealloc(signed char *a0, unsigned long a1, unsigned long a2) {
+    extern void __rdl_dealloc(signed char *a0, unsigned long a1, unsigned long a2);
+    __rdl_dealloc(a0, a1, a2);
+}
+int caller(int x) {
+    int helper(int);
+    extern int helper(int);
+    return helper(x);
+}
+"#;
+    let items = check(source).expect("block-scope extern function declarations should pass sema");
+    let CheckedItem::Function(alloc) = &items[0] else { panic!("function expected") };
+    let CheckedStmt::Block(stmts) = &alloc.body else { panic!("block expected") };
+    assert!(matches!(stmts[0], CheckedStmt::Tag));
+    assert!(matches!(stmts[1], CheckedStmt::Return(Some(_))));
+
+    // Conflicting signature, invalid storage class, and void object stay rejected.
+    reject(
+        "int f(void) { extern int g(int); extern long g(int); return g(1); }",
+        "conflicting declaration",
+    );
+    reject(
+        "int f(void) { static int g(int); return g(1); }",
+        "storage class other than extern",
+    );
+    reject(
+        "int f(void) { register int g(int); return g(1); }",
+        "storage class other than extern",
+    );
+    reject(
+        "void f(void) { extern void x; }",
+        "local variable cannot have void or function type",
+    );
+}
 
 #[test]
 fn recovery_suppresses_invalid_local_dependency_chains() {
@@ -5920,5 +5961,18 @@ fn recovery_rejects_attributes_from_damaged_function() {
     assert!(errors[0].message.contains("missing"));
     assert!(checker.global("f").is_some());
     assert!(!checker.symbol_attributes("f").noreturn);
+    assert!(checker.global("good").is_some());
+}
+
+#[test]
+fn recovery_rolls_back_block_scope_function_declarations() {
+    let source = "int bad(void) { extern int helper(int); return missing; } long helper(long); int good(void) { return 0; }";
+    let mut parser = Parser::new_with_spans(source);
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let errors = diagnose_stream_recovering(&mut parser, &mut checker, 10);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].message.contains("missing"));
+    assert!(checker.global("bad").is_none());
+    assert!(checker.global("helper").is_some());
     assert!(checker.global("good").is_some());
 }
