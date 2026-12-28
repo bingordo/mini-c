@@ -2536,10 +2536,14 @@ impl Checker {
                     &inputs.iter().map(|i|i.constraint.as_str()).collect::<Vec<_>>(),
                 );
                 let group_gp_results=group_gp_plan.is_some();
-                let cpuid_contract=template.trim()=="cpuid"
+                let cpuid_contract = matches!(template.trim(), "cpuid" | "cpuid;")
                     && outputs.len()==4 && inputs.len()==2
                     && outputs.iter().map(|o|o.constraint.as_str()).eq(["=a","=b","=c","=d"])
                     && inputs.iter().map(|i|i.constraint.as_str()).eq(["a","c"]);
+                let xgetbv_contract = matches!(template.trim(), "xgetbv" | "xgetbv;")
+                    && outputs.len()==2 && inputs.len()==1
+                    && outputs.iter().map(|o|o.constraint.as_str()).eq(["=a","=d"])
+                    && inputs.iter().map(|i|i.constraint.as_str()).eq(["c"]);
                 let mixed_gp_memory=outputs.len()==2 && inputs.len()==1
                     && inputs[0].constraint=="r"
                     && outputs.iter().filter(|o|
@@ -2547,7 +2551,7 @@ impl Checker {
                     && outputs.iter().filter(|o|
                         matches!(o.constraint.as_str(),"=m"|"+m")).count()==1;
                 if (!mixed_gp_memory && !dual_gp_results
-                    && !group_gp_results && !cpuid_contract && outputs.len()>1)
+                    && !group_gp_results && !cpuid_contract && !xgetbv_contract && outputs.len()>1)
                     || inputs.len()>2 {
                     return Err(type_error(*span,
                         "extended asm supports one output or a reviewed two-output GP/memory pair"));
@@ -2562,14 +2566,16 @@ impl Checker {
                         .or_else(||group_gp_plan.as_ref().map(|plan|
                             plan.output_constraint(output_index)))
                         .unwrap_or(output.constraint.as_str());
-                    if !cpuid_contract
+                    if !cpuid_contract && !xgetbv_contract
                         && !matches!(effective_constraint,"=r"|"+r"|"=&r"|"=m"|"+m") {
                         return Err(type_error(output.span,"extended asm output requires reviewed GP, =m or +m memory constraint"));
                     }
                     // Register results still require a checked local name;
-                    // "=m"/"+m" instead bind a genuine checked addressable C
-                    // lvalue, such as *p, p[i], or a writable local scalar.
+                    // "=m"/"+m" and reviewed cpuid instead bind a genuine
+                    // checked addressable C lvalue, such as *p, p[i], s.field,
+                    // or a writable local scalar.
                     if !matches!(effective_constraint,"=m"|"+m")
+                        && !cpuid_contract
                         && !matches!(output.expr.without_location(),Expr::Name(_)) {
                         return Err(type_error(output.span,"extended asm output currently requires local variable"));
                     }
@@ -2583,6 +2589,9 @@ impl Checker {
                     }
                     if cpuid_contract && expr.ty.size_bytes(self.target)!=Some(4) {
                         return Err(type_error(output.span,"cpuid output must be writable 32-bit integer lvalue"));
+                    }
+                    if xgetbv_contract && expr.ty.size_bytes(self.target)!=Some(4) {
+                        return Err(type_error(output.span,"xgetbv output must be writable 32-bit integer lvalue"));
                     }
                     checked_outputs.push(CheckedAsmOperand {
                         constraint:effective_constraint.to_owned(),expr,
@@ -2624,7 +2633,8 @@ impl Checker {
                 // the machine allocator must keep its result distinct from
                 // all input registers. Other constraints still fail closed.
                 if !checked_outputs.is_empty() && !mixed_gp_memory
-                    && !dual_gp_results && !group_gp_results && !cpuid_contract {
+                    && !dual_gp_results && !group_gp_results
+                    && !cpuid_contract && !xgetbv_contract {
                     let out=&checked_outputs[0];
                     if out.constraint=="+r" && !inputs.is_empty() {
                         return Err(type_error(*span,"+r output cannot have a separate input in the bounded ASM2 form"));
@@ -2645,7 +2655,7 @@ impl Checker {
                     let effective_constraint=if let Some(plan)=dual_gp_plan {
                         plan.input_constraint()
                     } else {group_input.as_deref().unwrap_or(input.constraint.as_str())};
-                    if !cpuid_contract
+                    if !cpuid_contract && !xgetbv_contract
                         && !matches!(effective_constraint,"r"|"0"|"1"|"m")
                         && !(group_gp_results
                             && effective_constraint.parse::<usize>().is_ok())
@@ -2670,6 +2680,9 @@ impl Checker {
                     }
                     if cpuid_contract && expr.ty.size_bytes(self.target)!=Some(4) {
                         return Err(type_error(input.span,"cpuid input must be 32-bit integer scalar"));
+                    }
+                    if xgetbv_contract && expr.ty.size_bytes(self.target)!=Some(4) {
+                        return Err(type_error(input.span,"xgetbv input must be 32-bit integer scalar"));
                     }
                     if gp_memory_read && (expr.category!=Category::LValue
                         || expr.ty.size_bytes(self.target)
