@@ -2550,11 +2550,14 @@ impl Checker {
                         matches!(o.constraint.as_str(),"=r"|"=&r")).count()==1
                     && outputs.iter().filter(|o|
                         matches!(o.constraint.as_str(),"=m"|"+m")).count()==1;
-                if (!mixed_gp_memory && !dual_gp_results
-                    && !group_gp_results && !cpuid_contract && !xgetbv_contract && outputs.len()>1)
-                    || inputs.len()>2 {
+                if !mixed_gp_memory && !dual_gp_results
+                    && !group_gp_results && !cpuid_contract && !xgetbv_contract && outputs.len()>1 {
                     return Err(type_error(*span,
                         "extended asm supports one output or a reviewed two-output GP/memory pair"));
+                }
+                if inputs.len()>2 {
+                    return Err(type_error(*span,
+                        "extended asm supports at most two input operands"));
                 }
                 let mut checked_outputs=Vec::new();
                 for (output_index,output) in outputs.iter().enumerate() {
