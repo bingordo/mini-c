@@ -6032,3 +6032,10 @@ fn recovery_rolls_back_block_scope_function_declarations() {
     assert!(checker.global("helper").is_some());
     assert!(checker.global("good").is_some());
 }
+
+#[test]
+fn extended_asm_rejects_more_than_two_inputs_fail_closed() {
+    let source = r#"void f(int a, int b, int c) { __asm__ __volatile__("nop" : : "r"(a), "r"(b), "r"(c) : "memory"); }"#;
+    reject(source, "extended asm supports at most two input operands");
+}
+
