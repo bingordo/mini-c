@@ -1712,26 +1712,65 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_tag_or_decl(&mut self) -> Result<Stmt, Diagnostic> {
+    /// Block-scope declarations that open with a struct/union/enum specifier
+    /// share one tag type, but each comma-separated declarator binds its own
+    /// pointer/array shape, scope entry and initializer exactly like
+    /// parse_decl_group. Callers inside blocks flatten the group into the
+    /// enclosing block's statements; statement positions keep the
+    /// single-declarator rule through parse_single_tag_or_decl.
+    fn parse_tag_or_decl(&mut self) -> Result<Vec<Stmt>, Diagnostic> {
         let (base, start) = self.parse_type()?
             .ok_or_else(|| Diagnostic::new(self.eof_span(), "expected tag type"))?;
         if self.peek()?.is_some_and(|t| t.text.as_ref() == ";") {
             self.take()?;
-            return Ok(Stmt::Tag(base));
+            return Ok(vec![Stmt::Tag(base)]);
         }
-        let (name, mut ty, _, name_span) = self.parse_declarator_shape(false)?.finish(base.clone());
-        self.parse_local_declarator_attributes(&mut ty)?;
-        self.scopes.declare(&name, Binding::Ordinary);
-        let init = if self.peek()?.is_some_and(|t| t.text.as_ref() == "=") {
-            self.take()?;
-            Some(self.parse_initializer()?)
-        } else { None };
-        let end = self.expect(";")?.span.hi;
-        Ok(Stmt::Decl(Decl { symbol_attributes: SymbolAttributes::default(),
-            is_inline: false,
-            storage: StorageClass::Default, name, name_span, ty, asm_label: None, init,
-            span: Span { lo: start, hi: end },
-        }))
+        let mut statements = Vec::new();
+        loop {
+            let (name, mut ty, _, name_span) = self.parse_declarator_shape(false)?.finish(base.clone());
+            self.parse_local_declarator_attributes(&mut ty)?;
+            // Each name enters scope before its own initializer, so a later
+            // declarator may initialize from an earlier one in the group.
+            self.scopes.declare(&name, Binding::Ordinary);
+            let init = if self.peek()?.is_some_and(|t| t.text.as_ref() == "=") {
+                self.take()?;
+                Some(self.parse_initializer()?)
+            } else { None };
+            statements.push(Stmt::Decl(Decl { symbol_attributes: SymbolAttributes::default(),
+                is_inline: false,
+                storage: StorageClass::Default, name, name_span, ty, asm_label: None, init,
+                span: Span { lo: start, hi: start },
+            }));
+            if self.peek()?.is_some_and(|t| t.text.as_ref() == ",") {
+                self.take()?;
+                continue;
+            }
+            let end = self.expect(";")?.span.hi;
+            for statement in &mut statements {
+                if let Stmt::Decl(declaration) = statement {
+                    declaration.span.hi = end;
+                }
+            }
+            return Ok(statements);
+        }
+    }
+
+    /// Statement-position and for-initializer tag declarations keep the
+    /// single-declarator rule that parse_decl enforces for every other
+    /// specifier; only block items flatten a whole comma-separated group.
+    fn parse_single_tag_or_decl(&mut self) -> Result<Stmt, Diagnostic> {
+        let mut statements = self.parse_tag_or_decl()?;
+        if statements.len() != 1 {
+            let span = match &statements[1] {
+                Stmt::Decl(declaration) => declaration.name_span.unwrap_or(declaration.span),
+                // A tag-only declaration returns before the group loop.
+                _ => unreachable!("tag-only declaration in a multi-statement group"),
+            };
+            return Err(Diagnostic::coded(span,
+                DiagnosticCode::SyntaxInvalidDeclaration,
+                "multiple declarators are supported only inside a block"));
+        }
+        Ok(statements.pop().expect("nonempty tag declaration group"))
     }
 
     /// GNU basic asm is a *statement*, not a declaration-level symbol alias.
@@ -1976,7 +2015,7 @@ impl<'a> Parser<'a> {
             "continue" => { self.take()?; self.expect(";")?; Ok(Stmt::Continue) }
             "typedef" => { self.take()?; self.parse_declaration_statement(true) },
             "static" | "extern" | "register" | "__auto_type" | "typeof" | "__typeof" | "__typeof__" => self.parse_declaration_statement(false),
-            "struct" | "union" | "enum" => self.parse_tag_or_decl(),
+            "struct" | "union" | "enum" => self.parse_single_tag_or_decl(),
             "int" | "_Bool" | "char" | "short" | "long" | "_Float128" | "float" | "double" | "void" | "unsigned" | "signed"
                 | "const" | "volatile" | "restrict" | "__restrict" | "__restrict__" => self.parse_declaration_statement(false),
             _ if matches!(token.kind, TokenKind::Identifier | TokenKind::TypedefName)
@@ -2017,7 +2056,7 @@ impl<'a> Parser<'a> {
                         self.take()?;
                         Stmt::Typedef(self.parse_decl(true)?)
                     }
-                    "struct" | "union" | "enum" => self.parse_tag_or_decl()?,
+                    "struct" | "union" | "enum" => self.parse_single_tag_or_decl()?,
                     "static" | "extern" | "register" | "__auto_type" | "typeof" | "__typeof" | "__typeof__" | "int" | "_Bool" | "char" | "long"
                         | "void" | "unsigned" | "signed" | "const" | "volatile" | "restrict" | "__restrict" | "__restrict__" =>
                         Stmt::Decl(self.parse_decl(false)?),
@@ -2175,7 +2214,7 @@ impl<'a> Parser<'a> {
         // scope. Flatten its individual checked declarations into
         // this same block so later statements can use every name.
         if matches!(token.text.as_ref(), "struct" | "union" | "enum") {
-            statements.push(self.parse_tag_or_decl()?);
+            statements.extend(self.parse_tag_or_decl()?);
             return Ok(());
         }
         let declaration = if token.text.as_ref() == "typedef" {
@@ -3356,6 +3395,80 @@ mod tests {
             other => panic!("unexpected item: {other:?}"),
         }
         assert!(p.next_item().unwrap().is_none());
+    }
+
+    /// Regression for bingordo/compiler#10639: a block-scope declaration
+    /// opening with a struct/union/enum specifier rejected comma-separated
+    /// declarators with "expected ';', found ','".
+    #[test]
+    fn tag_declaration_groups_bind_comma_separated_declarators() {
+        let mut p = Parser::new(concat!(
+            "struct S { int a; };",
+            "union U { int a; };",
+            "enum E { E0 };",
+            "int f(void) {",
+            "  struct S a = {1};",
+            "  struct S *p = &a, *q = p;",
+            "  struct S b, *r = &b;",
+            "  union U *u1, *u2;",
+            "  enum E e1, *e2;",
+            "  return q->a + r->a;",
+            "}",
+        ));
+        for _ in 0..3 { p.next_item().unwrap().unwrap(); }
+        let ExternalItem::Function(f) = p.next_item().unwrap().unwrap()
+            else { panic!("expected function") };
+        let Stmt::Block(stmts) = f.body else { panic!("expected block") };
+        assert_eq!(stmts.len(), 10);
+        let declared: Vec<&Decl> = stmts[..9].iter().map(|statement| match statement {
+            Stmt::Decl(decl) => decl,
+            other => panic!("expected declaration, got {other:?}"),
+        }).collect();
+        assert_eq!(declared.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            ["a", "p", "q", "b", "r", "u1", "u2", "e1", "e2"]);
+        // Each declarator binds its own shape against the shared tag type.
+        assert!(!matches!(declared[0].ty, Type::Pointer(_)));
+        assert!(declared[0].init.is_some());
+        for index in [1usize, 2, 4, 5, 6, 8] {
+            assert!(matches!(declared[index].ty, Type::Pointer(_)),
+                "declarator {} must be a pointer", declared[index].name);
+        }
+        assert!(!matches!(declared[3].ty, Type::Pointer(_)));
+        assert!(!matches!(declared[7].ty, Type::Pointer(_)));
+        // Initializers stay with their own declarator, in source order.
+        assert!(declared[1].init.is_some() && declared[2].init.is_some());
+        assert!(declared[3].init.is_none() && declared[4].init.is_some());
+        assert!(declared[5].init.is_none() && declared[6].init.is_none());
+        assert!(matches!(stmts[9], Stmt::Return(Some(_))));
+        // A tag-only declaration is still a single Tag statement.
+        let mut p = Parser::new("int f(void) { struct S; return 0; }");
+        let ExternalItem::Function(f) = p.next_item().unwrap().unwrap()
+            else { panic!("expected function") };
+        let Stmt::Block(stmts) = f.body else { panic!("expected block") };
+        assert!(matches!(stmts[0], Stmt::Tag(_)));
+    }
+
+    /// Statement positions and for-initializers keep the single-declarator
+    /// rule that parse_decl enforces for every other specifier.
+    #[test]
+    fn tag_declaration_groups_stay_single_outside_block_items() {
+        for source in [
+            "struct S { int a; }; int f(void) { if (1) struct S *x, *y; return 0; }",
+            "struct S { int a; }; int f(void) { for (struct S *x, *y;;) break; return 0; }",
+        ] {
+            let mut p = Parser::new(source);
+            loop {
+                match p.next_item() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("accepted {source:?}"),
+                    Err(error) => {
+                        assert!(error.message.contains("multiple declarators"),
+                            "unexpected error for {source:?}: {error:?}");
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     #[test]
