@@ -117,8 +117,10 @@ pub enum CheckedExprKind {
     BuiltinBitManip(builtins::BitManipKind, u8, Vec<CheckedExpr>),
     BuiltinIsNan(Box<CheckedExpr>),
     BuiltinIsInfSign(Box<CheckedExpr>),
-    /// GNU `__builtin_va_start(list, last)`: `list` is an rvalue pointer to
-    /// the SysV `__va_list_tag`; the second source argument is not retained.
+    /// GNU `__builtin_va_start(list, last)` and C23
+    /// `__builtin_c23_va_start(list[, last])`: `list` is an rvalue pointer
+    /// to the SysV `__va_list_tag`; the second source argument is not
+    /// retained.
     BuiltinVaStart(Box<CheckedExpr>),
     /// GNU `__builtin_va_arg(list, type)`: checked requested type is `ty`.
     BuiltinVaArg { list: Box<CheckedExpr> },
@@ -4986,7 +4988,17 @@ impl Checker {
                             | builtins::LoweringClass::NoReturnIrRequired)
                             || self.lookup(name).is_none()
                         {
-                            if args.len() != spec.argument_count {
+                            // C23 `__builtin_c23_va_start` admits the list
+                            // operand alone or with the optional unevaluated
+                            // last-parameter operand; every other builtin
+                            // keeps its exact registered arity.
+                            if spec.id == builtins::BuiltinId::BuiltinC23VaStart {
+                                if !(1..=spec.argument_count).contains(&args.len()) {
+                                    return Err(Diagnostic::coded(span,
+                                        DiagnosticCode::SemanticWrongArgumentCount,
+                                        format!("{name} expects one or two arguments")));
+                                }
+                            } else if args.len() != spec.argument_count {
                                 return Err(Diagnostic::coded(span,
                                     DiagnosticCode::SemanticWrongArgumentCount,
                                     if spec.argument_count == 1 {
@@ -5089,6 +5101,22 @@ impl Checker {
                                     // but it is checked as an unevaluated operand.
                                     self.check_expr(&args[1],
                                         args[1].location().unwrap_or(span))?;
+                                    return Ok(CheckedExpr::value(CType::Void,
+                                        CheckedExprKind::BuiltinVaStart(Box::new(list))));
+                                }
+                                builtins::BuiltinId::BuiltinC23VaStart => {
+                                    // C23 `va_start` (GCC 15 `<stdarg.h>` spelling
+                                    // `__builtin_c23_va_start`): the list operand
+                                    // goes through the same canonical checks as
+                                    // the GNU builtin, and the optional second
+                                    // source argument remains an unevaluated
+                                    // operand that is checked only when present.
+                                    let list = self.check_va_list_operand(&args[0], span,
+                                        name)?;
+                                    if args.len() == 2 {
+                                        self.check_expr(&args[1],
+                                            args[1].location().unwrap_or(span))?;
+                                    }
                                     return Ok(CheckedExpr::value(CType::Void,
                                         CheckedExprKind::BuiltinVaStart(Box::new(list))));
                                 }

@@ -26,6 +26,11 @@ pub enum BuiltinId {
     IsNan,
     IsInfSign,
     BuiltinVaStart,
+    /// C23 `__builtin_c23_va_start(list[, last])`: GCC 15 `<stdarg.h>`
+    /// expands `va_start` to this spelling when preprocessing for C23.
+    /// It accepts the list operand alone or with the optional unevaluated
+    /// last-parameter operand and checks exactly like `BuiltinVaStart`.
+    BuiltinC23VaStart,
     BuiltinVaEnd,
     AtomicLoadN,
     AtomicStoreN,
@@ -85,7 +90,7 @@ const fn atomic(id: BuiltinId, name: &'static str, count: usize, order: usize,
 
 /// Fixed scalar-value spellings and signatures. By-address GNU spellings
 /// share the same canonical operation IDs in ADDRESS_REGISTRY below.
-pub const REGISTRY: [BuiltinSpec; 41] = [
+pub const REGISTRY: [BuiltinSpec; 42] = [
     BuiltinSpec {
         id: BuiltinId::Ctz32, name: "__builtin_ctz", argument_count: 1,
         memory_order_argument: None, failure_order_argument: None,
@@ -163,6 +168,14 @@ pub const REGISTRY: [BuiltinSpec; 41] = [
         memory_order_argument: None, failure_order_argument: None,
         weak_argument: None, lowering: LoweringClass::VarArgsIrRequired,
     },
+    // C23 variadic startup. `argument_count` is the maximum arity: the
+    // checker admits one or two source arguments (see sema), where the
+    // optional second operand stays unevaluated like the GNU spelling.
+    BuiltinSpec {
+        id: BuiltinId::BuiltinC23VaStart, name: "__builtin_c23_va_start", argument_count: 2,
+        memory_order_argument: None, failure_order_argument: None,
+        weak_argument: None, lowering: LoweringClass::VarArgsIrRequired,
+    },
     BuiltinSpec {
         id: BuiltinId::BuiltinVaEnd, name: "__builtin_va_end", argument_count: 1,
         memory_order_argument: None, failure_order_argument: None,
@@ -199,7 +212,7 @@ pub const REGISTRY: [BuiltinSpec; 41] = [
 pub fn valid_atomic_orders(id: BuiltinId, success: u8, failure: Option<u8>) -> bool {
     if success > 5 { return false; }
     match id {
-        BuiltinId::Ctz32 | BuiltinId::ByteSwap(_) | BuiltinId::BitCount(..) | BuiltinId::BitManip(..) | BuiltinId::Nan(_) | BuiltinId::IsNan | BuiltinId::IsInfSign | BuiltinId::BuiltinVaStart | BuiltinId::BuiltinVaEnd | BuiltinId::Unreachable | BuiltinId::AtomicIsLockFree => false,
+        BuiltinId::Ctz32 | BuiltinId::ByteSwap(_) | BuiltinId::BitCount(..) | BuiltinId::BitManip(..) | BuiltinId::Nan(_) | BuiltinId::IsNan | BuiltinId::IsInfSign | BuiltinId::BuiltinVaStart | BuiltinId::BuiltinC23VaStart | BuiltinId::BuiltinVaEnd | BuiltinId::Unreachable | BuiltinId::AtomicIsLockFree => false,
         BuiltinId::AtomicLoadN => failure.is_none() && matches!(success, 0|1|2|5),
         BuiltinId::AtomicStoreN => failure.is_none() && matches!(success, 0|3|5),
         BuiltinId::AtomicCompareExchangeN => {
@@ -317,6 +330,13 @@ mod tests {
                 assert_eq!(spec.argument_count,1);
                 assert_eq!(spec.memory_order_argument,None);
             } else if spec.id==BuiltinId::BuiltinVaStart {
+                assert_eq!(spec.argument_count,2);
+                assert_eq!(spec.memory_order_argument,None);
+                assert_eq!(spec.lowering,LoweringClass::VarArgsIrRequired);
+            } else if spec.id==BuiltinId::BuiltinC23VaStart {
+                // Maximum arity is two; sema additionally admits the C23
+                // single-operand form for this id only.
+                assert_eq!(spec.name,"__builtin_c23_va_start");
                 assert_eq!(spec.argument_count,2);
                 assert_eq!(spec.memory_order_argument,None);
                 assert_eq!(spec.lowering,LoweringClass::VarArgsIrRequired);
