@@ -80,7 +80,10 @@ def main():
     rows = []
     for path in files:
         kind = category(path)
-        row = {"case": path.name, "category": kind}
+        row = {"case": path.name, "category": kind,
+               "scope": {"n_": "normative-c", "i_": "ascii-dependent",
+                         "e_": "diagnostic"}.get(path.name[:2], kind)
+               if kind in ("positive", "negative") else kind}
         rows.append(row)
         if kind not in ("positive", "negative"):
             row["status"] = "excluded"
@@ -111,6 +114,9 @@ def main():
     report = {"suite": "MCPP 2.7.2 test-t", "counts": counts, "cases": rows}
     (args.output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(counts, sort_keys=True))
+    for row in rows:
+        if row["status"] not in ("excluded", "matching-tokens", "matching-rejection"):
+            print(f'{row["scope"]}: {row["case"]}: {row["status"]} {row["exit_status"]}')
     # A corpus/infrastructure failure is not a successful baseline. Known or
     # unknown semantic mismatches remain visible in the report pending triage.
     if not any(r["status"] in ("matching-tokens", "token-mismatch")

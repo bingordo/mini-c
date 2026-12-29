@@ -69,6 +69,7 @@ jobs:
       - name: MCPP upstream C99 preprocessing baseline
         if: ${{ !cancelled() }}
         run: |
+          python3 -m unittest discover -s tools/tests -p 'test_mcpp_baseline.py'
           mkdir -p target/mcpp-source
           curl --fail --location --retry 3 --output target/mcpp-source/mcpp.tar.gz \
             https://deb.debian.org/debian/pool/main/m/mcpp/mcpp_2.7.2.orig.tar.gz

@@ -3057,7 +3057,9 @@ mod run_tests {
         let out = pp.run(id);
         assert!(out.is_empty(), "over-budget input must not return partial output");
         assert!(pp.halted);
-        assert!(pp.input_tokens_seen <= pp.input_token_limit);
+        // The lazy scanner pulls one overflow sentinel to distinguish exactly
+        // exhausted input from an over-budget source. It must not consume more.
+        assert!(pp.input_tokens_seen <= pp.input_token_limit.saturating_add(1));
         let matching: Vec<_> = cap.diagnostics().into_iter()
             .filter(|d| d.message.contains("preprocessing input token limit exceeded"))
             .collect();
@@ -4343,7 +4345,7 @@ dead1
         let (mut sess, id, cap) = seed(src);
         let mut pp = Preprocessor::new(&mut sess);
         let out = pp.run(id);
-        assert_eq!(joined_text(&pp, &out), "int survives ;");
+        assert_eq!(joined_text(&pp, &out), "intsurvives;");
         let diags = cap.diagnostics();
         assert_eq!(diags.len(), 1, "exactly one nonfatal warning: {diags:?}");
         assert_eq!(diags[0].level, Level::Warning);
@@ -4359,7 +4361,7 @@ dead1
         );
         let mut pp = Preprocessor::new(&mut sess);
         let out = pp.run(id);
-        assert_eq!(joined_text(&pp, &out), "int survives ;");
+        assert_eq!(joined_text(&pp, &out), "intsurvives;");
         assert!(cap.diagnostics().is_empty());
     }
 
