@@ -10,7 +10,23 @@ pub fn parse_ascii_character(text: &str) -> Result<u64, &'static str> {
         return Err("invalid or unterminated character constant");
     }
     let inner=&bytes[1..bytes.len()-1];
-    if inner.is_empty() || !inner.is_ascii(){
+    if inner.is_empty(){
+        return Err("character constant requires a single ASCII character");
+    }
+    if !inner.is_ascii(){
+        // A raw source byte that is not valid UTF-8 arrives as one
+        // private-use escape character (see crate::source_charset);
+        // recover the original byte so legacy-encoded character constants
+        // keep the exact value GCC passes through. Any other non-ASCII
+        // text remains rejected.
+        if let Ok(spelling)=std::str::from_utf8(inner){
+            let mut chars=spelling.chars();
+            if let (Some(c),None)=(chars.next(),chars.next()){
+                if let Some(byte)=crate::source_charset::escaped_source_byte(c){
+                    return Ok(u64::from(byte));
+                }
+            }
+        }
         return Err("character constant requires a single ASCII character");
     }
     if inner[0]!=b'\\' {
@@ -86,5 +102,15 @@ mod tests {
         ] {
             assert!(parse_ascii_character(text).is_err(),"{text}");
         }
+    }
+    #[test]
+    fn escaped_source_bytes_keep_their_value(){
+        // A legacy-encoded raw byte arrives as one private-use escape
+        // character and recovers its original value, as GCC does.
+        let escaped='\u{e0b2}';
+        assert_eq!(parse_ascii_character(&format!("'{escaped}'")),Ok(0xB2));
+        // Genuine non-ASCII text and multi-char escape runs stay rejected.
+        assert!(parse_ascii_character("'\u{e9}'").is_err());
+        assert!(parse_ascii_character(&format!("'{escaped}{escaped}'")).is_err());
     }
 }

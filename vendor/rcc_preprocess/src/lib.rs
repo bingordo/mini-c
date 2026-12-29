@@ -31,6 +31,7 @@ pub mod include;
 pub mod line_map;
 pub mod line_stream;
 pub mod macros;
+pub mod source_charset;
 
 pub use cond_stack::{CondFrame, CondStack};
 pub use directive::{parse_directive, ConditionalKind, Directive};
@@ -605,8 +606,11 @@ impl<'a> Preprocessor<'a> {
         if !self.charge_source_bytes(bytes.len(), directive_span) {
             return Ok(None);
         }
-        let source = String::from_utf8(bytes)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        // GCC-compatible input charset (see source_charset): valid UTF-8
+        // passes through and any other byte is preserved as a private-use
+        // escape character, so legacy-encoded headers are accepted with
+        // their exact bytes instead of rejected as invalid UTF-8.
+        let source = crate::source_charset::decode_source_bytes(&bytes);
         let id = self.session.source_map.write().unwrap()
             .add_file(path.to_path_buf(), Arc::from(source));
         Ok(Some(id))

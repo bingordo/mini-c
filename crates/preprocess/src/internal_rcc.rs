@@ -327,8 +327,12 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
     // macro expansion.
     let root_bytes = std::fs::read(path)
         .map_err(|e| format!("cannot read C source {}: {e}", path.display()))?;
-    let source = String::from_utf8(root_bytes)
-        .map_err(|e| format!("cannot decode C source {}: {e}", path.display()))?;
+    // GCC-compatible input charset: valid UTF-8 passes through unchanged and
+    // any other byte is preserved as a private-use escape character, so
+    // legacy-encoded bytes in comments and literals keep their exact bytes
+    // instead of rejecting the file (mini-c-syntax source_charset). Bytes in
+    // token position are still diagnosed by the lexer as stray characters.
+    let source = mini_c_syntax::source_charset::decode_source_bytes(&root_bytes);
     let root = session.source_map.write()
         .map_err(|_| "internal source map lock poisoned")?
         .add_file(path.to_path_buf(), Arc::from(source));
