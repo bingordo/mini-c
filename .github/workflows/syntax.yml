@@ -64,7 +64,28 @@ jobs:
       - name: Workspace tests (single Cargo invocation)
         run: cargo test -p c-builtin-contracts -p mini-c-syntax -p mini-c-preprocess -p mini-c-sema -p mini-c -p mini-c-fuzz
       - name: Vendored preprocessor unit tests
+        if: ${{ !cancelled() }}
         run: cargo test --manifest-path vendor/rcc_preprocess/Cargo.toml --target-dir target
+      - name: MCPP upstream C99 preprocessing baseline
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p target/mcpp-source
+          curl --fail --location --retry 3 --output target/mcpp-source/mcpp.tar.gz \
+            https://deb.debian.org/debian/pool/main/m/mcpp/mcpp_2.7.2.orig.tar.gz
+          echo '3b9b4421888519876c4fc68ade324a3bbd81ceeb7092ecdbbc2055099fcb8864  target/mcpp-source/mcpp.tar.gz' | sha256sum -c -
+          tar -xzf target/mcpp-source/mcpp.tar.gz -C target/mcpp-source
+          cargo build -p mini-c-preprocess --features internal-rcc --example mcpp_probe
+          python3 tools/mcpp_baseline.py \
+            --suite target/mcpp-source/mcpp-2.7.2/test-t \
+            --probe target/debug/examples/mcpp_probe --output target/mcpp-report
+      - name: Upload MCPP differential inventory and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcpp-c99-preprocessing-baseline
+          path: target/mcpp-report/
+          if-no-files-found: warn
+          retention-days: 14
       - name: Assert the normal syntax dependency tree excludes the parser generator and regex lexer
         shell: bash
         run: |
