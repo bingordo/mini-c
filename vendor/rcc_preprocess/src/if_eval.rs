@@ -504,7 +504,11 @@ impl<'a> Parser<'a> {
             let then_v = self.parse_expr(take_then)?;
             self.expect_punct(Punct::Colon, ":")?;
             let else_v = self.parse_conditional(take_else)?;
-            return Ok(if cond.is_nonzero() { then_v } else { else_v });
+            let mut selected = if cond.is_nonzero() { then_v } else { else_v };
+            // Both operands participate in the usual arithmetic conversions,
+            // even though only the selected operand is evaluated.
+            selected.signed = Val::promote(then_v, else_v);
+            return Ok(selected);
         }
         Ok(cond)
     }
@@ -727,7 +731,7 @@ fn div_or_rem(a: Val, b: Val, op: DivOp, op_span: Span, eval: bool) -> Result<Va
             // §6.5.5p5's "undefined if zero" does not apply because
             // the standard says the unevaluated operand is not
             // evaluated. Yield a dummy zero and carry on.
-            return Ok(Val::signed_from(0));
+            return Ok(Val { bits: 0, signed: Val::promote(a, b) });
         }
         let msg = match op {
             DivOp::Div => "division by zero in #if expression",
@@ -940,45 +944,54 @@ fn parse_char_constant(
     if inner.is_empty() {
         return Err(expr_error(tok.span, "empty character constant".into()));
     }
-    let mut it = inner.chars();
-    let v: i128 = match it.next().unwrap() {
-        '\\' => {
-            let next = it.next().ok_or_else(|| {
-                expr_error(tok.span, "trailing `\\` in character constant".into())
-            })?;
-            let code: i128 = match next {
-                'n' => 0x0a,
-                't' => 0x09,
-                'r' => 0x0d,
+    let mut it = inner.chars().peekable();
+    let mut value = 0u32;
+    let mut count = 0;
+    while let Some(c) = it.next() {
+        let code = if c != '\\' { c as u32 } else {
+            let next = it.next().ok_or_else(||
+                expr_error(tok.span, "trailing backslash in character constant".into()))?;
+            match next {
+                'n' => 0x0a, 't' => 0x09, 'r' => 0x0d,
                 '0'..='7' => {
-                    let mut value = next.to_digit(8).unwrap() as i128;
+                    let mut v = next.to_digit(8).unwrap();
                     for _ in 0..2 {
-                        let Some(c) = it.clone().next() else { break };
-                        let Some(digit) = c.to_digit(8) else { break };
-                        value = (value << 3) + digit as i128;
+                        let Some(digit) = it.peek().and_then(|c| c.to_digit(8)) else { break; };
+                        v = (v << 3) | digit;
                         it.next();
                     }
-                    value
+                    v
                 }
-                '\\' => 0x5c,
-                '\'' => 0x27,
-                '"' => 0x22,
-                '?' => 0x3f,
-                'a' => 0x07,
-                'b' => 0x08,
-                'f' => 0x0c,
-                'v' => 0x0b,
-                _ => {
-                    return Err(expr_error(
-                        tok.span,
-                        format!("unsupported escape `\\{next}` in #if character constant"),
-                    ))
+                'x' => {
+                    let mut v = 0u32;
+                    let mut digits = 0;
+                    while let Some(digit) = it.peek().and_then(|c| c.to_digit(16)) {
+                        v = v.checked_mul(16).and_then(|n| n.checked_add(digit))
+                            .ok_or_else(|| expr_error(tok.span, "hex character escape out of range".into()))?;
+                        digits += 1;
+                        it.next();
+                    }
+                    if digits == 0 {
+                        return Err(expr_error(tok.span, "hex character escape has no digits".into()));
+                    }
+                    v
                 }
-            };
-            code
+                '\\' => 0x5c, '\'' => 0x27, '"' => 0x22, '?' => 0x3f,
+                'a' => 0x07, 'b' => 0x08, 'f' => 0x0c, 'v' => 0x0b,
+                _ => return Err(expr_error(tok.span,
+                    format!("unsupported escape in #if character constant: {next}"))),
+            }
+        };
+        // The supported ASCII targets use GCC/Clang's byte packing for
+        // ordinary multi-character constants. Wide constants are scalar.
+        if count > 0 && (count >= 4 || code > 255 || value > 0x00ff_ffff || text.starts_with('L')
+            || text.starts_with('u') || text.starts_with('U')) {
+            return Err(expr_error(tok.span, "unsupported multi-character constant".into()));
         }
-        c => c as i128,
-    };
+        value = if count == 0 { code } else { (value << 8) | code };
+        count += 1;
+    }
+    let v = if count > 1 { value as i32 as i128 } else { value as i128 };
     Ok(Val::signed_from(v))
 }
 

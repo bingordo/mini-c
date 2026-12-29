@@ -1919,6 +1919,23 @@ impl<'a> Preprocessor<'a> {
         // so dead-branch directives leave no diagnostic footprint.
         // Only `#if` / `#elif` / `#ifdef` / `#ifndef` carry a body
         // whose parsing we can shortcut; `#else` / `#endif` are pure.
+        if cond.parent_active()
+            && matches!(kind, directive::ConditionalKind::Else | directive::ConditionalKind::EndIf)
+            && line.len() > 2
+        {
+            self.session.handler.emit(&rcc_errors::Diagnostic {
+                level: rcc_errors::Level::Error,
+                code: Some(rcc_errors::codes::E0015),
+                message: "unexpected tokens after conditional directive".into(),
+                labels: vec![rcc_errors::Label {
+                    span: line[2].span,
+                    message: "expected end of directive".into(),
+                    primary: true,
+                }],
+                notes: vec!["C99 §6.10.1: #else and #endif have no operands".into()],
+                help: vec![],
+            });
+        }
         match kind {
             directive::ConditionalKind::If => {
                 let parent_active = cond.is_active();

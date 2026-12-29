@@ -643,7 +643,7 @@ char *s = STR(a$b);
 }
 
 #[test]
-fn macro_invocation_constraints_are_diagnosed() {
+fn macro_and_directive_constraints_are_diagnosed() {
     let dir = std::env::temp_dir().join(format!(
         "mini-c-macro-constraints-{}-{}",
         std::process::id(), NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed)
@@ -655,6 +655,14 @@ fn macro_invocation_constraints_are_diagnosed() {
         ("#define F(a) a\nF(1,2)\n", "argument slots"),
         ("#define F() 1\nF(1)\n", "argument slots"),
         ("#define F(a) a\nF(1\n", "unterminated macro invocation"),
+        ("#define F(x) ## x\n", "cannot begin or end"),
+        ("#define F(x) x ##\n", "cannot begin or end"),
+        ("#define F(x) # y\n", "must be followed by a macro parameter"),
+        ("#define __VA_ARGS__ 1\n", "reserved __VA_ARGS__ macro name"),
+        ("#define F(__VA_ARGS__) 1\n", "reserved __VA_ARGS__ parameter name"),
+        ("#if 0\n#else junk\n#endif\n", "unexpected tokens after conditional directive"),
+        ("#if 1\n#endif junk\n", "unexpected tokens after conditional directive"),
+        ("#line 1 L\"wide\"\n", "line directive"),
     ] {
         std::fs::write(&path, source).unwrap();
         for compiler in ["cc", "clang"] {
@@ -686,4 +694,20 @@ fn long_literal_macro_region_matches_reference_tokens() {
         source.push_str(&format!("int v{i} = EMPTY NUMBER + __LINE__;\n"));
     }
     compare(&source, &[]);
+}
+
+#[test]
+fn conditional_conversion_and_character_escapes_match_reference() {
+    compare(r#"
+#if (1 ? -1 : 0U) <= 0 || (0 ? 0U : -1) <= 0
+#error incorrect conditional conversion
+#endif
+#if '\123' != 83 || '\x1b' != '\033'
+#error character escape mismatch
+#endif
+#if 'ab' != '\x61\x62' || '\aa' != '\7\x61'
+#error multi-character constant mismatch
+#endif
+int ok;
+"#, &[]);
 }
