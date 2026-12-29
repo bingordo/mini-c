@@ -352,8 +352,8 @@ impl<'a> Preprocessor<'a> {
     ///
     /// Completed expanded token blocks are delivered from the root and
     /// nested includes without accumulating a complete include output Vec.
-    /// Long stretches of source without directives are still buffered; this
-    /// is not yet a pull-driven lexer/parser API. The source map keeps token spellings valid throughout
+    /// Macro expansion pulls logical lines as needed, retaining only pending
+    /// replacements and the active invocation. The source map keeps token spellings valid throughout
     /// this call. No callback may treat its chunks as committed output until
     /// preprocessing finishes without errors (including a late #error).
     pub fn run_with_sink<F>(&mut self, root: FileId, sink: &mut F)
@@ -439,83 +439,113 @@ impl<'a> Preprocessor<'a> {
         // older eager tokenize_source_bounded() is still used for include-
         // guard detection, but the normal source walk no longer allocates a
         // whole-file Vec<PpToken> before processing the first directive.
-        let remaining = self.input_token_limit.saturating_sub(self.input_tokens_seen);
         let scanned = Cell::new(0usize);
         let last_span = Cell::new(None);
-        let tokens = rcc_lexer::tokenize(root, &src)
-            .take(remaining.saturating_add(1))
-            .inspect(|tok| {
+        let ceiling = Cell::new(self.input_token_limit.saturating_sub(self.input_tokens_seen).saturating_add(1));
+        let mut raw = rcc_lexer::tokenize(root, &src);
+        let tokens = std::iter::from_fn(|| {
+            if scanned.get() >= ceiling.get() { return None; }
+            raw.next().inspect(|tok| {
                 scanned.set(scanned.get() + 1);
                 last_span.set(Some(tok.span));
-            });
-
-        let mut pending_text: Vec<PpToken> = Vec::new();
-        // A region whose macros cannot invoke function-like replacements
-        // or _Pragma can be emitted before the next directive. Once a region
-        // can cross a chunk boundary, retain the existing expansion boundary
-        // rather than repeatedly checking an ever-growing pending buffer.
-        let mut pending_needs_whole_region = false;
+            })
+        });
         let mut ls = line_stream::LineStream::new(tokens);
         let mut accounted = 0usize;
         let mut cond = cond_stack::CondStack::new();
         let mut guard_probe = crate::guard::GuardProbe::default();
-        while let Some(line) = ls.next_line() {
-            if self.cancelled.get() {
-                break;
-            }
+        // The expansion cursor may look ahead as far as the next directive,
+        // but must not consume or execute it until the region is drained.
+        let mut next_directive = None;
+        while !self.halted && !self.cancelled.get() {
+            let Some(line) = next_directive.take().or_else(|| ls.next_line()) else { break; };
             guard_probe.push(&line, &src);
-            // Charge actual scanner work before dispatching a directive, so
-            // nested includes share the same cumulative token budget.
             if !self.account_stream_scan(scanned.get(), &mut accounted, last_span.get()) {
                 break;
             }
-            // `#error` latches [`Self::halted`] as a fatal abort for
-            // the entire preprocessing run (task 04-16, C99 §6.10.5).
-            // Stop eagerly so neither tokens nor additional directive
-            // side effects surface after it.
-            if self.halted {
-                break;
-            }
             if is_directive_line(&line) {
-                self.flush_pending_text_sink(&mut pending_text, emitted_tokens, sink);
-                pending_needs_whole_region = false;
-                if self.halted {
+                if line.len() > 1 {
+                    let directive_output =
+                        self.dispatch_directive_with_sink(&line, &src, &mut cond, emitted_tokens, sink);
+                    self.emit_output_bounded(emitted_tokens, directive_output, line[0].span, sink);
+                }
+                // Child include work has reduced the shared budget while
+                // this file's scanner was suspended. Permit only one
+                // overflow sentinel beyond the newly remaining allowance.
+                ceiling.set(scanned.get().saturating_add(
+                    self.input_token_limit.saturating_sub(self.input_tokens_seen)).saturating_add(1));
+                continue;
+            }
+            if !cond.is_active() || line.is_empty() { continue; }
+
+            let span = line[0].span;
+            let mut current = line.into_iter();
+            let mut region_done = false;
+            let mut input = std::iter::from_fn(|| {
+                loop {
+                    if let Some(token) = current.next() { return Some(token); }
+                    if region_done || scanned.get() >= ceiling.get() {
+                        return None;
+                    }
+                    match ls.next_line() {
+                        Some(line) if is_directive_line(&line) => {
+                            next_directive = Some(line);
+                            region_done = true;
+                            return None;
+                        }
+                        Some(line) => {
+                            guard_probe.push(&line, &src);
+                            // Never hand a truncated over-budget logical
+                            // line to the expansion engine.
+                            if scanned.get() >= ceiling.get() {
+                                region_done = true;
+                                return None;
+                            }
+                            current = line.into_iter();
+                        }
+                        None => {
+                            region_done = true;
+                            return None;
+                        }
+                    }
+                }
+            });
+            let mut cursor = expand::ExpansionCursor::default();
+            // The legacy attribute-injection API applies pack state to a
+            // whole region. Preserve that compatibility path; production
+            // consumers use indexed pack events instead.
+            let batch_size = if self.session.opts.gnu_pragma_pack && !self.track_pack_events {
+                usize::MAX
+            } else {
+                SAFE_FLUSH_TOKENS
+            };
+            while !cursor.is_done() && !self.halted && !self.cancelled.get() {
+                let mut traces = Vec::new();
+                let expanded = expand::expand_cursor_bounded(
+                    &self.session.source_map,
+                    &mut self.session.interner,
+                    &mut self.session.handler,
+                    &self.macros,
+                    &self.line_overrides,
+                    &mut cursor, &mut input, batch_size,
+                    self.session.opts.gnu_va_args_elision,
+                    self.session.opts.gnu_permissive_paste,
+                    Some(&self.counter),
+                    &self.expansion_steps, self.expansion_step_limit,
+                    &self.synthetic_bytes, self.synthetic_byte_limit,
+                    self.track_expansions.then_some(&mut traces),
+                );
+                if !self.account_stream_scan(scanned.get(), &mut accounted, last_span.get()) {
                     break;
                 }
-                // Null directive (`#` alone): no side effect, no output.
-                if line.len() == 1 {
-                    continue;
-                }
-                let directive_output =
-                    self.dispatch_directive_with_sink(&line, &src, &mut cond, emitted_tokens, sink);
-                self.emit_output_bounded(emitted_tokens, directive_output, line[0].span, sink);
-                continue;
-            }
-            if !cond.is_active() {
-                self.flush_pending_text_sink(&mut pending_text, emitted_tokens, sink);
-                pending_needs_whole_region = false;
-                continue;
-            }
-            pending_text.extend(line);
-            // Only split when no replacement can consume tokens beyond
-            // the boundary. Do not split at punctuation: an object-like
-            // replacement can manufacture an opening '(' after a macro name.
-            if pending_text.len() >= SAFE_FLUSH_TOKENS
-                && !pending_needs_whole_region
-            {
-                if self.pending_might_cross_boundary(&pending_text, &src) {
-                    pending_needs_whole_region = true;
-                } else {
-                    self.flush_pending_text_sink(&mut pending_text, emitted_tokens, sink);
+                self.flush_expanded_text_sink(expanded, traces, emitted_tokens, span, sink);
+                if self.expansion_steps.get() > self.expansion_step_limit {
+                    self.halted = true;
                 }
             }
         }
-        // The final scanner pull can consume an EOF or blank logical line
-        // without producing a LineStream item. Account for those tokens too.
+        // A final scanner pull can consume a trailing empty logical line.
         self.account_stream_scan(scanned.get(), &mut accounted, last_span.get());
-        if !self.halted && !self.cancelled.get() {
-            self.flush_pending_text_sink(&mut pending_text, emitted_tokens, sink);
-        }
 
         // Unterminated `#if` / `#ifdef` / `#ifndef` at end of file.
         // One diagnostic per still-open frame, each labelled at its
@@ -690,57 +720,17 @@ impl<'a> Preprocessor<'a> {
         }
     }
 
-    /// Return true if expansion might depend on tokens beyond this chunk.
-    /// Literal-only object macros and dynamic builtins cannot expose a
-    /// function-like macro name: their replacements contain no identifiers
-    /// or token-paste operators. Other macros remain conservatively batched.
-    /// Macro names must use logical (phase-2) spellings, just as the expander
-    /// does; a physically spliced name must not evade this check.
-    fn pending_might_cross_boundary(&self, tokens: &[PpToken], src: &str) -> bool {
-        let names: std::collections::HashSet<&str> = self.macros.iter()
-            .filter(|def| match &def.kind {
-                MacroKind::Builtin(_) => false,
-                MacroKind::ObjectLike => def.body.iter().any(|token| {
-                    matches!(token.kind, PpTokenKind::Ident | PpTokenKind::Punct(Punct::HashHash))
-                }),
-                MacroKind::FunctionLike { .. } => true,
-            })
-            .map(|def| self.session.interner.get(def.name))
-            .collect();
-        let unsafe_name = |spelling: &str| spelling == "_Pragma" || names.contains(spelling);
-        tokens.iter().any(|token| {
-            if token.kind != PpTokenKind::Ident {
-                return false;
-            }
-            let start = token.span.lo.0 as usize;
-            let end = token.span.hi.0 as usize;
-            src.get(start..end).is_none_or(|spelling| {
-                if spelling.contains('\\') {
-                    unsafe_name(&rcc_lexer::strip_line_splices(spelling))
-                } else {
-                    unsafe_name(spelling)
-                }
-            })
-        })
-    }
-
-    fn flush_pending_text_sink<F>(
+    fn flush_expanded_text_sink<F>(
         &mut self,
-        pending_text: &mut Vec<PpToken>,
+        expanded: Vec<PpToken>,
+        mut traces: Vec<Option<Arc<expand::ExpansionFrame>>>,
         emitted_tokens: &mut usize,
+        span: Span,
         sink: &mut F,
     )
     where
         F: FnMut(&Self, Vec<PpToken>),
     {
-        if pending_text.is_empty() {
-            return;
-        }
-        let span = pending_text[0].span;
-        let mut traces = Vec::new();
-        let track = self.track_expansions;
-        let expanded = self.expand_tokens_impl(std::mem::take(pending_text),
-            track.then_some(&mut traces));
         let expanded = self.process_pragma_operators(expanded, &mut traces);
         let expanded = self.apply_pragma_pack(expanded, &mut traces);
         self.output_traces = traces;
@@ -2559,6 +2549,47 @@ mod run_tests {
     }
 
     #[test]
+    fn function_macro_region_pulls_only_enough_input_for_first_batch() {
+        let mut source = String::from("#define ADD(x) ((x)+1)\n#define ALIAS ADD\n");
+        for i in 0..4_000 {
+            source.push_str(&format!("int v{i} = ALIAS\n({i});\n"));
+        }
+        let (mut session, root, cap) = seed(&source);
+        let mut pp = Preprocessor::new(&mut session);
+        let mut sizes = Vec::new();
+        let mut first_scanned = None;
+        let mut tokens = Vec::new();
+        pp.run_with_context_sink(root, &mut |context, chunk| {
+            if first_scanned.is_none() { first_scanned = Some(context.input_tokens_seen); }
+            sizes.push(chunk.len());
+            tokens.extend(chunk);
+        });
+        assert!(!pp.halted);
+        assert!(!pp.session.handler.has_errors(), "{:?}", cap.diagnostics());
+        assert!(first_scanned.unwrap() < pp.input_tokens_seen / 2,
+            "first output must not depend on scanning the entire region");
+        assert!(sizes.len() > 2);
+        assert!(sizes.iter().all(|&n| n <= SAFE_FLUSH_TOKENS));
+        let text = joined_text(&pp, &tokens);
+        assert!(text.starts_with("intv0=((0)+1);"), "{text}");
+        assert!(text.ends_with("intv3999=((3999)+1);"), "{text}");
+    }
+
+    #[test]
+    fn pragma_macro_restoration_precedes_later_expansion_in_region() {
+        let (mut session, root, cap) = seed(r#"#define A 1
+#pragma push_macro("A")
+#undef A
+#define A 2
+A _Pragma("pop_macro(\"A\")") A
+"#);
+        let mut pp = Preprocessor::new(&mut session);
+        let tokens = pp.run(root);
+        assert!(!pp.session.handler.has_errors(), "{:?}", cap.diagnostics());
+        assert_eq!(joined_text(&pp, &tokens), "21");
+    }
+
+    #[test]
     fn spliced_function_macro_at_chunk_boundary_is_not_split() {
         let mut source = String::from("#define PASS(x) x\n");
         for i in 0..819 {
@@ -2599,8 +2630,8 @@ mod run_tests {
         });
         assert!(!pp.halted);
         assert!(!pp.session.handler.has_errors(), "{:?}", cap.diagnostics());
-        assert_eq!(chunks, 1,
-            "macro-bearing region must not be split at raw semicolons");
+        assert!(chunks >= 2,
+            "a large invocation may span input lines, but its completed output must stream");
         assert!(first_and_last.0.is_some() && first_and_last.1.is_some());
     }
 
