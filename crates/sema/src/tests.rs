@@ -5746,6 +5746,86 @@ fn va_arg_rejects_invalid_object_types_and_checks_second_va_start_argument() {
 }
 
 #[test]
+fn c23_va_start_builtin_admits_one_or_two_operands_with_canonical_checks() {
+    // GCC 15 <stdarg.h> expands C23 `va_start(...)` to
+    // `__builtin_c23_va_start(...)`; both the two-operand GNU-shaped form
+    // and the C23 single-operand form must check to the canonical
+    // BuiltinVaStart node with the same va_list operand validation.
+    for call in [
+        "__builtin_c23_va_start(ap, count)",
+        "__builtin_c23_va_start(ap)",
+    ] {
+        let source = format!(
+            "typedef __builtin_va_list va_list; int f(int count, ...) {{ \
+             va_list ap; {call}; return 0; }}"
+        );
+        let items = check(&source).unwrap();
+        let CheckedItem::Function(function) = &items[1] else {
+            panic!("expected variadic function");
+        };
+        let CheckedStmt::Block(statements) = &function.body else {
+            panic!("expected function body");
+        };
+        let CheckedStmt::Expr(Some(start)) = &statements[1] else {
+            panic!("expected va_start expression statement");
+        };
+        assert_eq!(start.ty, CType::Void);
+        let CheckedExprKind::BuiltinVaStart(list) = &start.kind else {
+            panic!("expected checked va_start, got {:?}", start.kind);
+        };
+        assert!(matches!(list.kind, CheckedExprKind::ArrayDecay(_)));
+        let CType::Pointer(tag) = list.ty.unqualified() else {
+            panic!("va_start list must normalize to a pointer");
+        };
+        assert!(matches!(tag.unqualified(), CType::Struct { tag: Some(name), .. }
+            if name == "__va_list_tag"));
+    }
+    // The optional second operand stays an unevaluated checked operand.
+    check(
+        "typedef __builtin_va_list va_list; int f(int count, ...) { \
+         va_list ap; __builtin_c23_va_start(ap, count + 1); return 0; }"
+    ).unwrap();
+    reject(
+        "typedef __builtin_va_list va_list; int f(int count, ...) { \
+         va_list ap; __builtin_c23_va_start(ap, missing); return 0; }",
+        "undeclared identifier");
+    // Negative controls: the canonical context and operand checks apply to
+    // the C23 spelling exactly as to the GNU spelling.
+    reject(
+        "typedef __builtin_va_list va_list; int f(int x) { \
+         va_list ap; __builtin_c23_va_start(ap, x); return 0; }",
+        "variadic function definition");
+    reject(
+        "typedef __builtin_va_list va_list; int f(int x) { \
+         va_list ap; __builtin_c23_va_start(ap); return 0; }",
+        "variadic function definition");
+    for call in [
+        "__builtin_c23_va_start(count, count)",
+        "__builtin_c23_va_start(1)",
+    ] {
+        reject(
+            &format!(
+                "typedef __builtin_va_list va_list; int f(int count, ...) {{ \
+                 va_list ap; {call}; return 0; }}"
+            ),
+            "__builtin_c23_va_start requires a __builtin_va_list argument");
+    }
+    reject(
+        "typedef __builtin_va_list va_list; int f(int count, ...) { \
+         va_list ap; __builtin_c23_va_start(); return 0; }",
+        "expects one or two arguments");
+    reject(
+        "typedef __builtin_va_list va_list; int f(int count, ...) { \
+         va_list ap; __builtin_c23_va_start(ap, count, count); return 0; }",
+        "expects one or two arguments");
+    // The GNU spelling keeps its exact two-operand arity.
+    reject(
+        "typedef __builtin_va_list va_list; int f(int count, ...) { \
+         va_list ap; __builtin_va_start(ap); return 0; }",
+        "__builtin_va_start expects exactly 2 arguments");
+}
+
+#[test]
 fn portable_bitmanip_builtins_preserve_width_arity_and_checked_operands() {
     use builtins::BitManipKind::*;
     for (name,kind,bits,arity) in [
