@@ -3750,6 +3750,48 @@ impl Checker {
                 }).transpose()?;
                 CType::Array(Box::new(element), count)
             }
+            // Function type-names are legal inside cast and sizeof type-names
+            // whenever a pointer to the function type is formed, as in
+            // (Toggle *(*)(Toggle *))nth_toggle_activate. Resolve them with
+            // the same result and parameter constraints as the shared
+            // declarator resolution, keeping type-name tag lookup read-only.
+            Type::UnprototypedFunction { result } => {
+                let result = self.resolve_sizeof_type(result, span)?;
+                if matches!(result.unqualified(), CType::Array(..) | CType::Function { .. }
+                    | CType::VariadicFunction { .. } | CType::UnprototypedFunction { .. }) {
+                    return Err(type_error(span, "invalid function result type"));
+                }
+                CType::UnprototypedFunction { result: Box::new(result) }
+            }
+            Type::Function { result, params } | Type::VariadicFunction { result, params } => {
+                let result = self.resolve_sizeof_type(result, span)?;
+                if matches!(result.unqualified(), CType::Function { .. }
+                    | CType::VariadicFunction { .. } | CType::UnprototypedFunction { .. }) {
+                    return Err(type_error(span, "function cannot return a function"));
+                }
+                if matches!(result.unqualified(), CType::Array(..)) {
+                    return Err(type_error(span, "function cannot return an array"));
+                }
+                let mut converted = Vec::with_capacity(params.len());
+                for param in params {
+                    let resolved = self.resolve_sizeof_type(param, span)?;
+                    let ty = self.adjust_parameter(resolved);
+                    if ty.is_variably_modified() {
+                        return Err(type_error(span,
+                            "variably modified function parameter types require parameter scope resolution"));
+                    }
+                    if !ty.is_object() {
+                        return Err(type_error(span,
+                            "parameter requires a complete non-void object type"));
+                    }
+                    converted.push(ty);
+                }
+                if matches!(ty, Type::VariadicFunction { .. }) {
+                    CType::VariadicFunction { result: Box::new(result), params: converted }
+                } else {
+                    CType::Function { result: Box::new(result), params: converted }
+                }
+            }
             _ => return Err(type_error(span,
                 "unsupported type-name in sizeof, cast or compound literal")),
         })
