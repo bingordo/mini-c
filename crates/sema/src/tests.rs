@@ -6039,3 +6039,53 @@ fn extended_asm_rejects_more_than_two_inputs_fail_closed() {
     reject(source, "extended asm supports at most two input operands");
 }
 
+#[test]
+fn c99_tag_declaration_groups_check_independent_declarators() {
+    // Regression for bingordo/compiler#10639: block-scope declarations
+    // opening with a struct/union/enum specifier bind each comma-separated
+    // declarator independently instead of rejecting the group.
+    let items = check(concat!(
+        "struct S { int a; };",
+        "union U { int a; };",
+        "int f(void) {",
+        "  struct S a = {1};",
+        "  struct S *p = &a, *q = p;",
+        "  struct S b, *r = &b;",
+        "  union U *u1, *u2 = u1;",
+        "  return q->a + r->a + b.a + u2->a;",
+        "}",
+    )).expect("comma-separated tag declarators must check");
+    let CheckedItem::Function(f) = &items[2] else { panic!("expected function") };
+    let CheckedStmt::Block(stmts) = &f.body else { panic!("expected block") };
+    let declared: Vec<&CheckedDecl> = stmts[..7].iter().map(|statement| match statement {
+        CheckedStmt::Decl(decl) => decl,
+        other => panic!("expected declaration, got {other:?}"),
+    }).collect();
+    // The group flattens into the same block scope, in source order.
+    assert_eq!(declared.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+        ["a", "p", "q", "b", "r", "u1", "u2"]);
+    // Each declarator keeps its own shape against the shared tag type.
+    assert!(matches!(declared[0].ty.unqualified(), CType::Struct { .. }));
+    assert!(matches!(declared[3].ty.unqualified(), CType::Struct { .. }));
+    for index in [1usize, 2, 4, 5, 6] {
+        assert!(matches!(declared[index].ty.unqualified(), CType::Pointer(_)),
+            "declarator {} must keep its pointer shape", declared[index].name);
+    }
+    assert_eq!(declared[1].ty, declared[2].ty, "p and q share one pointer type");
+    assert_eq!(declared[0].ty, declared[3].ty, "a and b share one struct type");
+    // Initializers stay with their own declarator; a later declarator may
+    // initialize from an earlier one in the same group.
+    assert!(declared[0].initializer.is_some());
+    assert!(declared[1].initializer.is_some() && declared[2].initializer.is_some());
+    assert!(declared[3].initializer.is_none() && declared[4].initializer.is_some());
+    assert!(declared[5].initializer.is_none() && declared[6].initializer.is_some());
+    // A declarator is not in scope before its own declarator completes.
+    reject(concat!(
+        "struct S { int a; };",
+        "int f(void) { struct S a = {1}; struct S *p = q, *q = &a; return p->a; }",
+    ), "undeclared identifier");
+    reject(concat!(
+        "struct S { int a; };",
+        "int f(void) { return q->a; struct S *q; }",
+    ), "undeclared identifier");
+}
