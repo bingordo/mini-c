@@ -82,6 +82,11 @@ pub struct Function {
     /// Name token range in opt-in location-aware parser mode.
     pub name_span: Option<Span>,
     pub result: Type,
+    /// The definition omitted its return type specifier; the parser defaulted
+    /// the result to `int` under the GNU legacy dialect (-Wimplicit-int,
+    /// bingordo/compiler#10663). Strict ISO modes reject the spelling, so this
+    /// flag is only set for accepted legacy declarations.
+    pub implicit_int: bool,
     /// An identifier-list or empty-list definition, rather than a prototype.
     pub old_style: bool,
     /// A prototype definition ending in `...`; named parameters stay in `params`.
@@ -99,6 +104,11 @@ pub struct Decl {
     /// Name token range; `span` continues to cover the full declaration.
     pub name_span: Option<Span>,
     pub ty: Type,
+    /// The declaration omitted its type specifier; the parser defaulted the
+    /// base type to `int` under the GNU legacy dialect (-Wimplicit-int,
+    /// bingordo/compiler#10663). Strict ISO modes reject the spelling, so this
+    /// flag is only set for accepted legacy declarations.
+    pub implicit_int: bool,
     /// GNU __asm__("link-name") annotation on a file-scope declaration.
     /// The source identifier is still used for C name lookup.
     pub asm_label: Option<String>,

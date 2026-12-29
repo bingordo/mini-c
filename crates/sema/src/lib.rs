@@ -592,6 +592,23 @@ impl Checker {
         reports
     }
 
+    /// GCC-compatible -Wimplicit-int diagnostic for a legacy declaration
+    /// whose omitted type specifier the parser defaulted to `int`
+    /// (bingordo/compiler#10663). Strict ISO modes reject the spelling in
+    /// the parser, so only accepted legacy declarations reach this producer.
+    fn warn_implicit_int(&mut self, span: Span, name: &str, definition: bool) {
+        if !self.warning_policy.enabled("implicit-int") { return; }
+        let message = if definition {
+            format!("return type defaults to 'int' in definition of '{name}'")
+        } else {
+            format!("type defaults to 'int' in declaration of '{name}'")
+        };
+        self.emitted_warnings.push(ReportedDiagnostic::warning(
+            Diagnostic::semantic(span, message),
+            "implicit-int",
+        ));
+    }
+
     pub fn global(&self, name: &str) -> Option<&Symbol> { self.globals.get(name) }
 
     fn record_function_specifier(&mut self, name: &str, is_inline: bool, storage: StorageClass, span: Span) {
@@ -1446,6 +1463,9 @@ impl Checker {
             }
             ExternalItem::Typedef(decl) => {
                 if decl.symbol_attributes != SymbolAttributes::default() { return Err(type_error(decl.span, "symbol attribute requires a non-typedef declaration")); }
+                if decl.implicit_int {
+                    self.warn_implicit_int(decl.name_span.unwrap_or(decl.span), &decl.name, false);
+                }
                 let ty = self.resolve(&decl.ty, decl.span)?;
                 self.declare_global(&decl.name, ty.clone(), SymbolKind::Typedef, false, decl.storage,
                     decl.name_span.unwrap_or(decl.span))?;
@@ -1944,6 +1964,9 @@ impl Checker {
         if decl.storage == StorageClass::Register {
             return Err(type_error(decl.span, "register storage class is not allowed at file scope"));
         }
+        if decl.implicit_int {
+            self.warn_implicit_int(decl.name_span.unwrap_or(decl.span), &decl.name, false);
+        }
         let raw = self.resolve(&decl.ty, decl.span)?;
         let raw = self.try_complete_tag_type(raw)?;
         let ty = self.complete_string_array(raw, decl.init.as_ref(), decl.span)?;
@@ -2104,6 +2127,9 @@ impl Checker {
     }
 
     fn check_function(&mut self, func: Function) -> Result<CheckedFunction, Diagnostic> {
+        if func.implicit_int {
+            self.warn_implicit_int(func.name_span.unwrap_or(func.span), &func.name, true);
+        }
         let symbol_attributes = self.merged_symbol_attributes(&func.name, func.symbol_attributes, true, func.span)?;
         if func.storage == StorageClass::Register {
             return Err(type_error(func.span, "function cannot have register storage class"));

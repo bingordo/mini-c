@@ -122,7 +122,7 @@ pub struct Parser<'a> {
     // Incremental external comma declarators. Keep only their common base
     // and storage class; each next_item parses/delivers one declaration,
     // without retaining a translation-unit AST or all initializers.
-    pending_file_group: Option<(Type, usize, StorageClass, bool, bool, SymbolAttributes)>,
+    pending_file_group: Option<(Type, usize, StorageClass, bool, bool, SymbolAttributes, bool)>,
 }
 
 impl<'a> Parser<'a> {
@@ -230,6 +230,40 @@ impl<'a> Parser<'a> {
     fn is_declaration_start(&self, token:&ParserToken<'_>)->bool {
         self.is_type_start(token) || matches!(token.text.as_ref(),
             "typedef" | "static" | "extern" | "register" | "__auto_type")
+    }
+
+    /// Return the declarator-start span when a file-scope declaration omits
+    /// its type specifier under the GNU legacy dialect, which defaults the
+    /// base type to `int` with a -Wimplicit-int diagnostic
+    /// (bingordo/compiler#10663). Strict ISO modes keep the required
+    /// specifier error unconditionally: an omitted specifier is a removed
+    /// C90 feature rather than a pedantic GNU extension, so even the
+    /// __extension__ prefix does not enable it there. Only a plain
+    /// identifier may begin the omitted-specifier declarator: pointer or
+    /// parenthesized declarators without any specifier remain unsupported
+    /// and fail closed. Keyword spellings that are not type specifiers
+    /// (storage and function specifiers, GNU directives) stay on the
+    /// existing error path so their diagnostics are unchanged.
+    fn omitted_type_specifier_start(&mut self) -> Result<Option<Span>, Diagnostic> {
+        if self.gnu_extensions != GnuExtensions::Enabled {
+            return Ok(None);
+        }
+        let Some(token) = self.peek()? else {
+            return Ok(None);
+        };
+        if token.kind != TokenKind::Identifier || self.is_type_start(&token) {
+            return Ok(None);
+        }
+        if matches!(token.text.as_ref(),
+            "typedef" | "static" | "extern" | "register" | "auto"
+            | "inline" | "__inline" | "__inline__" | "_Noreturn"
+            | "__thread" | "_Thread_local"
+            | "__attribute__" | "__attribute" | "__extension__"
+            | "__auto_type" | "asm" | "__asm" | "__asm__")
+        {
+            return Ok(None);
+        }
+        Ok(Some(token.span))
     }
 
     /// Restore permission on every exit, including syntax recovery.
@@ -1483,7 +1517,7 @@ impl<'a> Parser<'a> {
             }
             params.push(Decl { symbol_attributes: SymbolAttributes::default(), storage: StorageClass::Default, is_inline: false, name,
                 name_span: self.expression_spans.then_some(token.span), ty: Type::Void,
-                asm_label: None, init: None, span: token.span });
+                implicit_int: false, asm_label: None, init: None, span: token.span });
             if !self.peek()?.is_some_and(|t| t.text.as_ref() == ",") { break; }
             self.take()?;
         }
@@ -1532,6 +1566,7 @@ impl<'a> Parser<'a> {
                 name,
                 name_span,
                 ty,
+                implicit_int: false,
                 asm_label: None,
                 init: None,
                 span: Span { lo, hi: lo },
@@ -1670,7 +1705,7 @@ impl<'a> Parser<'a> {
             let init=Some(self.parse_initializer()?);
             let end=self.expect(";")?.span.hi;
             self.scopes.declare(&name,Binding::Ordinary);
-            return Ok(vec![Decl{symbol_attributes: SymbolAttributes::default(),storage,is_inline:false,name,name_span,ty,asm_label:None,init,
+            return Ok(vec![Decl{symbol_attributes: SymbolAttributes::default(),storage,is_inline:false,name,name_span,ty,implicit_int:false,asm_label:None,init,
                 span:Span{lo:marker.span.lo,hi:end}}]);
         }
         let (base, start) = self.parse_type()?
@@ -1697,7 +1732,7 @@ impl<'a> Parser<'a> {
             }
             declarations.push(Decl { symbol_attributes: SymbolAttributes::default(),
                 is_inline: false,
-                storage, name, name_span, ty, asm_label: None, init,
+                storage, name, name_span, ty, implicit_int: false, asm_label: None, init,
                 span: Span { lo: start, hi: start },
             });
             if self.peek()?.is_some_and(|t| t.text.as_ref() == ",") {
@@ -1738,7 +1773,7 @@ impl<'a> Parser<'a> {
             } else { None };
             statements.push(Stmt::Decl(Decl { symbol_attributes: SymbolAttributes::default(),
                 is_inline: false,
-                storage: StorageClass::Default, name, name_span, ty, asm_label: None, init,
+                storage: StorageClass::Default, name, name_span, ty, implicit_int: false, asm_label: None, init,
                 span: Span { lo: start, hi: start },
             }));
             if self.peek()?.is_some_and(|t| t.text.as_ref() == ",") {
@@ -2411,6 +2446,7 @@ impl<'a> Parser<'a> {
                         members.push(Decl { symbol_attributes: SymbolAttributes::default(),
                             is_inline: false,
                             storage: StorageClass::Default, name, name_span, ty,
+                            implicit_int: false,
                             asm_label: None, init: None,
                             span: Span { lo: start, hi: start },
                         });
@@ -2616,7 +2652,7 @@ impl Parser<'_> {
         // A file-scope comma list has a common base/storage but individual
         // declarators, bindings and optional initializers. Consume one on
         // demand so the parser stays incremental even for long lists.
-        if let Some((base, start, storage, is_typedef, is_inline, prefix_attributes)) =
+        if let Some((base, start, storage, is_typedef, is_inline, prefix_attributes, implicit_int)) =
             self.pending_file_group.take()
         {
             let mut symbol_attributes = prefix_attributes;
@@ -2666,12 +2702,12 @@ impl Parser<'_> {
             }
             let end = if self.peek()?.is_some_and(|t| t.text.as_ref() == ",") {
                 let comma = self.take()?.expect("peeked comma");
-                self.pending_file_group = Some((base, start, storage, is_typedef, is_inline, prefix_attributes));
+                self.pending_file_group = Some((base, start, storage, is_typedef, is_inline, prefix_attributes, implicit_int));
                 comma.span.hi
             } else {
                 self.expect(";")?.span.hi
             };
-            let decl = Decl { symbol_attributes, storage, is_inline, name, name_span, ty, asm_label, init,
+            let decl = Decl { symbol_attributes, storage, is_inline, name, name_span, ty, implicit_int, asm_label, init,
                 span: Span { lo: start, hi: end } };
             return Ok(Some(if is_typedef {
                 ExternalItem::Typedef(decl)
@@ -2738,12 +2774,25 @@ impl Parser<'_> {
             return Err(Diagnostic::coded(storage_span, DiagnosticCode::SyntaxInvalidDeclaration,
                 "inline cannot be combined with typedef"));
         }
-        let Some((base, start)) = self.parse_type()? else {
-            // EOF only succeeds when no declaration specifiers were consumed.
-            if is_typedef || is_inline || storage != StorageClass::Default || prefix_attributes != SymbolAttributes::default() {
-                return Err(Diagnostic::new(self.eof_span(), "expected type specifier"));
-            }
-            return Ok(None);
+        // GNU legacy dialects accept a file-scope declaration whose type
+        // specifier is omitted, defaulting the base type to `int` with a
+        // -Wimplicit-int diagnostic (bingordo/compiler#10663). Strict ISO
+        // modes keep the required-specifier error.
+        let omitted = self.omitted_type_specifier_start()?;
+        let implicit_int = omitted.is_some();
+        let (base, start) = if let Some(span) = omitted {
+            // The declarator itself supplies the start offset; no specifier
+            // token was consumed.
+            (Type::Int, span.lo)
+        } else {
+            let Some((base, start)) = self.parse_type()? else {
+                // EOF only succeeds when no declaration specifiers were consumed.
+                if is_typedef || is_inline || storage != StorageClass::Default || prefix_attributes != SymbolAttributes::default() {
+                    return Err(Diagnostic::new(self.eof_span(), "expected type specifier"));
+                }
+                return Ok(None);
+            };
+            (base, start)
         };
         // Also accept function specifiers after the complete return type.
         self.parse_file_function_specifiers(&mut is_inline, &mut prefix_attributes)?;
@@ -2863,6 +2912,7 @@ impl Parser<'_> {
                 name,
                 name_span,
                 result: *result,
+                implicit_int,
                 old_style,
                 variadic,
                 params,
@@ -2885,12 +2935,12 @@ impl Parser<'_> {
         }
         let end = if self.peek()?.is_some_and(|t| t.text.as_ref() == ",") {
             let comma = self.take()?.expect("peeked comma");
-            self.pending_file_group = Some((base, start, storage, is_typedef, is_inline, prefix_attributes));
+            self.pending_file_group = Some((base, start, storage, is_typedef, is_inline, prefix_attributes, implicit_int));
             comma.span.hi
         } else {
             self.expect(";")?.span.hi
         };
-        let decl = Decl { symbol_attributes, storage, is_inline, name, name_span, ty, asm_label, init, span: Span { lo: start, hi: end } };
+        let decl = Decl { symbol_attributes, storage, is_inline, name, name_span, ty, implicit_int, asm_label, init, span: Span { lo: start, hi: end } };
         Ok(Some(if is_typedef { ExternalItem::Typedef(decl) } else { ExternalItem::Declaration(decl) }))
     }
 }
@@ -3321,6 +3371,103 @@ mod tests {
 
 
     #[test]
+    fn gnu_legacy_mode_defaults_omitted_file_scope_type_specifier_to_int() {
+        // bingordo/compiler#10663: LLVM BitBench uuencode.c/uudecode.c omit
+        // the function return type; GCC-compatible legacy mode accepts the
+        // declaration as returning int and marks it for -Wimplicit-int.
+        let mut parser = Parser::new("encode_char(char c) { return 32 + (c & 63); }");
+        let ExternalItem::Function(f) = parser.next_item().unwrap().unwrap() else {
+            panic!("expected function");
+        };
+        assert!(f.implicit_int);
+        assert_eq!(f.result, Type::Int);
+        assert!(!f.old_style);
+        assert_eq!(f.params.len(), 1);
+
+        // File-scope declarations and comma groups share the defaulted base,
+        // and each declarator is marked like GCC's per-declarator diagnostic.
+        let mut parser = Parser::new("handler(int x); foo, bar; static baz;");
+        let ExternalItem::Declaration(d) = parser.next_item().unwrap().unwrap() else {
+            panic!("expected declaration");
+        };
+        assert_eq!(d.name, "handler");
+        assert!(d.implicit_int);
+        assert_eq!(d.ty, Type::Function {
+            result: Box::new(Type::Int),
+            params: vec![Type::Int],
+        });
+        for expected in ["foo", "bar", "baz"] {
+            let ExternalItem::Declaration(d) = parser.next_item().unwrap().unwrap() else {
+                panic!("expected declaration");
+            };
+            assert_eq!(d.name, expected);
+            assert!(d.implicit_int, "{expected}");
+            assert_eq!(d.ty, Type::Int, "{expected}");
+        }
+        assert!(parser.next_item().unwrap().is_none());
+
+        // An identifier-list definition keeps its old-style shape with the
+        // defaulted int result (coordinated with mini-c#351).
+        let mut parser = Parser::new("foo(a, b) int a; int b; { return a + b; }");
+        let ExternalItem::Function(f) = parser.next_item().unwrap().unwrap() else {
+            panic!("expected function");
+        };
+        assert!(f.implicit_int);
+        assert!(f.old_style);
+        assert_eq!(f.result, Type::Int);
+    }
+
+    #[test]
+    fn strict_mode_rejects_omitted_file_scope_type_specifier() {
+        for source in [
+            "encode_char(char c) { return c; }",
+            "handler(int x);",
+            "foo;",
+            "foo, bar;",
+            "foo(a, b) int a; int b; { return a + b; }",
+        ] {
+            let mut parser = Parser::new(source).with_gnu_extensions(GnuExtensions::Disabled);
+            let error = parser.next_item().unwrap_err();
+            assert_eq!(error.message, "expected a type specifier", "{source}");
+        }
+    }
+
+    #[test]
+    fn omitted_specifier_interception_preserves_type_and_keyword_starts() {
+        // A typedef name remains a type specifier, not a declarator name.
+        let mut parser = Parser::new("typedef int T; T x;");
+        assert!(matches!(parser.next_item().unwrap(), Some(ExternalItem::Typedef(_))));
+        let ExternalItem::Declaration(d) = parser.next_item().unwrap().unwrap() else {
+            panic!("expected declaration");
+        };
+        assert!(!d.implicit_int);
+        assert_eq!(d.ty, Type::Alias("T".into()));
+
+        // Keyword spellings that are not type specifiers keep their existing
+        // errors instead of becoming implicit-int declarator names, and
+        // pointer declarators without any specifier still fail closed.
+        for source in [
+            "static static int x;",
+            "__auto_type x = 1;",
+            "asm(\"nop\");",
+            "*fp;",
+        ] {
+            assert!(Parser::new(source).next_item().is_err(), "{source}");
+        }
+
+        // Explicit specifiers are never marked.
+        let mut parser = Parser::new("int f(void) { return 0; } int g;");
+        let ExternalItem::Function(f) = parser.next_item().unwrap().unwrap() else {
+            panic!("expected function");
+        };
+        assert!(!f.implicit_int);
+        let ExternalItem::Declaration(d) = parser.next_item().unwrap().unwrap() else {
+            panic!("expected declaration");
+        };
+        assert!(!d.implicit_int);
+    }
+
+    #[test]
     fn postfix_subscripts_bind_tighter_than_unary_and_arithmetic() {
         let mut parser = Parser::new(
             "int f(int *p, int i) { return *p + p[i + 1] * 2; }"
@@ -3641,11 +3788,29 @@ mod tests {
         for invalid in [
             "__extension__",
             "__extension__ ;",
-            "__extension__ bogus;",
             "__extension__ int x = ;",
         ] {
             assert!(Parser::new(invalid).next_item().is_err(),
                 "must not erase malformed declarations: {invalid}");
+        }
+        // An omitted type specifier is no longer malformed by itself: the
+        // GNU legacy dialect defaults it to int with -Wimplicit-int
+        // (bingordo/compiler#10663), with or without the prefix.
+        for source in ["__extension__ bogus;", "bogus;"] {
+            let ExternalItem::Declaration(d) = Parser::new(source)
+                .next_item().unwrap().unwrap() else {
+                panic!("expected legacy implicit-int declaration: {source}");
+            };
+            assert!(d.implicit_int, "{source}");
+            assert_eq!(d.ty, Type::Int, "{source}");
+        }
+        // Strict ISO mode still rejects the omitted specifier, even under
+        // the GNU extension prefix: the prefix suppresses pedantic GNU
+        // extension diagnostics, not the selected language revision.
+        for source in ["__extension__ bogus;", "bogus;"] {
+            assert!(Parser::new(source)
+                .with_gnu_extensions(GnuExtensions::Disabled)
+                .next_item().is_err(), "{source}");
         }
         // Lexical __extension__ now applies to local declarations too.
         assert!(Parser::new(

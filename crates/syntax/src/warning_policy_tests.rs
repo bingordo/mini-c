@@ -191,3 +191,22 @@ fn return_type_warning_uses_normal_group_policy() {
     policy.apply_flag("-Wno-return-type").unwrap();
     assert_eq!(policy.resolve(&report), None);
 }
+
+#[test]
+fn implicit_int_group_is_known_opt_in_and_promotable() {
+    // bingordo/compiler#10663: -Wimplicit-int diagnoses legacy declarations
+    // whose omitted type specifier the GNU dialect defaulted to int.
+    let mut policy = WarningPolicy::default();
+    assert!(WarningPolicy::known_group("implicit-int"));
+    assert!(!policy.enabled("implicit-int"));
+    assert!(policy.apply_flag("-Wimplicit-int").is_ok());
+    assert!(policy.enabled("implicit-int"));
+    let report = ReportedDiagnostic::warning(
+        Diagnostic::semantic(Span { lo: 0, hi: 1 }, "return type defaults to 'int'"),
+        "implicit-int");
+    assert_eq!(policy.resolve(&report), Some(DiagnosticSeverity::Warning));
+    let mut promoted = WarningPolicy::default();
+    promoted.apply_flag("-Werror=implicit-int").unwrap();
+    assert_eq!(promoted.resolve(&report), Some(DiagnosticSeverity::Error));
+    assert!(WarningPolicy::default().apply_flag("-Wno-implicit-int").is_ok());
+}
