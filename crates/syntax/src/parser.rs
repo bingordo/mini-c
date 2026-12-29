@@ -23,6 +23,20 @@ fn gnu_attribute_spelling(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+/// Whether a normalized GNU attribute spelling is a bare advisory function
+/// promise that a file-scope prefix position may defer to the completed
+/// declarator (bingordo/compiler#10623). Every entry takes no arguments and
+/// carries no checked metadata, so deferring only decides *where* the
+/// existing function-declarator requirement is diagnosed, never whether an
+/// attribute is accepted. Argument-bearing attributes keep their immediate
+/// fail-closed diagnostics because their operands are validated against a
+/// function signature that a prefix position cannot know yet.
+fn is_deferrable_prefix_function_attribute(name: &str) -> bool {
+    matches!(name,
+        "nothrow" | "leaf" | "pure" | "const" | "cold" | "warn_unused_result"
+        | "unused" | "deprecated" | "returns_nonnull" | "noclone" | "artificial")
+}
+
 /// Syntactic declarator operators, stored inside-out until the base type is known.
 /// Applying them from the outside inward gives the C binding order:
 /// `int *a[3]` is an array of pointers; `int (*a)[3]` is a pointer to an array.
@@ -123,6 +137,16 @@ pub struct Parser<'a> {
     // and storage class; each next_item parses/delivers one declaration,
     // without retaining a translation-unit AST or all initializers.
     pending_file_group: Option<(Type, usize, StorageClass, bool, bool, SymbolAttributes, bool)>,
+    /// Bare advisory function attributes parsed in a file-scope prefix
+    /// position, held until the completed declarator confirms a function
+    /// declaration (bingordo/compiler#10623). GCC attaches a prefix
+    /// attribute list to the declaration that follows, but whether that
+    /// declarator is a function is known only once it is complete, so
+    /// these entries are recorded here and checked when the declaration
+    /// completes, mirroring `validate_noreturn_declarator`. The entries
+    /// survive a file-scope comma group so every declarator in the group
+    /// is checked; a fresh declaration clears them.
+    prefix_function_attributes: Vec<Span>,
 }
 
 impl<'a> Parser<'a> {
@@ -169,6 +193,7 @@ impl<'a> Parser<'a> {
             block_errors: Vec::new(),
             pending_file_binding: None,
             pending_file_group: None,
+            prefix_function_attributes: Vec::new(),
         }
     }
 
@@ -1004,12 +1029,17 @@ impl<'a> Parser<'a> {
     fn parse_gnu_declarator_attributes(&mut self, function_params: Option<(usize, bool)>, decl_type: Option<&mut Type>)
         -> Result<(), Diagnostic>
     {
-        self.parse_gnu_attributes(function_params, decl_type, None, None)
+        self.parse_gnu_attributes(function_params, decl_type, None, None, false)
     }
 
     /// Parse the common GNU attribute list with the appropriate layout owner.
+    /// `file_prefix` marks the file-scope prefix positions that run before
+    /// the declarator is known; bare advisory function attributes there are
+    /// deferred to the completed declarator instead of rejected immediately
+    /// (bingordo/compiler#10623).
     fn parse_gnu_attributes(&mut self, function_params: Option<(usize, bool)>,
-        mut decl_type: Option<&mut Type>, mut aggregate_alignments: Option<&mut Vec<MemberAlignment>>, mut symbol_attributes: Option<&mut SymbolAttributes>)
+        mut decl_type: Option<&mut Type>, mut aggregate_alignments: Option<&mut Vec<MemberAlignment>>, mut symbol_attributes: Option<&mut SymbolAttributes>,
+        file_prefix: bool)
         -> Result<(), Diagnostic>
     {
         let function = function_params.is_some();
@@ -1113,10 +1143,18 @@ impl<'a> Parser<'a> {
                         attrs.noreturn = true;
                     }
                 }
-                // Other advisory annotations remain conservative.
+                // Other advisory annotations remain conservative. `noclone`
+                // constrains interprocedural clone creation and `artificial`
+                // marks debug/diagnostic artificiality (bingordo/compiler#10623).
+                // Neither consumer of this AST creates function clones --
+                // the optimizers that inline substitute call sites and
+                // preserve out-of-line definitions -- and no emitted debug
+                // format models artificial frames, so accepting the bare
+                // spellings cannot change generated code. Argument-bearing
+                // uses stay fail-closed like their neighbors.
                 "nothrow" | "leaf" | "pure" | "const" | "cold"
                 | "warn_unused_result" | "unused" | "deprecated"
-                | "returns_nonnull" => {
+                | "returns_nonnull" | "noclone" | "artificial" => {
                     if self.peek()?.is_some_and(|t| t.text.as_ref() == "(") {
                         return Err(Diagnostic::coded(token.span,
                             DiagnosticCode::SyntaxInvalidDeclaration,
@@ -1341,9 +1379,18 @@ impl<'a> Parser<'a> {
             }
             if !function && !matches!(name,"mode"|"aligned"|"weak"|"visibility"|"compiler_comdat")
                 && !(name == "noreturn" && symbol_attributes.is_some()) {
-                return Err(Diagnostic::coded(token.span,
-                    DiagnosticCode::SyntaxInvalidDeclaration,
-                    "GNU function attribute requires a function declarator"));
+                if file_prefix && is_deferrable_prefix_function_attribute(name) {
+                    // GCC attaches a prefix attribute list to the declaration
+                    // that follows; whether that declarator is a function is
+                    // known only once it completes, so record the entry and
+                    // diagnose invalid placement at declaration completion
+                    // with this same diagnostic (bingordo/compiler#10623).
+                    self.prefix_function_attributes.push(token.span);
+                } else {
+                    return Err(Diagnostic::coded(token.span,
+                        DiagnosticCode::SyntaxInvalidDeclaration,
+                        "GNU function attribute requires a function declarator"));
+                }
             }
             if self.peek()?.is_some_and(|t| t.text.as_ref() == ",") {
                 self.take()?;
@@ -1459,7 +1506,7 @@ impl<'a> Parser<'a> {
                     match &direct {
                         Declarator::Function(_, params, variadic, _) => Some((params.len(), *variadic)),
                         _ => None,
-                    }, None, None, attributes.as_deref_mut()
+                    }, None, None, attributes.as_deref_mut(), false
                 )?;
             } else {
                 break;
@@ -2383,7 +2430,7 @@ impl<'a> Parser<'a> {
                 let mut alignments = Vec::new();
                 while self.peek()?.is_some_and(|t|
                     matches!(t.text.as_ref(), "__attribute__" | "__attribute")) {
-                    self.parse_gnu_attributes(None, None, Some(&mut alignments), None)?;
+                    self.parse_gnu_attributes(None, None, Some(&mut alignments), None, false)?;
                 }
                 let tag = self.peek()?.filter(|t| matches!(t.kind,
                     TokenKind::Identifier | TokenKind::TypedefName))
@@ -2488,7 +2535,7 @@ impl<'a> Parser<'a> {
                     else { Type::Struct { tag, members } };
                 while self.peek()?.is_some_and(|t|
                     matches!(t.text.as_ref(), "__attribute__" | "__attribute")) {
-                    self.parse_gnu_attributes(None, None, Some(&mut alignments), None)?;
+                    self.parse_gnu_attributes(None, None, Some(&mut alignments), None, false)?;
                 }
                 if alignments.is_empty() { aggregate }
                 else { Type::AggregateAligned(Box::new(aggregate), alignments) }
@@ -2641,7 +2688,7 @@ impl Parser<'_> {
                     attributes.noreturn = true;
                 }
                 Some("__attribute__" | "__attribute") => {
-                    self.parse_gnu_attributes(None, None, None, Some(attributes))?;
+                    self.parse_gnu_attributes(None, None, None, Some(attributes), true)?;
                 }
                 _ => return Ok(()),
             }
@@ -2661,6 +2708,32 @@ impl Parser<'_> {
                 "noreturn requires a non-typedef function declaration"));
         }
         Ok(())
+    }
+
+    /// Check deferred prefix function attributes against the completed
+    /// declarator (bingordo/compiler#10623). GCC attaches a prefix attribute
+    /// list to the declaration that follows, so a bare advisory function
+    /// attribute is valid exactly when that declarator is a function;
+    /// anything else keeps the immediate diagnostic the prefix position
+    /// used to raise, pointed at the attribute spelling. Unlike `noreturn`,
+    /// these advisory entries leave no checked metadata in the AST, so a
+    /// typedef-name base stays fail-closed here instead of deferring to the
+    /// checker. The recorded entries are intentionally retained across a
+    /// file-scope comma group so each declarator in the group is checked.
+    fn validate_prefix_function_attributes(&self, ty: &Type, is_typedef: bool)
+        -> Result<(), Diagnostic>
+    {
+        let Some(&first) = self.prefix_function_attributes.first() else {
+            return Ok(());
+        };
+        if !is_typedef && matches!(ty,
+            Type::Function { .. } | Type::VariadicFunction { .. } |
+            Type::UnprototypedFunction { .. })
+        {
+            return Ok(());
+        }
+        Err(Diagnostic::coded(first, DiagnosticCode::SyntaxInvalidDeclaration,
+            "GNU function attribute requires a function declarator"))
     }
 
     fn next_item_inner(&mut self) -> Result<Option<ExternalItem>, Diagnostic> {
@@ -2690,10 +2763,11 @@ impl Parser<'_> {
                     Type::VariadicFunction { params, .. } => Some((params.len(), true)),
                     _ => None,
                 };
-                self.parse_gnu_attributes(signature, Some(&mut ty), None, Some(&mut symbol_attributes))?;
+                self.parse_gnu_attributes(signature, Some(&mut ty), None, Some(&mut symbol_attributes), false)?;
             }
             Self::validate_noreturn_declarator(symbol_attributes, &ty, is_typedef,
                 name_span.unwrap_or(Span { lo: start, hi: start }))?;
+            self.validate_prefix_function_attributes(&ty, is_typedef)?;
             if asm_label.is_some() &&
                 (is_typedef || (!matches!(ty, Type::Function { .. } | Type::VariadicFunction { .. } | Type::UnprototypedFunction { .. }) && storage != StorageClass::Extern))
             {
@@ -2729,6 +2803,9 @@ impl Parser<'_> {
                 ExternalItem::Typedef(decl)
             } else { ExternalItem::Declaration(decl) }));
         }
+        // A fresh declaration starts a new prefix-attribute scope; entries
+        // recorded for a finished comma group must not leak into it.
+        self.prefix_function_attributes.clear();
         // GNU __extension__ only suppresses pedantic diagnostics for the
         // following declaration; it changes neither type nor ABI. Admit
         // precisely this file-scope prefix, without dropping the declaration
@@ -2743,7 +2820,7 @@ impl Parser<'_> {
         }
         let mut prefix_attributes = SymbolAttributes::default();
         while self.peek()?.is_some_and(|t| matches!(t.text.as_ref(), "__attribute__" | "__attribute")) {
-            self.parse_gnu_attributes(None, None, None, Some(&mut prefix_attributes))?;
+            self.parse_gnu_attributes(None, None, None, Some(&mut prefix_attributes), true)?;
         }
         let is_typedef = self.peek()?.is_some_and(|t| t.text.as_ref() == "typedef");
         if is_typedef { self.take()?; }
@@ -2803,6 +2880,12 @@ impl Parser<'_> {
         } else {
             let Some((base, start)) = self.parse_type()? else {
                 // EOF only succeeds when no declaration specifiers were consumed.
+                // A deferred prefix function attribute still names no declarator,
+                // so it keeps the diagnostic the prefix position used to raise.
+                if let Some(&span) = self.prefix_function_attributes.first() {
+                    return Err(Diagnostic::coded(span, DiagnosticCode::SyntaxInvalidDeclaration,
+                        "GNU function attribute requires a function declarator"));
+                }
                 if is_typedef || is_inline || storage != StorageClass::Default || prefix_attributes != SymbolAttributes::default() {
                     return Err(Diagnostic::new(self.eof_span(), "expected type specifier"));
                 }
@@ -2817,6 +2900,12 @@ impl Parser<'_> {
                 "inline cannot be combined with typedef"));
         }
         if self.peek()?.is_some_and(|t| t.text.as_ref() == ";") {
+            // A deferred prefix function attribute still names no declarator,
+            // so it keeps the diagnostic the prefix position used to raise.
+            if let Some(&span) = self.prefix_function_attributes.first() {
+                return Err(Diagnostic::coded(span, DiagnosticCode::SyntaxInvalidDeclaration,
+                    "GNU function attribute requires a function declarator"));
+            }
             if prefix_attributes != SymbolAttributes::default() { return Err(Diagnostic::new(storage_span, "symbol attribute requires a declarator")); }
             if storage.is_thread_local() {
                 return Err(Diagnostic::coded(storage_span, DiagnosticCode::SyntaxInvalidDeclaration,
@@ -2856,10 +2945,11 @@ impl Parser<'_> {
                 Type::VariadicFunction { params, .. } => Some((params.len(), true)),
                 _ => None,
             };
-            self.parse_gnu_attributes(signature, Some(&mut ty), None, Some(&mut symbol_attributes))?;
+            self.parse_gnu_attributes(signature, Some(&mut ty), None, Some(&mut symbol_attributes), false)?;
         }
         Self::validate_noreturn_declarator(symbol_attributes, &ty, is_typedef,
             name_span.unwrap_or(storage_span))?;
+        self.validate_prefix_function_attributes(&ty, is_typedef)?;
         if asm_label.is_some() &&
             (is_typedef || (!matches!(ty, Type::Function { .. } | Type::VariadicFunction { .. } | Type::UnprototypedFunction { .. }) && storage != StorageClass::Extern))
         {
