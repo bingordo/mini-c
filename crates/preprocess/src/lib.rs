@@ -82,7 +82,11 @@ pub fn file(path: &Path, config: &Config) -> Result<String, Error> {
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         });
     }
-    String::from_utf8(output.stdout).map_err(Error::InvalidUtf8)
+    // GCC-compatible input charset, matching the internal preprocessor:
+    // external CPP output (for example GCC -E passing a legacy-encoded
+    // literal byte through) decodes with the same byte-preserving escape
+    // policy instead of rejecting non-UTF-8 output.
+    Ok(mini_c_syntax::source_charset::decode_source_bytes(&output.stdout).into_owned())
 }
 
 /// Request original token spellings when the selected preprocessor supports them.

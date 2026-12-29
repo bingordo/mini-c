@@ -12,5 +12,13 @@ from the spelling span through token substitution, rescanning and builtins.
 The original spelling spans must remain untouched so #/## keep their C99
 semantics. See docs/Internal_CPP_Prototype.md and issue #12.
 
+Mini-C adds src/source_charset.rs and uses it in load_include_source_bounded
+(src/lib.rs) so included files decode with the same GCC-compatible,
+byte-preserving input charset policy as the Mini-C preprocess crate
+(mirror of mini-c-syntax::source_charset; the vendored crates do not depend
+on Mini-C crates). Non-UTF-8 bytes in comments and literals are preserved as
+private-use escape characters instead of rejecting the header; bytes in
+token position are still diagnosed by the lexer. See issue #10642.
+
 Do not replace this copy with upstream blindly: run the direct/macro-wrapped
 __LINE__/__FILE__, #line and GCC/Clang differential suite first.

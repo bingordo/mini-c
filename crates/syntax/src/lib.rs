@@ -12,6 +12,7 @@ pub mod parser;
 pub mod provenance;
 pub mod scopes;
 pub mod source;
+pub mod source_charset;
 pub mod string_literal;
 pub mod stream;
 #[path = "grammar.rs"]
