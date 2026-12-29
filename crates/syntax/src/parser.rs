@@ -4157,16 +4157,30 @@ mod tests {
                 && clobbers==&["cc"]));
     }
     #[test]
-    fn asm2_p5_operand_syntax_rejects_multiple_or_malformed_constraints() {
+    fn asm2_p5_operand_syntax_rejects_malformed_constraints() {
         for source in [
             r#"int f(void){ asm("nop":"=r"(x),:"r"(z)); }"#,
             r#"int f(void){ asm("nop":"=r"x:"r"(z)); }"#,
-            r#"int f(void){ asm("nop":"=r"(x):"r"(z),"r"(y),"r"(w)); }"#,
             r#"int f(void){ asm("nop":"=r"(x):"r"(z):"memory",); }"#,
         ] {
             assert!(Parser::new(source).next_item().is_err(),"{source}");
         }
     }
+    #[test]
+    fn asm_multiple_inputs_preserve_all_operands() {
+        let src = r#"int f(int z, int y, int w) {
+            int x;
+            asm("nop":"=r"(x):"r"(z),"r"(y),"r"(w));
+            return x;
+        }"#;
+        let Some(ExternalItem::Function(f)) = Parser::new(src).next_item().unwrap()
+        else { panic!("function expected") };
+        let Stmt::Block(stmts) = f.body else { panic!("block expected") };
+        assert!(matches!(&stmts[1], Stmt::ExtendedAsm { outputs, inputs, .. }
+            if outputs.len() == 1 && inputs.len() == 3
+                && inputs.iter().all(|operand| operand.constraint == "r")));
+    }
+
     #[test]
     fn asm3_named_operands_preserve_labels_and_source_template() {
         let source=r#"int f(int x) {
