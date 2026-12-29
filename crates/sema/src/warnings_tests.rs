@@ -685,3 +685,28 @@ fn constant_operator_warnings_compound_division_and_unsigned_shift() {
     assert_eq!(warning_names(source, &["-Wdiv-by-zero", "-Wshift-count-overflow", "-Wshift-count-negative"])
         .iter().map(|(_, group)| *group).collect::<Vec<_>>(), vec!["div-by-zero", "div-by-zero", "shift-count-overflow"]);
 }
+
+#[test]
+fn implicit_int_warning_covers_legacy_omitted_type_specifiers() {
+    // bingordo/compiler#10663: the GNU legacy dialect accepts an omitted
+    // file-scope type specifier as int; -Wimplicit-int diagnoses it.
+    let source = "encode_char(char c) { return 32 + (c & 63); } handler(int x); foo, bar;";
+    assert!(warning_names(source, &[]).is_empty());
+    assert!(warning_names(source, &["-Wall"]).is_empty());
+    let reports = warning_names(source, &["-Wimplicit-int"]);
+    assert_eq!(reports, vec![
+        ("return type defaults to 'int' in definition of 'encode_char'".into(), "implicit-int"),
+        ("type defaults to 'int' in declaration of 'handler'".into(), "implicit-int"),
+        ("type defaults to 'int' in declaration of 'foo'".into(), "implicit-int"),
+        ("type defaults to 'int' in declaration of 'bar'".into(), "implicit-int"),
+    ]);
+    // The group is selectively disableable and promotable like every other.
+    assert!(warning_names(source, &["-Wimplicit-int", "-Wno-implicit-int"]).is_empty());
+    assert!(warning_names(source, &["-w", "-Wimplicit-int"]).is_empty());
+}
+
+#[test]
+fn implicit_int_warning_ignores_explicit_specifiers() {
+    let source = "int encode_char(char c) { return c; } int handler(int x); int foo;";
+    assert!(warning_names(source, &["-Wimplicit-int"]).is_empty());
+}
