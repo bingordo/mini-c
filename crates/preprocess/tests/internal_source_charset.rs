@@ -63,11 +63,11 @@ impl Fixture {
 
     /// Collect the streaming internal CPP token spellings.
     fn stream_spellings(&self) -> Result<Vec<String>, String> {
-        let mut stream = mini_c_preprocess::internal_rcc::stream::start(
+        let stream = mini_c_preprocess::internal_rcc::stream::start(
             &self.root, &self.args(),
         )?;
         let mut spellings = Vec::new();
-        while let Some(next) = stream.next() {
+        for next in stream {
             spellings.push(next?.spelling.to_string());
         }
         Ok(spellings)
