@@ -5950,6 +5950,78 @@ fn asm_cpuid_contract_accepts_only_reviewed_shape() {
 }
 
 #[test]
+fn asm_cpuid_contract_accepts_gcc_header_matching_constraint_ties() {
+    // GCC 15 cpuid.h __cpuid/__get_cpuid_max: the leaf input ties to the
+    // EAX output with the numeric matching constraint "0" (__ext).
+    // __cpuid_count/__get_cpuid_count additionally tie the subleaf to the
+    // ECX output with "2". __get_cpuid passes dereferenced pointers as
+    // outputs. All of these are the same reviewed EAX/EBX/ECX/EDX machine
+    // contract as the independent "a"/"c" bootstrap spelling.
+    for (src, expected_inputs) in [
+        (r#"unsigned int f(unsigned int __ext) {
+            unsigned int __eax, __ebx, __ecx, __edx;
+            __asm__ __volatile__ ("cpuid\n\t"
+                : "=a" (__eax), "=b" (__ebx), "=c" (__ecx), "=d" (__edx)
+                : "0" (__ext));
+            return __eax ^ __ebx ^ __ecx ^ __edx;
+        }"#, vec!["0"]),
+        (r#"unsigned int f(unsigned int __leaf, unsigned int __subleaf,
+            unsigned int *__eax, unsigned int *__ebx,
+            unsigned int *__ecx, unsigned int *__edx) {
+            __asm__ __volatile__ ("cpuid\n\t"
+                : "=a" (*__eax), "=b" (*__ebx), "=c" (*__ecx), "=d" (*__edx)
+                : "0" (__leaf), "2" (__subleaf));
+            return *__eax;
+        }"#, vec!["0", "2"]),
+        (r#"void f(unsigned int __leaf, int __info[4]) {
+            __asm__ __volatile__ ("cpuid\n\t"
+                : "=a" (__info[0]), "=b" (__info[1]),
+                  "=c" (__info[2]), "=d" (__info[3])
+                : "0" (__leaf));
+        }"#, vec!["0"]),
+    ] {
+        let items = check(src).expect("tied cpuid extended asm should pass sema");
+        let fun = items.iter().find_map(|item| match item {
+            CheckedItem::Function(fun) => Some(fun),
+            _ => None,
+        }).expect("function expected");
+        let CheckedStmt::Block(stmts) = &fun.body else { panic!("block expected") };
+        let asm = stmts.iter().find(|s| matches!(s, CheckedStmt::ExtendedAsm { .. }))
+            .expect("extended asm expected");
+        let CheckedStmt::ExtendedAsm { template, outputs, inputs, .. } = asm else { unreachable!() };
+        assert_eq!(template.trim(), "cpuid");
+        assert_eq!(outputs.iter().map(|o| o.constraint.as_str()).collect::<Vec<_>>(),
+            ["=a", "=b", "=c", "=d"]);
+        assert_eq!(inputs.iter().map(|i| i.constraint.as_str()).collect::<Vec<_>>(),
+            expected_inputs);
+    }
+    for src in [
+        // Tie without a leaf in EAX.
+        r#"unsigned int f(unsigned int s) { unsigned int a,b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "2"(s)); return a; }"#,
+        // Subleaf tied to the EBX output instead of ECX.
+        r#"unsigned int f(unsigned int l, unsigned int s) { unsigned int a,b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "0"(l), "1"(s)); return a; }"#,
+        // Duplicate tie to one output register.
+        r#"unsigned int f(unsigned int l) { unsigned int a,b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "0"(l), "0"(l)); return a; }"#,
+        // Tie index outside the output list.
+        r#"unsigned int f(unsigned int l) { unsigned int a,b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "4"(l)); return a; }"#,
+        // Independent letter colliding with a tied input register.
+        r#"unsigned int f(unsigned int l) { unsigned int a,b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l), "0"(l)); return a; }"#,
+        // Tie to an early-clobber output.
+        r#"unsigned int f(unsigned int l) { unsigned int a,b,c,d; __asm__("cpuid" : "=&a"(a), "=b"(b), "=c"(c), "=d"(d) : "0"(l)); return a; }"#,
+        // Mixed letter and tie spellings for the reviewed register pair.
+        r#"unsigned int f(unsigned int l, unsigned int s) { unsigned int a,b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(l), "2"(s)); return a; }"#,
+        // Non-32-bit tied input.
+        r#"unsigned int f(unsigned long l) { unsigned int a,b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "0"(l)); return a; }"#,
+        // Non-32-bit output with a tied input.
+        r#"unsigned int f(unsigned int l) { unsigned long a; unsigned int b,c,d; __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "0"(l)); return b; }"#,
+        // Wrong template keeps failing closed even with tied inputs.
+        r#"unsigned int f(unsigned int l) { unsigned int a,b,c,d; __asm__("cpuid; nop" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "0"(l)); return a; }"#,
+    ] {
+        assert!(check(src).is_err(), "accepted invalid tied cpuid asm: {src}");
+    }
+}
+
+#[test]
 fn asm_xgetbv_contract_accepts_only_reviewed_shape() {
     for src in [
         r#"unsigned long long f(unsigned int xcr) {

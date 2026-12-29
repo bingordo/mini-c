@@ -2538,10 +2538,22 @@ impl Checker {
                     &inputs.iter().map(|i|i.constraint.as_str()).collect::<Vec<_>>(),
                 );
                 let group_gp_results=group_gp_plan.is_some();
+                // Reviewed fixed-register groups resolve every input to a
+                // physical register, whether the source spells it as an
+                // independent letter or as a GNU numeric matching
+                // constraint tied to the output sharing that register.
+                let fixed_register_plan=asm_output_roles::plan_fixed_register_group(
+                    &outputs.iter().map(|o|o.constraint.as_str()).collect::<Vec<_>>(),
+                    &inputs.iter().map(|i|i.constraint.as_str()).collect::<Vec<_>>(),
+                );
+                // The cpuid machine contract is decided by the checked
+                // constraint plan, not by template text: GCC's cpuid.h
+                // ties its leaf/subleaf inputs to the EAX/ECX outputs
+                // with "0"/"2", while the reviewed bootstrap form uses
+                // independent "a"/"c" letters for the same registers.
                 let cpuid_contract = matches!(template.trim(), "cpuid" | "cpuid;")
-                    && outputs.len()==4 && inputs.len()==2
-                    && outputs.iter().map(|o|o.constraint.as_str()).eq(["=a","=b","=c","=d"])
-                    && inputs.iter().map(|i|i.constraint.as_str()).eq(["a","c"]);
+                    && fixed_register_plan.as_ref()
+                        .is_some_and(|plan|plan.is_reviewed_cpuid());
                 let xgetbv_contract = matches!(template.trim(), "xgetbv" | "xgetbv;")
                     && outputs.len()==2 && inputs.len()==1
                     && outputs.iter().map(|o|o.constraint.as_str()).eq(["=a","=d"])
@@ -2672,6 +2684,7 @@ impl Checker {
                     }
                     if matches!(effective_constraint,"0"|"1")
                         && !dual_gp_results && !group_gp_results
+                        && !cpuid_contract && !xgetbv_contract
                         && (checked_outputs.len()!=1 || effective_constraint!="0"
                             || checked_outputs[0].constraint!="=r") {
                         return Err(type_error(input.span,

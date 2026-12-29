@@ -141,3 +141,145 @@ pub fn plan_gp_output_group(outputs:&[&str],inputs:&[&str])->Option<GpOutputGrou
         Some(GpOutputGroupPlan{early_clobber,alternative,input_tie})
     })
 }
+
+/// GCC x86 fixed-register constraint letter to architectural register
+/// number. Only letters with a reviewed native lowering are admitted;
+/// every other letter fails closed.
+pub fn fixed_register_number(letter:u8)->Option<u8> {
+    Some(match letter {
+        b'a'=>0, // rax/eax
+        b'c'=>1, // rcx/ecx
+        b'd'=>2, // rdx/edx
+        b'b'=>3, // rbx/ebx
+        b'S'=>6, // rsi/esi
+        b'D'=>7, // rdi/edi
+        _=>return None,
+    })
+}
+
+/// Per-input role resolved by a fixed-register group plan.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum FixedRegisterInput {
+    /// Independent input constrained to a fixed register letter.
+    Register(u8),
+    /// GNU numeric matching constraint tying the input to the fixed
+    /// register of the named output.
+    Tie(usize),
+}
+
+/// Selected fixed-register output group with resolved input roles.
+///
+/// This is source admission for the reviewed tied fixed-register form:
+/// each output binds one distinct fixed register, and each input either
+/// names a fixed register directly or ties to the register of a
+/// non-early-clobber output. The compiler independently re-checks the
+/// exact machine contract at lowering; unsupported letters, duplicate
+/// output registers, dangling or early-clobber ties, and inputs that
+/// would share one physical register all fail closed.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct FixedRegisterGroupPlan {
+    /// Architectural register number for each output, in operand order.
+    pub output_registers:Vec<u8>,
+    pub early_clobber:Vec<bool>,
+    /// Resolved role for each input, in operand order.
+    pub inputs:Vec<FixedRegisterInput>,
+}
+
+impl FixedRegisterGroupPlan {
+    /// Physical register this input must be staged into.
+    pub fn input_register(&self,index:usize)->u8 {
+        match self.inputs[index] {
+            FixedRegisterInput::Register(register)=>register,
+            FixedRegisterInput::Tie(output)=>self.output_registers[output],
+        }
+    }
+    /// Reviewed x86-64 `cpuid` operand contract (#7051, #10550): the four
+    /// outputs bind EAX/EBX/ECX/EDX in operand order with no early
+    /// clobber, and the inputs stage the leaf in EAX with an optional
+    /// subleaf in ECX. GCC's cpuid.h spells these inputs as numeric
+    /// matching constraints (`"0" (__ext)`, `"2" (count)`) that tie each
+    /// input to the output sharing its register; the reviewed bootstrap
+    /// form spells the same two registers as independent `"a"`/`"c"`
+    /// letters. Both spellings resolve through this one checked plan, so
+    /// admission is decided by constraint semantics, not template text.
+    pub fn is_reviewed_cpuid(&self)->bool {
+        if self.output_registers!=[0,3,1,2]
+            || self.early_clobber.iter().any(|early|*early)
+        {
+            return false;
+        }
+        match self.inputs.as_slice() {
+            // Reviewed two-input bootstrap form: independent letters.
+            [FixedRegisterInput::Register(leaf),FixedRegisterInput::Register(subleaf)]=>{
+                *leaf==0 && *subleaf==1
+            }
+            // Tied form: every input is a numeric matching constraint and
+            // the resolved registers are exactly EAX, optionally ECX.
+            _=>{
+                if !self.inputs.iter().all(|role|
+                    matches!(role,FixedRegisterInput::Tie(_)))
+                {
+                    return false;
+                }
+                let registers=(0..self.inputs.len())
+                    .map(|index|self.input_register(index))
+                    .collect::<Vec<_>>();
+                registers==[0] || registers==[0,1]
+            }
+        }
+    }
+}
+
+/// Select one complete fixed-register group for the reviewed tied form.
+///
+/// Outputs are `=L` or `=&L` with a single supported fixed-register
+/// letter and pairwise distinct registers. Inputs are either a supported
+/// letter or a decimal matching constraint naming a non-early-clobber
+/// output; two inputs may never resolve to the same physical register.
+/// An independent input may share a register with an output (the input
+/// is consumed before the result is written), matching GNU semantics.
+/// Empty, malformed, and unsupported combinations fail closed.
+pub fn plan_fixed_register_group(
+    outputs:&[&str],inputs:&[&str]
+)->Option<FixedRegisterGroupPlan> {
+    if outputs.len()<2 {return None;}
+    let mut output_registers=Vec::with_capacity(outputs.len());
+    let mut early_clobber=Vec::with_capacity(outputs.len());
+    for source in outputs {
+        let tail=source.strip_prefix('=')?;
+        let (letter,early)=match tail.strip_prefix('&') {
+            Some(rest)=>(rest,true),
+            None=>(tail,false),
+        };
+        if letter.len()!=1 {return None;}
+        let register=fixed_register_number(letter.as_bytes()[0])?;
+        if output_registers.contains(&register) {return None;}
+        output_registers.push(register);
+        early_clobber.push(early);
+    }
+    let mut resolved=Vec::with_capacity(inputs.len());
+    let mut used=Vec::with_capacity(inputs.len());
+    for source in inputs {
+        let bytes=source.as_bytes();
+        let role=if !bytes.is_empty() && bytes.iter().all(|b|b.is_ascii_digit()) {
+            FixedRegisterInput::Tie(source.parse::<usize>().ok()?)
+        } else if bytes.len()==1 {
+            FixedRegisterInput::Register(fixed_register_number(bytes[0])?)
+        } else {
+            return None;
+        };
+        let register=match role {
+            FixedRegisterInput::Register(register)=>register,
+            FixedRegisterInput::Tie(output)=>{
+                if output>=outputs.len() || early_clobber[output] {return None;}
+                output_registers[output]
+            }
+        };
+        if used.contains(&register) {return None;}
+        used.push(register);
+        resolved.push(role);
+    }
+    Some(FixedRegisterGroupPlan {
+        output_registers,early_clobber,inputs:resolved,
+    })
+}
