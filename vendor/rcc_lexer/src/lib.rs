@@ -57,6 +57,7 @@ pub struct Tokenizer<'a> {
     leading_ws: bool,
     preserve_whitespace: bool,
     handler: Option<&'a mut Handler>,
+    first_invalid_ucn: Option<Span>,
 }
 
 impl<'a> Tokenizer<'a> {
@@ -70,6 +71,7 @@ impl<'a> Tokenizer<'a> {
             leading_ws: false,
             preserve_whitespace: false,
             handler: None,
+            first_invalid_ucn: None,
         }
     }
 
@@ -79,6 +81,11 @@ impl<'a> Tokenizer<'a> {
         self.handler = Some(handler);
         self
     }
+
+    /// First malformed identifier UCN observed so far, even when the
+    /// scanner has no attached diagnostic handler. A streaming caller
+    /// can report the error after releasing the scanner borrow.
+    pub fn first_invalid_ucn(&self) -> Option<Span> { self.first_invalid_ucn }
 
     /// Enable or disable whitespace preservation. When enabled, runs of
     /// horizontal whitespace and comments are emitted as single
@@ -788,15 +795,20 @@ impl Tokenizer<'_> {
     /// form is always tried first. The 3-char forms `<<=`, `>>=` and
     /// `...` therefore precede the 2-char forms `<<`, `>>`, `..`; the
     /// 2-char compound-assignments / logical / relational / shift
-    /// operators precede their 1-char shared prefixes. Trigraph /
-    /// digraph punctuators (`%:`, `<:`, …) are deliberately *not*
-    /// handled here per the plan.
+    /// operators precede their 1-char shared prefixes. Digraphs have
+    /// canonical token kinds but retain their source spelling for stringization.
     fn scan_punctuator(&mut self) -> Option<Punct> {
         let c0 = self.cursor.first()?;
         let c1 = self.cursor.second();
         let c2 = self.cursor.peek_at(2);
 
         let (p, len) = match (c0, c1, c2) {
+            ('%', Some(':'), Some('%')) if self.cursor.peek_at(3) == Some(':') => (P::HashHash, 4),
+            ('%', Some(':'), _) => (P::Hash, 2),
+            ('<', Some(':'), _) => (P::LBracket, 2),
+            (':', Some('>'), _) => (P::RBracket, 2),
+            ('<', Some('%'), _) => (P::LBrace, 2),
+            ('%', Some('>'), _) => (P::RBrace, 2),
             // ── 3-char punctuators ────────────────────────────────────
             ('<', Some('<'), Some('=')) => (P::ShlEq, 3),
             ('>', Some('>'), Some('=')) => (P::ShrEq, 3),
@@ -970,6 +982,7 @@ impl Tokenizer<'_> {
     }
 
     fn emit_ucn_error(&mut self, u: &ScannedUcn, message: &str) {
+        self.first_invalid_ucn.get_or_insert(u.span);
         if let Some(h) = self.handler.as_deref_mut() {
             h.struct_err(u.span, message)
                 .code(E0005)

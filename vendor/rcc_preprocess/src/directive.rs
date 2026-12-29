@@ -204,10 +204,10 @@ pub fn parse_directive_ext(
     if name_tok.kind != PpTokenKind::Ident {
         return Err(unknown_directive(name_tok.span, src));
     }
-    let name = token_text(name_tok, src);
+    let name = rcc_lexer::strip_line_splices(token_text(name_tok, src));
     let body = &line[2..];
 
-    match name {
+    match name.as_str() {
         "include" => parse_include(line_span, body, src),
         "include_next" => parse_include_next(line_span, body, src),
         "define" => parse_define(line_span, body, src, interner, gnu_named_variadic),
@@ -493,7 +493,7 @@ fn parse_undef(
     if name_tok.kind != PpTokenKind::Ident {
         return Err(malformed_undef(name_tok.span));
     }
-    let name = interner.intern(token_text(name_tok, src));
+    let name = interner.intern(&rcc_lexer::strip_line_splices(token_text(name_tok, src)));
     Ok(Directive::Undef { span, name })
 }
 
@@ -586,9 +586,8 @@ where
     if !matches!(num_tok.kind, PpTokenKind::PpNumber(_)) {
         return Err(malformed_line(num_tok.span));
     }
-    let line_no: u32 = token_text(num_tok)
-        .ok_or_else(|| malformed_line(num_tok.span))?
-        .parse()
+    let raw_number = token_text(num_tok).ok_or_else(|| malformed_line(num_tok.span))?;
+    let line_no: u32 = rcc_lexer::strip_line_splices(&raw_number).parse()
         .map_err(|_| malformed_line(num_tok.span))?;
 
     if body.len() > 2 { return Err(malformed_line(body[2].span)); }

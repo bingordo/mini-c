@@ -1,5 +1,5 @@
 //! Line-splicing cursor: wraps [`Cursor`] to transparently skip
-//! backslash-newline sequences (C99 §5.1.1.2, translation phase 2).
+//! trigraph replacement and backslash-newline sequences (C99 §5.1.1.2, phases 1 and 2).
 //!
 //! Physical byte offsets are always reported so that [`rcc_span::Span`]
 //! values point into the original source and diagnostics underline
@@ -20,7 +20,7 @@ pub struct LineSpliceCursor<'a> {
     inner: Cursor<'a>,
 }
 
-/// Remove phase-2 backslash-newline splice sequences from a source slice.
+/// Apply phase-1 trigraph replacement and phase-2 line splicing to a source slice.
 ///
 /// Token spans deliberately keep physical byte ranges, so a token that begins
 /// after a splice can cover bytes such as `\\\r\nIDENT`. Any code recovering a
@@ -28,30 +28,10 @@ pub struct LineSpliceCursor<'a> {
 /// before interning or decoding that spelling.
 #[must_use]
 pub fn strip_line_splices(text: &str) -> String {
+    if !text.contains('\\') && !text.contains("??") { return text.to_owned(); }
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.peek().copied() {
-                Some('\n') => {
-                    chars.next();
-                    continue;
-                }
-                Some('\r') => {
-                    chars.next();
-                    if matches!(chars.peek(), Some('\n')) {
-                        chars.next();
-                        continue;
-                    }
-                    out.push('\\');
-                    out.push('\r');
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        out.push(ch);
-    }
+    let mut cursor = LineSpliceCursor::new(text);
+    while let Some(ch) = cursor.bump() { out.push(ch); }
     out
 }
 
@@ -89,16 +69,16 @@ impl<'a> LineSpliceCursor<'a> {
         let mut raw = 0;
         let mut logical = 0;
         loop {
-            if let Some(skip) = self.splice_len_at(raw) {
+            let (c, width) = self.phase_one_at(raw)?;
+            if let Some(skip) = self.splice_len_at(raw, c, width) {
                 raw += skip;
                 continue;
             }
-            let c = self.inner.peek_at(raw)?;
             if logical == n {
                 return Some(c);
             }
             logical += 1;
-            raw += 1;
+            raw += width;
         }
     }
 
@@ -107,8 +87,15 @@ impl<'a> LineSpliceCursor<'a> {
     /// Any splice sequences immediately before the character are
     /// consumed first, advancing the physical offset past them.
     pub fn bump(&mut self) -> Option<char> {
-        self.skip_splices();
-        self.inner.bump()
+        loop {
+            let (ch, width) = self.phase_one_at(0)?;
+            if let Some(skip) = self.splice_len_at(0, ch, width) {
+                for _ in 0..skip { self.inner.bump(); }
+                continue;
+            }
+            for _ in 0..width { self.inner.bump(); }
+            return Some(ch);
+        }
     }
 
     /// Consume the next logical character if `pred` returns true.
@@ -148,35 +135,30 @@ impl<'a> LineSpliceCursor<'a> {
 
     // ── private helpers ─────────────────────────────────────────────
 
-    /// If the raw char at position `raw` starts a splice, return how
-    /// many raw chars to skip (2 for `\<LF>`, 3 for `\<CR><LF>`).
-    fn splice_len_at(&self, raw: usize) -> Option<usize> {
-        if self.inner.peek_at(raw) != Some('\\') {
-            return None;
+    /// Translation phase 1 precedes splicing, so a trigraph backslash
+    /// can introduce a phase-2 splice without changing physical spans.
+    fn phase_one_at(&self, raw: usize) -> Option<(char, usize)> {
+        let first = self.inner.peek_at(raw)?;
+        if first == '?' && self.inner.peek_at(raw + 1) == Some('?') {
+            let mapped = match self.inner.peek_at(raw + 2) {
+                Some('=') => '#', Some('/') => '\\', Some('\'') => '^',
+                Some('(') => '[', Some(')') => ']', Some('!') => '|',
+                Some('<') => '{', Some('>') => '}', Some('-') => '~',
+                _ => return Some((first, 1)),
+            };
+            return Some((mapped, 3));
         }
-        match self.inner.peek_at(raw + 1) {
-            Some('\n') => Some(2),
-            Some('\r') if self.inner.peek_at(raw + 2) == Some('\n') => Some(3),
+        Some((first, 1))
+    }
+
+    /// Return the number of physical characters consumed by a splice.
+    fn splice_len_at(&self, raw: usize, ch: char, width: usize) -> Option<usize> {
+        if ch != '\\' { return None; }
+        match self.inner.peek_at(raw + width) {
+            Some('\n') => Some(width + 1),
+            Some('\r') if self.inner.peek_at(raw + width + 1) == Some('\n') => Some(width + 2),
             _ => None,
         }
     }
 
-    /// Advance the inner cursor past all consecutive splice sequences
-    /// at the current position.
-    fn skip_splices(&mut self) {
-        loop {
-            match (self.inner.first(), self.inner.second()) {
-                (Some('\\'), Some('\n')) => {
-                    self.inner.bump();
-                    self.inner.bump();
-                }
-                (Some('\\'), Some('\r')) if self.inner.peek_at(2) == Some('\n') => {
-                    self.inner.bump();
-                    self.inner.bump();
-                    self.inner.bump();
-                }
-                _ => break,
-            }
-        }
-    }
 }

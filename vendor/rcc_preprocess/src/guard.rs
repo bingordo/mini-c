@@ -61,7 +61,7 @@ impl GuardProbe {
                 && ident_is(&line[1], src, "ifndef")
                 && line[2].kind == PpTokenKind::Ident
             {
-                self.guard_text = Some(token_text(&line[2], src).to_owned());
+                self.guard_text = Some(token_text(&line[2], src));
             }
         } else if self.nonblank == 2 {
             if let Some(guard) = self.guard_text.as_deref() {
@@ -98,41 +98,9 @@ pub fn detect_guard_iter<I>(
 where
     I: Iterator<Item = PpToken>,
 {
-    let mut nonblank = 0usize;
-    let mut guard_text: Option<String> = None;
-    let mut define_matches = false;
-    let mut final_endif = false;
-
-    for line in crate::line_stream::LineStream::new(tokens) {
-        if line.is_empty() {
-            continue;
-        }
-        nonblank = nonblank.saturating_add(1);
-        if nonblank == 1 {
-            // A guard must open the file's first non-blank line.
-            if line.len() == 3
-                && is_hash(&line[0])
-                && ident_is(&line[1], src, "ifndef")
-                && line[2].kind == PpTokenKind::Ident
-            {
-                guard_text = Some(token_text(&line[2], src).to_owned());
-            }
-        } else if nonblank == 2 {
-            if let Some(guard) = guard_text.as_deref() {
-                define_matches = line.len() >= 3
-                    && is_hash(&line[0])
-                    && ident_is(&line[1], src, "define")
-                    && line[2].kind == PpTokenKind::Ident
-                    && token_text(&line[2], src) == guard;
-            }
-        }
-        // Every non-blank line becomes the candidate last line.
-        final_endif = line.len() == 2
-            && is_hash(&line[0])
-            && ident_is(&line[1], src, "endif");
-    }
-    (nonblank >= 3 && define_matches && final_endif)
-        .then(|| interner.intern(guard_text.as_deref().expect("verified guard name")))
+    let mut probe = GuardProbe::default();
+    for line in crate::line_stream::LineStream::new(tokens) { probe.push(&line, src); }
+    probe.finish(interner)
 }
 
 fn is_hash(tok: &PpToken) -> bool {
@@ -146,8 +114,8 @@ fn ident_is(tok: &PpToken, src: &str, want: &str) -> bool {
     tok.kind == PpTokenKind::Ident && token_text(tok, src) == want
 }
 
-fn token_text<'a>(tok: &PpToken, src: &'a str) -> &'a str {
-    &src[tok.span.lo.0 as usize..tok.span.hi.0 as usize]
+fn token_text(tok: &PpToken, src: &str) -> String {
+    rcc_lexer::strip_line_splices(&src[tok.span.lo.0 as usize..tok.span.hi.0 as usize])
 }
 
 #[cfg(test)]

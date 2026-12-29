@@ -442,7 +442,7 @@ impl<'a> Preprocessor<'a> {
         let scanned = Cell::new(0usize);
         let last_span = Cell::new(None);
         let ceiling = Cell::new(self.input_token_limit.saturating_sub(self.input_tokens_seen).saturating_add(1));
-        let mut raw = rcc_lexer::tokenize(root, &src);
+        let mut raw = rcc_lexer::Tokenizer::new(root, &src);
         let tokens = std::iter::from_fn(|| {
             if scanned.get() >= ceiling.get() { return None; }
             raw.next().inspect(|tok| {
@@ -546,6 +546,20 @@ impl<'a> Preprocessor<'a> {
         }
         // A final scanner pull can consume a trailing empty logical line.
         self.account_stream_scan(scanned.get(), &mut accounted, last_span.get());
+
+        drop(ls);
+        if let Some(span) = raw.first_invalid_ucn() {
+            self.session.handler.emit(&rcc_errors::Diagnostic {
+                level: rcc_errors::Level::Error,
+                code: Some(rcc_errors::codes::E0005),
+                message: "invalid universal character name in identifier".into(),
+                labels: vec![rcc_errors::Label {
+                    span, message: "invalid identifier UCN".into(), primary: true,
+                }],
+                notes: vec!["C99 §6.4.3 constrains universal character names".into()],
+                help: vec![],
+            });
+        }
 
         // Unterminated `#if` / `#ifdef` / `#ifndef` at end of file.
         // One diagnostic per still-open frame, each labelled at its
@@ -2042,7 +2056,7 @@ impl<'a> Preprocessor<'a> {
             return None;
         }
         let text = &src[tok.span.lo.0 as usize..tok.span.hi.0 as usize];
-        let sym = self.session.interner.intern(text);
+        let sym = self.session.interner.intern(&rcc_lexer::strip_line_splices(text));
         let defined = self.macros.is_defined(sym);
         Some(if is_ndef { !defined } else { defined })
     }
@@ -2113,8 +2127,8 @@ fn is_conditional_by_name(line: &[PpToken], src: &str) -> Option<directive::Cond
     if name_tok.kind != PpTokenKind::Ident {
         return None;
     }
-    let name = &src[name_tok.span.lo.0 as usize..name_tok.span.hi.0 as usize];
-    match name {
+    let name = rcc_lexer::strip_line_splices(&src[name_tok.span.lo.0 as usize..name_tok.span.hi.0 as usize]);
+    match name.as_str() {
         "if" => Some(directive::ConditionalKind::If),
         "ifdef" => Some(directive::ConditionalKind::IfDef),
         "ifndef" => Some(directive::ConditionalKind::IfNDef),
@@ -2132,7 +2146,7 @@ fn is_directive_named(line: &[PpToken], src: &str, expected: &str) -> bool {
     if name_tok.kind != PpTokenKind::Ident {
         return false;
     }
-    &src[name_tok.span.lo.0 as usize..name_tok.span.hi.0 as usize] == expected
+    rcc_lexer::strip_line_splices(&src[name_tok.span.lo.0 as usize..name_tok.span.hi.0 as usize]) == expected
 }
 
 fn recover_pragma_operator_end(tokens: &[PpToken], start: usize) -> usize {

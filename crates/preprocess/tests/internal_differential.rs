@@ -663,6 +663,10 @@ fn macro_and_directive_constraints_are_diagnosed() {
         ("#if 0\n#else junk\n#endif\n", "unexpected tokens after conditional directive"),
         ("#if 1\n#endif junk\n", "unexpected tokens after conditional directive"),
         ("#line 1 L\"wide\"\n", "line directive"),
+        ("#if 123456789012345678901\n#endif\n", "overflows uintmax_t"),
+        ("#if '\\x123' == 0x123\n#endif\n", "numeric escape exceeds"),
+        ("#define macro\\uD800\n", "invalid universal character name"),
+        ("#define macro\\u123\n", "invalid universal character name"),
     ] {
         std::fs::write(&path, source).unwrap();
         for compiler in ["cc", "clang"] {
@@ -707,6 +711,34 @@ fn conditional_conversion_and_character_escapes_match_reference() {
 #endif
 #if 'ab' != '\x61\x62' || '\aa' != '\7\x61'
 #error multi-character constant mismatch
+#endif
+int ok;
+"#, &[]);
+}
+
+#[test]
+fn c99_trigraph_splices_and_digraph_operators_match_reference() {
+    compare(r#"
+??=define F(a) a
+%:define STR(x) %: x
+%:define JOIN(a,b) a %:%: b
+int ab??/
+cd = F(3);
+int JOIN(va,lue) = 4;
+char *s = STR(<:);
+char *t = "ab??/
+cd";
+"#, &[]);
+}
+
+#[test]
+fn c99_intmax_width_matches_reference() {
+    compare(r#"
+#if ~0U != 18446744073709551615U
+#error unsigned intmax width
+#endif
+#if 0xffffffffffffffff <= 0 || (0xffffffffffffffff + 1) != 0
+#error hexadecimal unsigned conversion
 #endif
 int ok;
 "#, &[]);
