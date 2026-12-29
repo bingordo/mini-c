@@ -349,14 +349,12 @@ impl Expander<'_> {
                     let max_splits = if variadic { Some(params.len()) } else { None };
                     let Some((raw_args, close_hide)) = self.collect_args(&mut work, max_splits)
                     else {
-                        // Missing matching `)` — bail out of this
-                        // expansion. Diagnostic is deferred to a
-                        // follow-up task; for now the macro name and
-                        // already-consumed `(` are both lost. We keep
-                        // the remainder of the line intact by
-                        // restoring nothing: the original tokens are
-                        // simply gone. Emit the macro name back out
-                        // so callers still see something.
+                        self.emit_invalid_invocation(
+                            et.expansion_site.unwrap_or(et.tok.span),
+                            definition,
+                            "unterminated macro invocation".into(),
+                        );
+                        // Recovery output is not a successful expansion.
                         out.push(et);
                         continue;
                     };
@@ -370,12 +368,11 @@ impl Expander<'_> {
                     let mut args = reconcile_arity(raw_args, params.len(), variadic);
                     let expected = if variadic { params.len() + 1 } else { params.len() };
                     if args.len() != expected {
-                        // Arity mismatch — diagnostic deferred. Skip
-                        // expansion and emit the bare name (follow-on
-                        // tokens still flow normally via the work
-                        // queue front, but we've already consumed
-                        // `(...)` — those tokens are lost. This is a
-                        // known rough edge documented in task 04-08.
+                        self.emit_invalid_invocation(
+                            et.expansion_site.unwrap_or(et.tok.span),
+                            definition,
+                            format!("macro invocation has {} argument slots; expected {expected}", args.len()),
+                        );
                         out.push(et);
                         continue;
                     }
@@ -1096,6 +1093,22 @@ impl Expander<'_> {
             at_line_start: origin.tok.at_line_start,
         };
         vec![ExpToken { tok, hide, expansion_site: Some(origin_span), trace: None }]
+    }
+
+    /// Report C99 function-like macro invocation constraints without
+    /// treating malformed recovery output as valid preprocessed source.
+    fn emit_invalid_invocation(&mut self, span: Span, definition: Span, message: String) {
+        self.handler.emit(&Diagnostic {
+            level: Level::Error,
+            code: None,
+            message,
+            labels: vec![
+                Label { span, message: "macro invoked here".into(), primary: true },
+                Label { span: definition, message: "macro defined here".into(), primary: false },
+            ],
+            notes: vec!["C99 §6.10.3: function-like macro arguments must match the parameter list".into()],
+            help: vec![],
+        });
     }
 
     /// Emit E0025 for a paste whose concatenation re-lexed to more

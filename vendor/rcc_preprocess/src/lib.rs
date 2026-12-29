@@ -15,9 +15,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rcc_data_structures::FxHashMap;
 
-// Retain a compact upper threshold for *macro-free* runs. Macro-bearing runs
-// keep the original expansion boundary to preserve Prosser hide-set semantics.
-const MACRO_FREE_FLUSH_TOKENS: usize = 4_096;
+// Bound ordinary runs whose expansion cannot consume tokens after the chunk.
+// Runs that might invoke function-like macros or _Pragma retain the original
+// expansion boundary until a resumable Prosser cursor is available.
+const SAFE_FLUSH_TOKENS: usize = 4_096;
 use rcc_lexer::{PpToken, PpTokenKind, Punct};
 use rcc_session::{Arch, DataModel, Endianness, Os, Session, WarningConfig};
 use rcc_span::{BytePos, FileId, Span, Symbol};
@@ -449,10 +450,10 @@ impl<'a> Preprocessor<'a> {
             });
 
         let mut pending_text: Vec<PpToken> = Vec::new();
-        // A macro-free region can be emitted without waiting for the next
-        // directive. Once a region is known to contain a macro (or a raw
-        // _Pragma), do not retry the scan on every line: leave its complete
-        // token sequence to Prosser's existing batch expander.
+        // A region whose macros cannot invoke function-like replacements
+        // or _Pragma can be emitted before the next directive. Once a region
+        // can cross a chunk boundary, retain the existing expansion boundary
+        // rather than repeatedly checking an ever-growing pending buffer.
         let mut pending_needs_whole_region = false;
         let mut ls = line_stream::LineStream::new(tokens);
         let mut accounted = 0usize;
@@ -496,15 +497,13 @@ impl<'a> Preprocessor<'a> {
                 continue;
             }
             pending_text.extend(line);
-            // A raw non-macro token has no replacement text and cannot
-            // create a function-like macro invocation across this boundary.
-            // In particular, DO NOT split macro-containing regions at ';':
-            // an object-like replacement can manufacture an opening '('
-            // whose argument includes later semicolons.
-            if pending_text.len() >= MACRO_FREE_FLUSH_TOKENS
+            // Only split when no replacement can consume tokens beyond
+            // the boundary. Do not split at punctuation: an object-like
+            // replacement can manufacture an opening '(' after a macro name.
+            if pending_text.len() >= SAFE_FLUSH_TOKENS
                 && !pending_needs_whole_region
             {
-                if self.pending_might_expand(&pending_text, &src) {
+                if self.pending_might_cross_boundary(&pending_text, &src) {
                     pending_needs_whole_region = true;
                 } else {
                     self.flush_pending_text_sink(&mut pending_text, emitted_tokens, sink);
@@ -691,14 +690,24 @@ impl<'a> Preprocessor<'a> {
         }
     }
 
-    /// Return true if any identifier in a candidate chunk could expand.
-    /// The macro set does not change between preprocessor directives. A
-    /// raw _Pragma is special even though it is not a macro table entry.
-    /// Conservatively retain the whole region on unknown source spans.
-    fn pending_might_expand(&self, tokens: &[PpToken], src: &str) -> bool {
+    /// Return true if expansion might depend on tokens beyond this chunk.
+    /// Literal-only object macros and dynamic builtins cannot expose a
+    /// function-like macro name: their replacements contain no identifiers
+    /// or token-paste operators. Other macros remain conservatively batched.
+    /// Macro names must use logical (phase-2) spellings, just as the expander
+    /// does; a physically spliced name must not evade this check.
+    fn pending_might_cross_boundary(&self, tokens: &[PpToken], src: &str) -> bool {
         let names: std::collections::HashSet<&str> = self.macros.iter()
+            .filter(|def| match &def.kind {
+                MacroKind::Builtin(_) => false,
+                MacroKind::ObjectLike => def.body.iter().any(|token| {
+                    matches!(token.kind, PpTokenKind::Ident | PpTokenKind::Punct(Punct::HashHash))
+                }),
+                MacroKind::FunctionLike { .. } => true,
+            })
             .map(|def| self.session.interner.get(def.name))
             .collect();
+        let unsafe_name = |spelling: &str| spelling == "_Pragma" || names.contains(spelling);
         tokens.iter().any(|token| {
             if token.kind != PpTokenKind::Ident {
                 return false;
@@ -706,7 +715,11 @@ impl<'a> Preprocessor<'a> {
             let start = token.span.lo.0 as usize;
             let end = token.span.hi.0 as usize;
             src.get(start..end).is_none_or(|spelling| {
-                spelling == "_Pragma" || names.contains(spelling)
+                if spelling.contains('\\') {
+                    unsafe_name(&rcc_lexer::strip_line_splices(spelling))
+                } else {
+                    unsafe_name(spelling)
+                }
             })
         })
     }
@@ -2512,8 +2525,56 @@ mod run_tests {
         assert!(!pp.session.handler.has_errors(), "{:?}", cap.diagnostics());
         assert!(sizes.len() >= 2, "large macro-free source must yield multiple batches: {sizes:?}");
         assert_eq!(sizes.iter().sum::<usize>(), 1_500 * 5);
-        assert!(sizes.iter().all(|&n| n <= MACRO_FREE_FLUSH_TOKENS + 5),
+        assert!(sizes.iter().all(|&n| n <= SAFE_FLUSH_TOKENS + 5),
             "output blocks should be near the chunk threshold: {sizes:?}");
+    }
+
+    #[test]
+    fn literal_macros_and_dynamic_builtins_stream_without_directives() {
+        let mut source = String::from("#define VALUE 27\n#define EMPTY\n");
+        for i in 0..2_000 {
+            source.push_str(&format!("int v{i} = EMPTY VALUE + __LINE__;\n"));
+        }
+        let (mut session, root, cap) = seed(&source);
+        let mut pp = Preprocessor::new(&mut session);
+        let mut sizes = Vec::new();
+        let mut tokens = Vec::new();
+        pp.run_with_sink(root, &mut |chunk| {
+            sizes.push(chunk.len());
+            tokens.extend(chunk);
+        });
+        assert!(!pp.halted);
+        assert!(!pp.session.handler.has_errors(), "{:?}", cap.diagnostics());
+        assert!(sizes.len() >= 2, "literal macros must not force whole-region buffering");
+        assert!(sizes.iter().all(|&n| n <= SAFE_FLUSH_TOKENS + 8), "{sizes:?}");
+        let sm = pp.session.source_map.read().unwrap();
+        let spelling = |index: usize| {
+            let token = tokens[index];
+            sm.file(token.span.file).src[token.span.lo.0 as usize..token.span.hi.0 as usize].to_owned()
+        };
+        assert_eq!(tokens.len(), 2_000 * 7);
+        assert_eq!(spelling(3), "27");
+        assert_eq!(spelling(5), "3");
+        assert_eq!(spelling(tokens.len() - 2), "2002");
+    }
+
+    #[test]
+    fn spliced_function_macro_at_chunk_boundary_is_not_split() {
+        let mut source = String::from("#define PASS(x) x\n");
+        for i in 0..819 {
+            source.push_str(&format!("int v{i} = 0;\n"));
+        }
+        // 4095 raw tokens before the macro name. Its opening parenthesis
+        // resides on the next logical line, as allowed by C99.
+        source.push_str("PA\\\nSS\n(42)\n");
+        let (mut session, root, cap) = seed(&source);
+        let mut pp = Preprocessor::new(&mut session);
+        let tokens = pp.run(root);
+        assert!(!pp.session.handler.has_errors(), "{:?}", cap.diagnostics());
+        assert_eq!(tokens.len(), 4096);
+        let token = tokens.last().unwrap();
+        let sm = pp.session.source_map.read().unwrap();
+        assert_eq!(&sm.file(token.span.file).src[token.span.lo.0 as usize..token.span.hi.0 as usize], "42");
     }
 
     #[test]

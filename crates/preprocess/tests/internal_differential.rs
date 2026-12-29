@@ -641,3 +641,49 @@ int CAT(p,$b) = CLI$VALUE;
 char *s = STR(a$b);
 "#, &["-DCLI$VALUE=31"], ReferenceMode::Gnu99);
 }
+
+#[test]
+fn macro_invocation_constraints_are_diagnosed() {
+    let dir = std::env::temp_dir().join(format!(
+        "mini-c-macro-constraints-{}-{}",
+        std::process::id(), NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bad.c");
+    for (source, diagnostic) in [
+        ("#define F(a,b) a+b\nF(1)\n", "argument slots"),
+        ("#define F(a) a\nF(1,2)\n", "argument slots"),
+        ("#define F() 1\nF(1)\n", "argument slots"),
+        ("#define F(a) a\nF(1\n", "unterminated macro invocation"),
+    ] {
+        std::fs::write(&path, source).unwrap();
+        for compiler in ["cc", "clang"] {
+            let result = file(&path, &Config {
+                executable: OsString::from(compiler),
+                args: ["-E", "-std=c99", "-pedantic-errors"].into_iter().map(OsString::from).collect(),
+            });
+            match result {
+                Err(mini_c_preprocess::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {},
+                Err(mini_c_preprocess::Error::Failed { code: Some(code), .. }) if code != 0 => {},
+                Err(error) => panic!("{compiler} reference failed unexpectedly: {error}"),
+                Ok(output) => panic!("{compiler} accepted malformed invocation: {output}"),
+            }
+        }
+        let result = file(&path, &Config {
+            executable: OsString::from("internal"),
+            args: vec![OsString::from("-E")],
+        });
+        let error = result.expect_err("internal preprocessor accepted malformed invocation");
+        assert!(format!("{error:?}").contains(diagnostic), "{source}: {error:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn long_literal_macro_region_matches_reference_tokens() {
+    let mut source = String::from("#define NUMBER 27\n#define EMPTY\n");
+    for i in 0..1_500 {
+        source.push_str(&format!("int v{i} = EMPTY NUMBER + __LINE__;\n"));
+    }
+    compare(&source, &[]);
+}
