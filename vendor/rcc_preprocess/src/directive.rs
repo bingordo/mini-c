@@ -204,10 +204,10 @@ pub fn parse_directive_ext(
     if name_tok.kind != PpTokenKind::Ident {
         return Err(unknown_directive(name_tok.span, src));
     }
-    let name = token_text(name_tok, src);
+    let name = rcc_lexer::strip_line_splices(token_text(name_tok, src));
     let body = &line[2..];
 
-    match name {
+    match name.as_str() {
         "include" => parse_include(line_span, body, src),
         "include_next" => parse_include_next(line_span, body, src),
         "define" => parse_define(line_span, body, src, interner, gnu_named_variadic),
@@ -301,7 +301,11 @@ fn parse_define(
     if name_tok.kind != PpTokenKind::Ident {
         return Err(malformed_define(name_tok.span));
     }
-    let name = interner.intern(token_text(name_tok, src));
+    let name_text = rcc_lexer::strip_line_splices(token_text(name_tok, src));
+    if name_text == "__VA_ARGS__" {
+        return Err(define_constraint(name_tok.span, "reserved __VA_ARGS__ macro name", rcc_errors::codes::E0026));
+    }
+    let name = interner.intern(&name_text);
 
     let rest = &body[1..];
     let (kind, body_tokens) = match rest.first() {
@@ -311,6 +315,8 @@ fn parse_define(
         _ => (MacroKind::ObjectLike, rest.to_vec()),
     };
 
+    validate_replacement(&kind, &body_tokens, src, interner)?;
+
     Ok(Directive::Define(MacroDef {
         name,
         kind,
@@ -318,6 +324,51 @@ fn parse_define(
         def_span: span,
         is_predefined: false,
     }))
+}
+
+/// Check constraints at definition time, even for a macro never expanded.
+fn validate_replacement(
+    kind: &MacroKind,
+    tokens: &[PpToken],
+    src: &str,
+    interner: &Interner,
+) -> Result<(), Diagnostic> {
+    for token in tokens.first().into_iter().chain(tokens.last()) {
+        if token.kind == PpTokenKind::Punct(Punct::HashHash) {
+            return Err(define_constraint(token.span,
+                "`##` cannot begin or end a macro replacement list", rcc_errors::codes::E0025));
+        }
+    }
+    let function = match kind {
+        MacroKind::FunctionLike { params, variadic, named_variadic } =>
+            Some((params, *variadic, *named_variadic)),
+        _ => None,
+    };
+    for (i, token) in tokens.iter().enumerate() {
+        if token.kind == PpTokenKind::Ident
+            && rcc_lexer::strip_line_splices(token_text(token, src)) == "__VA_ARGS__"
+            && !function.is_some_and(|(_, variadic, _)| variadic)
+        {
+            return Err(define_constraint(token.span,
+                "__VA_ARGS__ may only occur in a variadic replacement list", rcc_errors::codes::E0026));
+        }
+        if token.kind == PpTokenKind::Punct(Punct::Hash) {
+            if let Some((params, variadic, named)) = function {
+                let valid = tokens.get(i + 1).is_some_and(|next| {
+                    if next.kind != PpTokenKind::Ident { return false; }
+                    let text = rcc_lexer::strip_line_splices(token_text(next, src));
+                    params.iter().any(|param| interner.get(*param) == text)
+                        || named.is_some_and(|param| interner.get(param) == text)
+                        || (variadic && text == "__VA_ARGS__")
+                });
+                if !valid {
+                    return Err(define_constraint(token.span,
+                        "`#` must be followed by a macro parameter", rcc_errors::codes::E0024));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Parse the parameter list of a function-like `#define`, given the
@@ -360,10 +411,14 @@ fn parse_function_like_signature(
                 let tok = rest.get(idx).ok_or_else(|| malformed_define_param_list(lparen_span))?;
                 match tok.kind {
                     PpTokenKind::Ident => {
-                        let text = token_text(tok, src);
-                        let sym = interner.intern(text);
+                        let text = rcc_lexer::strip_line_splices(token_text(tok, src));
+                        if text == "__VA_ARGS__" {
+                            return Err(define_constraint(tok.span,
+                                "reserved __VA_ARGS__ parameter name", rcc_errors::codes::E0026));
+                        }
+                        let sym = interner.intern(&text);
                         if params.contains(&sym) {
-                            return Err(duplicate_param(tok.span, text));
+                            return Err(duplicate_param(tok.span, &text));
                         }
                         params.push(sym);
                         idx += 1;
@@ -438,7 +493,7 @@ fn parse_undef(
     if name_tok.kind != PpTokenKind::Ident {
         return Err(malformed_undef(name_tok.span));
     }
-    let name = interner.intern(token_text(name_tok, src));
+    let name = interner.intern(&rcc_lexer::strip_line_splices(token_text(name_tok, src)));
     Ok(Directive::Undef { span, name })
 }
 
@@ -531,29 +586,22 @@ where
     if !matches!(num_tok.kind, PpTokenKind::PpNumber(_)) {
         return Err(malformed_line(num_tok.span));
     }
-    let line_no: u32 = token_text(num_tok)
-        .ok_or_else(|| malformed_line(num_tok.span))?
-        .parse()
+    let raw_number = token_text(num_tok).ok_or_else(|| malformed_line(num_tok.span))?;
+    let line_no: u32 = rcc_lexer::strip_line_splices(&raw_number).parse()
         .map_err(|_| malformed_line(num_tok.span))?;
 
-    // Optional `"file"` — string literal, quotes stripped.
-    let file = body.get(1).and_then(|t| match t.kind {
-        PpTokenKind::StringLit { .. } => {
-            let raw = token_text(t)?;
-            // Strip leading encoding prefix (`u8`, `L`, `u`, `U`) and
-            // the surrounding quotes; `#line`'s filename is a plain
-            // s-char-sequence and doesn't use prefixes, but be
-            // defensive.
-            let after_prefix = raw
-                .trim_start_matches("u8")
-                .trim_start_matches('L')
-                .trim_start_matches('u')
-                .trim_start_matches('U');
-            let inner = after_prefix.trim_start_matches('"').trim_end_matches('"');
-            Some(inner.to_string())
+    if body.len() > 2 { return Err(malformed_line(body[2].span)); }
+    // C99 6.10.4: the optional operand must be an unprefixed string literal.
+    let file = if let Some(token) = body.get(1) {
+        if !matches!(token.kind, PpTokenKind::StringLit { .. }) {
+            return Err(malformed_line(token.span));
         }
-        _ => None,
-    });
+        let raw = token_text(token).ok_or_else(|| malformed_line(token.span))?;
+        let raw = rcc_lexer::strip_line_splices(&raw);
+        let inner = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+            .ok_or_else(|| malformed_line(token.span))?;
+        Some(inner.to_owned())
+    } else { None };
 
     Ok((line_no, file))
 }
@@ -611,6 +659,17 @@ fn malformed_include(span: Span) -> Diagnostic {
         help: vec!["use `#include <header.h>` for a system header or \
              `#include \"header.h\"` for a user header"
             .into()],
+    }
+}
+
+fn define_constraint(span: Span, message: &str, code: &'static str) -> Diagnostic {
+    Diagnostic {
+        level: Level::Error,
+        code: Some(code),
+        message: message.into(),
+        labels: vec![Label { span, message: message.into(), primary: true }],
+        notes: vec!["C99 §6.10.3 macro replacement constraints".into()],
+        help: vec![],
     }
 }
 

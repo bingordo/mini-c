@@ -21,3 +21,7 @@ rcc_lexer = { path = "../../vendor/rcc_lexer", optional = true }
 rcc_errors = { git = "https://github.com/noname0310/rcc.git", rev = "aa7ba4115a986cd533965ae297de6490315c35cb", optional = true }
 
 mini-c-syntax = { path = "../syntax" }
+
+[[example]]
+name = "mcpp_probe"
+required-features = ["internal-rcc"]

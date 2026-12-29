@@ -83,6 +83,24 @@ struct ExpToken {
     trace: Option<Arc<ExpansionFrame>>,
 }
 
+impl ExpToken {
+    fn raw(tok: PpToken) -> Self {
+        Self { tok, hide: FxHashSet::default(), expansion_site: None, trace: None }
+    }
+}
+
+/// Resumable replacement queue. Raw source tokens are fetched on demand,
+/// including lookahead and arguments of a function-like invocation.
+#[derive(Default)]
+pub(crate) struct ExpansionCursor {
+    work: VecDeque<ExpToken>,
+    done: bool,
+}
+
+impl ExpansionCursor {
+    pub(crate) fn is_done(&self) -> bool { self.done }
+}
+
 /// Expand one logical line.
 ///
 /// The returned token vector contains no `Newline` and no `Whitespace`
@@ -181,25 +199,68 @@ fn expand_line_impl(
     synthetic_budget: Option<(&Cell<usize>, usize)>,
     traces: Option<&mut Vec<Option<Arc<ExpansionFrame>>>>,
 ) -> Vec<PpToken> {
-    let input: Vec<ExpToken> =
-        line.into_iter().map(|t| ExpToken { tok: t, hide: FxHashSet::default(), expansion_site: None, trace: None }).collect();
+    expand_cursor_impl(source_map, interner, handler, macros, line_map,
+        &mut ExpansionCursor::default(), &mut line.into_iter(), usize::MAX,
+        gnu_va_args_elision, gnu_permissive_paste, counter,
+        expansion_budget, synthetic_budget, traces)
+}
+
+/// Expand the next completed output batch without consuming unrelated
+/// raw input. Only the current invocation and pending replacements need
+/// to survive between batches; argument prescans use the same engine.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn expand_cursor_bounded(
+    source_map: &Arc<RwLock<SourceMap>>,
+    interner: &mut Interner,
+    handler: &mut Handler,
+    macros: &MacroTable,
+    line_map: &LineMap,
+    cursor: &mut ExpansionCursor,
+    input: &mut impl Iterator<Item = PpToken>,
+    output_limit: usize,
+    gnu_va_args_elision: bool,
+    gnu_permissive_paste: bool,
+    counter: Option<&Cell<u32>>,
+    expansion_steps: &Cell<usize>,
+    expansion_limit: usize,
+    synthetic_bytes: &Cell<usize>,
+    synthetic_byte_limit: usize,
+    traces: Option<&mut Vec<Option<Arc<ExpansionFrame>>>>,
+) -> Vec<PpToken> {
+    expand_cursor_impl(source_map, interner, handler, macros, line_map,
+        cursor, input, output_limit, gnu_va_args_elision, gnu_permissive_paste,
+        counter, Some((expansion_steps, expansion_limit)),
+        Some((synthetic_bytes, synthetic_byte_limit)), traces)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_cursor_impl(
+    source_map: &Arc<RwLock<SourceMap>>,
+    interner: &mut Interner,
+    handler: &mut Handler,
+    macros: &MacroTable,
+    line_map: &LineMap,
+    cursor: &mut ExpansionCursor,
+    input: &mut impl Iterator<Item = PpToken>,
+    output_limit: usize,
+    gnu_va_args_elision: bool,
+    gnu_permissive_paste: bool,
+    counter: Option<&Cell<u32>>,
+    expansion_budget: Option<(&Cell<usize>, usize)>,
+    synthetic_budget: Option<(&Cell<usize>, usize)>,
+    traces: Option<&mut Vec<Option<Arc<ExpansionFrame>>>>,
+) -> Vec<PpToken> {
+    if cursor.done { return Vec::new(); }
     let va_args_sym = interner.intern(VA_ARGS_NAME);
     let track = traces.is_some();
     let mut exp = Expander {
-        source_map,
-        interner,
-        handler,
-        macros,
-        line_map,
-        va_args_sym,
-        gnu_va_args_elision,
-        gnu_permissive_paste,
-        counter,
-        expansion_budget,
-        synthetic_budget,
-        track,
+        source_map, interner, handler, macros, line_map, va_args_sym,
+        gnu_va_args_elision, gnu_permissive_paste, counter,
+        expansion_budget, synthetic_budget, track,
     };
-    let expanded = exp.expand(input);
+    let (expanded, done) = exp.expand_batch(&mut cursor.work,
+        &mut input.map(ExpToken::raw), output_limit);
+    cursor.done = done;
     if let Some(traces) = traces {
         traces.extend(expanded.iter().map(|et| et.trace.clone()));
     }
@@ -240,10 +301,34 @@ impl Expander<'_> {
     /// that the rescan happens automatically on the next loop
     /// iteration.
     fn expand(&mut self, input: Vec<ExpToken>) -> Vec<ExpToken> {
-        let mut work: VecDeque<ExpToken> = input.into();
-        let mut out: Vec<ExpToken> = Vec::with_capacity(work.len());
+        let mut work = VecDeque::new();
+        self.expand_batch(&mut work, &mut input.into_iter(), usize::MAX).0
+    }
 
-        while let Some(et) = work.pop_front() {
+    /// Return a batch and whether the region is exhausted. A batch boundary
+    /// never interrupts macro lookahead or argument collection. Keep an
+    /// unfinished expanded _Pragma in the same batch as its recovery end.
+    fn expand_batch(
+        &mut self,
+        work: &mut VecDeque<ExpToken>,
+        input: &mut impl Iterator<Item = ExpToken>,
+        output_limit: usize,
+    ) -> (Vec<ExpToken>, bool) {
+        debug_assert!(output_limit > 0);
+        let mut out: Vec<ExpToken> = Vec::new();
+        // Directive-like _Pragma effects must be applied before the next
+        // raw token can be expanded (notably GNU push_macro/pop_macro).
+        // Argument prescans and the compatibility collector stay unbounded.
+        let pragma_name = (output_limit != usize::MAX)
+            .then(|| self.interner.intern("_Pragma"));
+        let mut pragma_open = false;
+        loop {
+            if out.len() >= output_limit && !pragma_open {
+                return (out, false);
+            }
+            let Some(et) = work.pop_front().or_else(|| input.next()) else {
+                return (out, true);
+            };
             // Account for every pp-token visit, including argument prescans
             // and rescanning replacement lists. A single source-level macro
             // can multiply into exponentially many tokens; checking only the
@@ -274,22 +359,27 @@ impl Expander<'_> {
                             ],
                         });
                     }
-                    return out;
+                    work.clear();
+                    return (out, true);
                 }
                 steps.set(used + 1);
             }
             // Only identifiers can name macros.
             if et.tok.kind != PpTokenKind::Ident {
+                let pragma_end = pragma_open && et.tok.kind == PpTokenKind::Punct(Punct::RParen);
                 out.push(et);
+                if pragma_end { return (out, false); }
                 continue;
             }
             let name = self.symbol_of(&et.tok);
             // Hide-set blocks self/mutual recursion (Prosser 1986).
             if et.hide.contains(&name) {
+                pragma_open |= pragma_name == Some(name);
                 out.push(et);
                 continue;
             }
             let Some(def) = self.macros.get(name) else {
+                pragma_open |= pragma_name == Some(name);
                 out.push(et);
                 continue;
             };
@@ -315,7 +405,7 @@ impl Expander<'_> {
                     for token in &mut replaced {
                         if token.trace.is_none() { token.trace = frame.clone(); }
                     }
-                    push_front_all(&mut work, replaced);
+                    push_front_all(work, replaced);
                 }
                 MacroKind::ObjectLike => {
                     let mut hide = et.hide.clone();
@@ -324,17 +414,21 @@ impl Expander<'_> {
                     for token in &mut replaced {
                         if token.trace.is_none() { token.trace = frame.clone(); }
                     }
-                    push_front_all(&mut work, replaced);
+                    push_front_all(work, replaced);
                 }
                 MacroKind::FunctionLike { params, variadic, named_variadic } => {
                     // Peek for the invocation `(`. Per C99 §6.10.3p10,
                     // a function-like macro name NOT followed by `(`
                     // is NOT a macro invocation — emit the identifier
                     // unchanged.
+                    if work.is_empty() {
+                        if let Some(next) = input.next() { work.push_back(next); }
+                    }
                     if !matches!(
                         work.front().map(|e| e.tok.kind),
                         Some(PpTokenKind::Punct(Punct::LParen))
                     ) {
+                        pragma_open |= pragma_name == Some(name);
                         out.push(et);
                         continue;
                     }
@@ -347,16 +441,15 @@ impl Expander<'_> {
                     // future `__VA_ARGS__`. Non-variadic macros have
                     // no cap (`None`).
                     let max_splits = if variadic { Some(params.len()) } else { None };
-                    let Some((raw_args, close_hide)) = self.collect_args(&mut work, max_splits)
+                    let Some((raw_args, close_hide)) = self.collect_args(work, input, max_splits)
                     else {
-                        // Missing matching `)` — bail out of this
-                        // expansion. Diagnostic is deferred to a
-                        // follow-up task; for now the macro name and
-                        // already-consumed `(` are both lost. We keep
-                        // the remainder of the line intact by
-                        // restoring nothing: the original tokens are
-                        // simply gone. Emit the macro name back out
-                        // so callers still see something.
+                        self.emit_invalid_invocation(
+                            et.expansion_site.unwrap_or(et.tok.span),
+                            definition,
+                            "unterminated macro invocation".into(),
+                        );
+                        // Recovery output is not a successful expansion.
+                        pragma_open |= pragma_name == Some(name);
                         out.push(et);
                         continue;
                     };
@@ -370,12 +463,12 @@ impl Expander<'_> {
                     let mut args = reconcile_arity(raw_args, params.len(), variadic);
                     let expected = if variadic { params.len() + 1 } else { params.len() };
                     if args.len() != expected {
-                        // Arity mismatch — diagnostic deferred. Skip
-                        // expansion and emit the bare name (follow-on
-                        // tokens still flow normally via the work
-                        // queue front, but we've already consumed
-                        // `(...)` — those tokens are lost. This is a
-                        // known rough edge documented in task 04-08.
+                        self.emit_invalid_invocation(
+                            et.expansion_site.unwrap_or(et.tok.span),
+                            definition,
+                            format!("macro invocation has {} argument slots; expected {expected}", args.len()),
+                        );
+                        pragma_open |= pragma_name == Some(name);
                         out.push(et);
                         continue;
                     }
@@ -393,12 +486,10 @@ impl Expander<'_> {
                     for token in &mut replaced {
                         if token.trace.is_none() { token.trace = frame.clone(); }
                     }
-                    push_front_all(&mut work, replaced);
+                    push_front_all(work, replaced);
                 }
             }
         }
-
-        out
     }
 
     /// Prosser `subst(body, formals, actuals, HS, OS)`:
@@ -1098,6 +1189,22 @@ impl Expander<'_> {
         vec![ExpToken { tok, hide, expansion_site: Some(origin_span), trace: None }]
     }
 
+    /// Report C99 function-like macro invocation constraints without
+    /// treating malformed recovery output as valid preprocessed source.
+    fn emit_invalid_invocation(&mut self, span: Span, definition: Span, message: String) {
+        self.handler.emit(&Diagnostic {
+            level: Level::Error,
+            code: None,
+            message,
+            labels: vec![
+                Label { span, message: "macro invoked here".into(), primary: true },
+                Label { span: definition, message: "macro defined here".into(), primary: false },
+            ],
+            notes: vec!["C99 §6.10.3: function-like macro arguments must match the parameter list".into()],
+            help: vec![],
+        });
+    }
+
     /// Emit E0025 for a paste whose concatenation re-lexed to more
     /// than one preprocessing token.
     fn emit_e0025_invalid(&mut self, lhs_span: Span, rhs_span: Span, hh_span: Span) {
@@ -1203,6 +1310,7 @@ impl Expander<'_> {
     fn collect_args(
         &self,
         work: &mut VecDeque<ExpToken>,
+        input: &mut impl Iterator<Item = ExpToken>,
         max_splits: Option<usize>,
     ) -> Option<(Vec<Vec<ExpToken>>, HideSet)> {
         let mut args: Vec<Vec<ExpToken>> = Vec::new();
@@ -1210,7 +1318,7 @@ impl Expander<'_> {
         let mut depth: u32 = 0;
 
         loop {
-            let et = work.pop_front()?;
+            let et = work.pop_front().or_else(|| input.next())?;
             match et.tok.kind {
                 PpTokenKind::Punct(Punct::LParen) => {
                     depth += 1;

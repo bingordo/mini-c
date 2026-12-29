@@ -17,12 +17,9 @@
 //!   expression is replaced with the pp-number `0`. `true`, `false`,
 //!   `bool`, user-defined type names — all of them become `0` in a
 //!   `#if` context.
-//! - **Arithmetic is 128-bit.** §6.10.1p4 requires the evaluator to
-//!   use the widest integer types implementable; we promote to
-//!   `i128` / `u128` based on the operand's integer suffix (`u`/`U`
-//!   → unsigned). This is wider than any type the target can ever
-//!   hold, so wrap-around and overflow semantics match the standard's
-//!   "as-if" model for `intmax_t` / `uintmax_t`.
+//! - **Arithmetic uses 64-bit intmax_t/uintmax_t.** C99 §6.10.1p4
+//!   requires the target's widest standard integer types, which are
+//!   64 bits on the supported Mini-C targets (including ILP32/LLP64).
 //!
 //! Division or remainder by zero in a *live* branch is E0028. Since
 //! task 04-14 (conditional stack) has not landed yet the "live"
@@ -74,9 +71,9 @@ impl EvalOptions<'_, '_> {
 ///
 /// The return type is `i128` by convention — callers use only the
 /// zero / non-zero bit to decide whether the branch is taken — but
-/// internally the evaluator tracks both a full 128-bit bit pattern
+/// internally the evaluator tracks both a full 64-bit bit pattern
 /// and a signedness flag so unsigned wrap-around is exact (e.g.
-/// `1u - 2u > 0` is true because the difference wraps to `u128::MAX`).
+/// `1u - 2u > 0` is true because the difference wraps to `u64::MAX`).
 /// When the final result is unsigned, the bits are reinterpreted as
 /// `i128` (the `as` cast); the non-zero bit is preserved, which is
 /// all the caller observes.
@@ -385,19 +382,19 @@ fn identifiers_to_zero(tokens: Vec<PpToken>, zero_one: ZeroOne) -> Vec<PpToken> 
         .collect()
 }
 
-/// Internal 128-bit integer value. Tracks signedness so unsigned
+/// Internal 64-bit integer value. Tracks signedness so unsigned
 /// wrap-around is faithful on subtraction / comparison.
 #[derive(Copy, Clone)]
 struct Val {
-    bits: u128,
+    bits: u64,
     signed: bool,
 }
 
 impl Val {
-    fn signed_from(n: i128) -> Val {
-        Val { bits: n as u128, signed: true }
+    fn signed_from(n: i64) -> Val {
+        Val { bits: n as u64, signed: true }
     }
-    fn unsigned_from(n: u128) -> Val {
+    fn unsigned_from(n: u64) -> Val {
         Val { bits: n, signed: false }
     }
     fn bool_val(b: bool) -> Val {
@@ -407,7 +404,7 @@ impl Val {
         self.bits != 0
     }
     fn to_i128(self) -> i128 {
-        self.bits as i128
+        if self.signed { self.bits as i64 as i128 } else { self.bits as i128 }
     }
     /// §6.3.1.8 "usual arithmetic conversions" — if either operand is
     /// unsigned the result is unsigned.
@@ -504,7 +501,11 @@ impl<'a> Parser<'a> {
             let then_v = self.parse_expr(take_then)?;
             self.expect_punct(Punct::Colon, ":")?;
             let else_v = self.parse_conditional(take_else)?;
-            return Ok(if cond.is_nonzero() { then_v } else { else_v });
+            let mut selected = if cond.is_nonzero() { then_v } else { else_v };
+            // Both operands participate in the usual arithmetic conversions,
+            // even though only the selected operand is evaluated.
+            selected.signed = Val::promote(then_v, else_v);
+            return Ok(selected);
         }
         Ok(cond)
     }
@@ -662,8 +663,8 @@ impl<'a> Parser<'a> {
         if self.eat_punct(Punct::Minus) {
             let v = self.parse_unary(eval)?;
             // Two's-complement negation works for both signed and
-            // unsigned 128-bit bit patterns: `0u - v`.
-            let bits = 0u128.wrapping_sub(v.bits);
+            // unsigned 64-bit bit patterns: `0u - v`.
+            let bits = 0u64.wrapping_sub(v.bits);
             return Ok(Val { bits, signed: v.signed });
         }
         if self.eat_punct(Punct::Bang) {
@@ -710,12 +711,12 @@ enum DivOp {
     Rem,
 }
 
-fn bitop(a: Val, b: Val, f: impl Fn(u128, u128) -> u128) -> Val {
+fn bitop(a: Val, b: Val, f: impl Fn(u64, u64) -> u64) -> Val {
     let bits = f(a.bits, b.bits);
     Val { bits, signed: Val::promote(a, b) }
 }
 
-fn arith(a: Val, b: Val, f: impl Fn(u128, u128) -> u128) -> Val {
+fn arith(a: Val, b: Val, f: impl Fn(u64, u64) -> u64) -> Val {
     let bits = f(a.bits, b.bits);
     Val { bits, signed: Val::promote(a, b) }
 }
@@ -727,7 +728,7 @@ fn div_or_rem(a: Val, b: Val, op: DivOp, op_span: Span, eval: bool) -> Result<Va
             // §6.5.5p5's "undefined if zero" does not apply because
             // the standard says the unevaluated operand is not
             // evaluated. Yield a dummy zero and carry on.
-            return Ok(Val::signed_from(0));
+            return Ok(Val { bits: 0, signed: Val::promote(a, b) });
         }
         let msg = match op {
             DivOp::Div => "division by zero in #if expression",
@@ -746,15 +747,15 @@ fn div_or_rem(a: Val, b: Val, op: DivOp, op_span: Span, eval: bool) -> Result<Va
     }
     let signed = Val::promote(a, b);
     let bits = if signed {
-        let an = a.bits as i128;
-        let bn = b.bits as i128;
+        let an = a.bits as i64;
+        let bn = b.bits as i64;
         // §6.10.1 demands the widest integer type; wrapping on the
         // INT_MIN / -1 corner is what GCC and chibicc do here.
         let r = match op {
             DivOp::Div => an.wrapping_div(bn),
             DivOp::Rem => an.wrapping_rem(bn),
         };
-        r as u128
+        r as u64
     } else {
         match op {
             DivOp::Div => a.bits / b.bits,
@@ -765,16 +766,16 @@ fn div_or_rem(a: Val, b: Val, op: DivOp, op_span: Span, eval: bool) -> Result<Va
 }
 
 fn shl(a: Val, b: Val) -> Val {
-    let shift = (b.bits & 127) as u32;
+    let shift = (b.bits & 63) as u32;
     let bits = a.bits.wrapping_shl(shift);
     Val { bits, signed: a.signed }
 }
 
 fn shr(a: Val, b: Val) -> Val {
-    let shift = (b.bits & 127) as u32;
+    let shift = (b.bits & 63) as u32;
     let bits = if a.signed {
-        let n = a.bits as i128;
-        n.wrapping_shr(shift) as u128
+        let n = a.bits as i64;
+        n.wrapping_shr(shift) as u64
     } else {
         a.bits.wrapping_shr(shift)
     };
@@ -783,16 +784,16 @@ fn shr(a: Val, b: Val) -> Val {
 
 fn cmp_eq(a: Val, b: Val) -> bool {
     // §6.5.9 equality: operand conversion is the same as the usual
-    // arithmetic conversions; once both are 128-bit their bit
+    // arithmetic conversions; once both are 64-bit their bit
     // patterns match iff the abstract values match, regardless of
-    // signedness (u128::MAX `as i128 == -1` still compares distinct
+    // signedness (u64::MAX `as i64 == -1` still compares distinct
     // bit patterns).
     a.bits == b.bits
 }
 
 fn cmp_rel(a: Val, b: Val, op: CmpOp) -> bool {
     let r = if Val::promote(a, b) {
-        (a.bits as i128).cmp(&(b.bits as i128))
+        (a.bits as i64).cmp(&(b.bits as i64))
     } else {
         a.bits.cmp(&b.bits)
     };
@@ -812,13 +813,13 @@ fn parse_integer_literal(
 ) -> Result<Val, Diagnostic> {
     let text = {
         let sm = source_map.read().unwrap();
-        token_span_text(&sm, tok.span).to_owned()
+        rcc_lexer::strip_line_splices(token_span_text(&sm, tok.span))
     };
     let (digits, suffix, base) = split_integer_text(&text, tok.span)?;
     if digits.is_empty() {
         return Err(expr_error(tok.span, format!("invalid integer literal `{text}`")));
     }
-    let mut value: u128 = 0;
+    let mut value: u64 = 0;
     for ch in digits.chars() {
         let digit = match ch {
             '0'..='9' => (ch as u32) - ('0' as u32),
@@ -838,29 +839,22 @@ fn parse_integer_literal(
             ));
         }
         value =
-            value.checked_mul(base as u128).and_then(|v| v.checked_add(digit as u128)).ok_or_else(
-                || expr_error(tok.span, format!("integer literal `{text}` overflows 128 bits")),
+            value.checked_mul(base as u64).and_then(|v| v.checked_add(digit as u64)).ok_or_else(
+                || expr_error(tok.span, format!("integer literal `{text}` overflows uintmax_t")),
             )?;
     }
-    // Suffix classification per C99 §6.4.4.1: `u`/`U` => unsigned,
-    // `l`/`L` and `ll`/`LL` width markers are ignored here because
-    // the evaluator already uses the widest representable type.
-    let mut unsigned = false;
-    let mut chars = suffix.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            'u' | 'U' => unsigned = true,
-            'l' | 'L' => {
-                if let Some(&next) = chars.peek() {
-                    if next == c {
-                        chars.next();
-                    }
-                }
-            }
-            _ => return Err(expr_error(tok.span, format!("invalid integer suffix in `{text}`"))),
-        }
+    // C99 integer suffix combinations; the preprocessing value uses the
+    // target's intmax_t width irrespective of l/ll in the spelling.
+    let lower = suffix.to_ascii_lowercase();
+    if !matches!(lower.as_str(), "" | "u" | "l" | "ll" | "ul" | "ull" | "lu" | "llu")
+        || suffix.contains("lL") || suffix.contains("Ll") {
+        return Err(expr_error(tok.span, format!("invalid integer suffix in `{text}`")));
     }
-    Ok(if unsigned { Val::unsigned_from(value) } else { Val::signed_from(value as i128) })
+    let unsigned = lower.contains('u') || (base != 10 && value > i64::MAX as u64);
+    if !unsigned && value > i64::MAX as u64 {
+        return Err(expr_error(tok.span, format!("integer literal `{text}` overflows intmax_t")));
+    }
+    Ok(if unsigned { Val::unsigned_from(value) } else { Val::signed_from(value as i64) })
 }
 
 /// Split a pp-number into (digits, suffix, base). Only integer forms
@@ -884,7 +878,7 @@ fn split_integer_text(text: &str, span: Span) -> Result<(&str, &str, u32), Diagn
         (rest, 16)
     } else if let Some(rest) = text.strip_prefix("0X") {
         (rest, 16)
-    } else if text.starts_with('0') && text.len() > 1 && matches!(text.as_bytes()[1], b'0'..=b'7') {
+    } else if text.starts_with('0') && text.len() > 1 && text.as_bytes()[1].is_ascii_digit() {
         (&text[1..], 8)
     } else {
         (text, 10)
@@ -929,7 +923,7 @@ fn parse_char_constant(
 ) -> Result<Val, Diagnostic> {
     let text = {
         let sm = source_map.read().unwrap();
-        token_span_text(&sm, tok.span).to_owned()
+        rcc_lexer::strip_line_splices(token_span_text(&sm, tok.span))
     };
     // Strip encoding prefix and surrounding quotes.
     let inner = text.trim_start_matches('L').trim_start_matches('u').trim_start_matches('U');
@@ -940,45 +934,60 @@ fn parse_char_constant(
     if inner.is_empty() {
         return Err(expr_error(tok.span, "empty character constant".into()));
     }
-    let mut it = inner.chars();
-    let v: i128 = match it.next().unwrap() {
-        '\\' => {
-            let next = it.next().ok_or_else(|| {
-                expr_error(tok.span, "trailing `\\` in character constant".into())
-            })?;
-            let code: i128 = match next {
-                'n' => 0x0a,
-                't' => 0x09,
-                'r' => 0x0d,
+    let mut it = inner.chars().peekable();
+    let mut value = 0u32;
+    let mut count = 0;
+    while let Some(c) = it.next() {
+        let mut numeric_escape = false;
+        let code = if c != '\\' { c as u32 } else {
+            let next = it.next().ok_or_else(||
+                expr_error(tok.span, "trailing backslash in character constant".into()))?;
+            match next {
+                'n' => 0x0a, 't' => 0x09, 'r' => 0x0d,
                 '0'..='7' => {
-                    let mut value = next.to_digit(8).unwrap() as i128;
+                    numeric_escape = true;
+                    let mut v = next.to_digit(8).unwrap();
                     for _ in 0..2 {
-                        let Some(c) = it.clone().next() else { break };
-                        let Some(digit) = c.to_digit(8) else { break };
-                        value = (value << 3) + digit as i128;
+                        let Some(digit) = it.peek().and_then(|c| c.to_digit(8)) else { break; };
+                        v = (v << 3) | digit;
                         it.next();
                     }
-                    value
+                    v
                 }
-                '\\' => 0x5c,
-                '\'' => 0x27,
-                '"' => 0x22,
-                '?' => 0x3f,
-                'a' => 0x07,
-                'b' => 0x08,
-                'f' => 0x0c,
-                'v' => 0x0b,
-                _ => {
-                    return Err(expr_error(
-                        tok.span,
-                        format!("unsupported escape `\\{next}` in #if character constant"),
-                    ))
+                'x' => {
+                    numeric_escape = true;
+                    let mut v = 0u32;
+                    let mut digits = 0;
+                    while let Some(digit) = it.peek().and_then(|c| c.to_digit(16)) {
+                        v = v.checked_mul(16).and_then(|n| n.checked_add(digit))
+                            .ok_or_else(|| expr_error(tok.span, "hex character escape out of range".into()))?;
+                        digits += 1;
+                        it.next();
+                    }
+                    if digits == 0 {
+                        return Err(expr_error(tok.span, "hex character escape has no digits".into()));
+                    }
+                    v
                 }
-            };
-            code
+                '\\' => 0x5c, '\'' => 0x27, '"' => 0x22, '?' => 0x3f,
+                'a' => 0x07, 'b' => 0x08, 'f' => 0x0c, 'v' => 0x0b,
+                _ => return Err(expr_error(tok.span,
+                    format!("unsupported escape in #if character constant: {next}"))),
+            }
+        };
+        if numeric_escape && code > 255 && text.starts_with('\'') {
+            return Err(expr_error(tok.span, "numeric escape exceeds unsigned char range".into()));
         }
-        c => c as i128,
-    };
+        // The supported ASCII targets use GCC/Clang's byte packing for
+        // ordinary multi-character constants. Wide constants are scalar.
+        if count > 0 && (count >= 4 || code > 255 || value > 0x00ff_ffff || text.starts_with('L')
+            || text.starts_with('u') || text.starts_with('U')) {
+            return Err(expr_error(tok.span, "unsupported multi-character constant".into()));
+        }
+        value = if count == 0 { code } else { (value << 8) | code };
+        count += 1;
+    }
+    let v = if count > 1 { value as i32 as i64 } else { value as i64 };
     Ok(Val::signed_from(v))
 }
 

@@ -641,3 +641,105 @@ int CAT(p,$b) = CLI$VALUE;
 char *s = STR(a$b);
 "#, &["-DCLI$VALUE=31"], ReferenceMode::Gnu99);
 }
+
+#[test]
+fn macro_and_directive_constraints_are_diagnosed() {
+    let dir = std::env::temp_dir().join(format!(
+        "mini-c-macro-constraints-{}-{}",
+        std::process::id(), NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bad.c");
+    for (source, diagnostic) in [
+        ("#define F(a,b) a+b\nF(1)\n", "argument slots"),
+        ("#define F(a) a\nF(1,2)\n", "argument slots"),
+        ("#define F() 1\nF(1)\n", "argument slots"),
+        ("#define F(a) a\nF(1\n", "unterminated macro invocation"),
+        ("#define F(x) ## x\n", "cannot begin or end"),
+        ("#define F(x) x ##\n", "cannot begin or end"),
+        ("#define F(x) # y\n", "must be followed by a macro parameter"),
+        ("#define __VA_ARGS__ 1\n", "reserved __VA_ARGS__ macro name"),
+        ("#define F(__VA_ARGS__) 1\n", "reserved __VA_ARGS__ parameter name"),
+        ("#if 0\n#else junk\n#endif\n", "unexpected tokens after conditional directive"),
+        ("#if 1\n#endif junk\n", "unexpected tokens after conditional directive"),
+        ("#line 1 L\"wide\"\n", "line directive"),
+        ("#if 123456789012345678901\n#endif\n", "overflows uintmax_t"),
+        ("#if '\\x123' == 0x123\n#endif\n", "numeric escape exceeds"),
+        ("#define macro\\uD800\n", "invalid universal character name"),
+        ("#define macro\\u123\n", "invalid universal character name"),
+    ] {
+        std::fs::write(&path, source).unwrap();
+        for compiler in ["cc", "clang"] {
+            let result = file(&path, &Config {
+                executable: OsString::from(compiler),
+                args: ["-E", "-std=c99", "-pedantic-errors"].into_iter().map(OsString::from).collect(),
+            });
+            match result {
+                Err(mini_c_preprocess::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {},
+                Err(mini_c_preprocess::Error::Failed { code: Some(code), .. }) if code != 0 => {},
+                Err(error) => panic!("{compiler} reference failed unexpectedly: {error}"),
+                Ok(output) => panic!("{compiler} accepted malformed invocation: {output}"),
+            }
+        }
+        let result = file(&path, &Config {
+            executable: OsString::from("internal"),
+            args: vec![OsString::from("-E")],
+        });
+        let error = result.expect_err("internal preprocessor accepted malformed invocation");
+        assert!(format!("{error:?}").contains(diagnostic), "{source}: {error:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn long_literal_macro_region_matches_reference_tokens() {
+    let mut source = String::from("#define NUMBER 27\n#define EMPTY\n");
+    for i in 0..1_500 {
+        source.push_str(&format!("int v{i} = EMPTY NUMBER + __LINE__;\n"));
+    }
+    compare(&source, &[]);
+}
+
+#[test]
+fn conditional_conversion_and_character_escapes_match_reference() {
+    compare(r#"
+#if (1 ? -1 : 0U) <= 0 || (0 ? 0U : -1) <= 0
+#error incorrect conditional conversion
+#endif
+#if '\123' != 83 || '\x1b' != '\033'
+#error character escape mismatch
+#endif
+#if 'ab' != '\x61\x62' || '\aa' != '\7\x61'
+#error multi-character constant mismatch
+#endif
+int ok;
+"#, &[]);
+}
+
+#[test]
+fn c99_trigraph_splices_and_digraph_operators_match_reference() {
+    compare(r#"
+??=define F(a) a
+%:define STR(x) %: x
+%:define JOIN(a,b) a %:%: b
+int ab??/
+cd = F(3);
+int JOIN(va,lue) = 4;
+char *s = STR(<:);
+char *t = "ab??/
+cd";
+"#, &[]);
+}
+
+#[test]
+fn c99_intmax_width_matches_reference() {
+    compare(r#"
+#if ~0U != 18446744073709551615U
+#error unsigned intmax width
+#endif
+#if 0xffffffffffffffff <= 0 || (0xffffffffffffffff + 1) != 0
+#error hexadecimal unsigned conversion
+#endif
+int ok;
+"#, &[]);
+}
