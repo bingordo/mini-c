@@ -202,3 +202,127 @@ fn malformed_or_misplaced_gnu_cold_remains_rejected() {
         assert!(Parser::new(src).next_item().is_err(), "{src}");
     }
 }
+
+/// bingordo/compiler#10623: GCC attaches a prefix attribute list to the
+/// declaration that follows, so unchanged GCC and host headers place bare
+/// advisory function attributes before the declarator they annotate. The
+/// parser defers those entries until the declarator completes and accepts
+/// them exactly when it is a function.
+#[test]
+fn prefix_advisory_attributes_attach_to_the_completed_function_declarator() {
+    // The glibc __USE_EXTERN_INLINES shape: the attribute list sits between
+    // the return type and the declarator of an extern-inline definition.
+    let source = r#"
+        extern __inline int
+        __attribute__ ((__nothrow__ , __leaf__)) atoi (const char *__nptr)
+        {
+            return (int)__nptr;
+        }
+    "#;
+    let mut parser = Parser::new(source);
+    let Some(ExternalItem::Function(function)) = parser.next_item().unwrap() else {
+        panic!("extern-inline definition missing");
+    };
+    assert_eq!(function.name, "atoi");
+    assert!(parser.next_item().unwrap().is_none());
+
+    // Every prefix position around the declaration specifiers attaches the
+    // same way, with either GNU spelling of each attribute.
+    for source in [
+        "__attribute__((nothrow)) int f(void);",
+        "__attribute__((__nothrow__)) extern int f(void);",
+        "extern __attribute__((leaf)) int f(void);",
+        "int __attribute__((__leaf__)) f(void);",
+        "static __attribute__((pure, __const__)) int f(void);",
+        "__attribute__((cold)) __attribute__((warn_unused_result)) int f(void);",
+        "__attribute__((unused, deprecated, returns_nonnull)) int f(void);",
+        "__attribute__((noclone, __artificial__)) int f(void);",
+        "__attribute__((__noclone__)) int f(void) { return 0; }",
+    ] {
+        let mut parser = Parser::new(source);
+        assert!(parser.next_item().is_ok(), "{source}");
+        assert!(parser.next_item().unwrap().is_none(), "{source}");
+    }
+}
+
+#[test]
+fn prefix_advisory_attributes_on_non_function_declarators_stay_rejected() {
+    // Placement validity is decided by the completed declarator, and the
+    // diagnostic keeps the message and attribute span the prefix position
+    // used to raise before deferral existed.
+    for source in [
+        "__attribute__((nothrow)) int x;",
+        "int __attribute__((__leaf__)) x;",
+        "__attribute__((pure)) struct S { int x; };",
+        "__attribute__((noclone)) int x, y;",
+        "__attribute__((artificial)) typedef int F(void);",
+        "__attribute__((nothrow))",
+    ] {
+        let error = Parser::new(source).next_item().unwrap_err();
+        assert_eq!(error.code, DiagnosticCode::SyntaxInvalidDeclaration, "{source}");
+        assert!(error.message.contains("GNU function attribute requires a function declarator"),
+            "{source}: {error:?}");
+    }
+
+    // A comma group checks every declarator: the function declarator is
+    // delivered, then the object declarator fails with the same diagnostic.
+    let mut parser = Parser::new("__attribute__((nothrow)) int f(void), x;");
+    assert!(matches!(parser.next_item().unwrap(), Some(ExternalItem::Declaration(_))));
+    let error = parser.next_item().unwrap_err();
+    assert!(error.message.contains("GNU function attribute requires a function declarator"),
+        "{error:?}");
+
+    // A typedef-name base leaves no checked metadata behind, so it stays
+    // fail-closed even when the typedef names a function type.
+    let mut parser = Parser::new("typedef int F(void); __attribute__((nothrow)) F f;");
+    assert!(matches!(parser.next_item().unwrap(), Some(ExternalItem::Typedef(_))));
+    let error = parser.next_item().unwrap_err();
+    assert!(error.message.contains("GNU function attribute requires a function declarator"),
+        "{error:?}");
+}
+
+#[test]
+fn prefix_argument_bearing_attributes_remain_fail_closed() {
+    // Operand validation needs the function signature, which a prefix
+    // position cannot know yet, so these keep their immediate diagnostics.
+    for source in [
+        "__attribute__((nonnull(1))) int f(char *p);",
+        "__attribute__((format(printf, 1, 2))) int f(const char *fmt, ...);",
+        "__attribute__((alloc_size(1))) void *f(int n);",
+        "__attribute__((access(read_only, 1))) int f(const char *p);",
+        "__attribute__((malloc)) void *f(void);",
+        "__attribute__((unused(1))) int f(void);",
+        "__attribute__((noclone(1))) int f(void);",
+        "__attribute__((artificial(1))) int f(void);",
+    ] {
+        assert!(Parser::new(source).next_item().is_err(), "{source}");
+    }
+}
+
+#[test]
+fn noclone_and_artificial_follow_the_advisory_attribute_rules() {
+    // Postfix function position accepts both spellings and ignores them.
+    for name in ["noclone", "__noclone__", "artificial", "__artificial__"] {
+        let source = format!("extern int f(int x) __attribute__(({name}));");
+        let mut parser = Parser::new(&source);
+        let Some(ExternalItem::Declaration(decl)) = parser.next_item().unwrap() else {
+            panic!("function declaration expected for {name}");
+        };
+        assert!(matches!(decl.ty, Type::Function { .. }));
+        assert!(parser.next_item().unwrap().is_none());
+    }
+
+    // Objects, arguments and non-GNU spellings stay fail-closed.
+    for source in [
+        "extern int f(int x) __attribute__((noclone(1)));",
+        "extern int f(int x) __attribute__((artificial(1)));",
+        "int x __attribute__((noclone));",
+        "int x __attribute__((__artificial__));",
+        "extern int f(int x) __attribute__((_noclone));",
+        "extern int f(int x) __attribute__((noclone_));",
+        "extern int f(int x) __attribute__((___artificial___));",
+        "extern int f(int x) __attribute__((__artificial_));",
+    ] {
+        assert!(Parser::new(source).next_item().is_err(), "{source}");
+    }
+}
