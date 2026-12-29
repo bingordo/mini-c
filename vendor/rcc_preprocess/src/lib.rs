@@ -1831,7 +1831,12 @@ impl<'a> Preprocessor<'a> {
     fn token_text(&self, token: &PpToken) -> String {
         let sm = self.session.source_map.read().unwrap();
         let file = sm.file(token.span.file);
-        file.src[token.span.lo.0 as usize..token.span.hi.0 as usize].to_owned()
+        // Token spans keep physical byte ranges, so recover the logical
+        // (phase-2 spliced) spelling here: `_Pragma` destringize and the
+        // identifier checks must see the same text the lexer tokenized
+        // (#10650).
+        rcc_lexer::strip_line_splices(
+            &file.src[token.span.lo.0 as usize..token.span.hi.0 as usize])
     }
 
     /// Install a `#line` override driven by a [`directive::Directive::Line`].

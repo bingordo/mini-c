@@ -256,7 +256,10 @@ pub fn predefined_macro_dump(args: &[std::ffi::OsString]) -> Result<String, Stri
             for token in &def.body {
                 if !replacement.is_empty() && token.leading_ws { replacement.push(' '); }
                 let file = map.file(token.span.file);
-                replacement.push_str(&file.src[token.span.lo.0 as usize..token.span.hi.0 as usize]);
+                // Dump the logical (phase-2 spliced) spelling so the
+                // inventory matches GCC -dM output (#10650).
+                let raw = &file.src[token.span.lo.0 as usize..token.span.hi.0 as usize];
+                replacement.push_str(&rcc_lexer::strip_line_splices(raw));
             }
             replacement
         };
@@ -386,10 +389,16 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
             let source = map.file(token.span.file);
             let lo = token.span.lo.0 as usize;
             let hi = token.span.hi.0 as usize;
-            let Some(spelling) = source.src.get(lo..hi) else {
+            let Some(raw) = source.src.get(lo..hi) else {
                 adapter_error = Some("preprocessor returned an invalid token span".into());
                 return;
             };
+            // C99 §5.1.1.2 phase 2 splices backslash-newline before
+            // tokenization, and token spans keep physical byte ranges, so
+            // the logical spelling recovered from a span must drop any
+            // splice bytes it covers (#10650). The origin record keeps the
+            // physical lo/hi so diagnostics still map to the source bytes.
+            let spelling = rcc_lexer::strip_line_splices(raw);
             let original_file = !source.name.to_string_lossy().starts_with('<');
             if original_file {
                 let logical_file = context.line_overrides.effective_file(
@@ -427,7 +436,7 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
                     expansion,
                 });
             }
-            output.push_str(spelling);
+            output.push_str(&spelling);
         }
         for (_, event) in events {
             if let Err(error) = apply_diagnostic_event(&mut warning_policy, output.len(), event) {
@@ -830,6 +839,73 @@ int zba;
         let _ = std::fs::remove_dir_all(dir);
         let failure = result.unwrap_err();
         assert!(failure.contains("stdio.h"), "{failure}");
+    }
+
+    #[test]
+    fn batch_adapter_emits_logical_spellings_for_spliced_literals() {
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-rcc-splice-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("splice.c");
+        std::fs::write(&src, concat!(
+            "int f(void) {\n",
+            "    const char *s = \"abc\\\ndef\";\n",
+            "    const char *t = \"x\\\r\ny\";\n",
+            "    return s[3] == 'd' && s[6] == 0;\n",
+            "}\n",
+        )).unwrap();
+        let result = file(&src, &[OsString::from("-E"), OsString::from("-nostdinc")]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let output = result.unwrap();
+        // C99 §5.1.1.2 phase 2: the emitted text must carry the logical
+        // spelling, with no raw backslash-newline left inside a literal
+        // (#10650), and the downstream Mini-C lexer must accept it.
+        assert!(output.contains("\"abcdef\""), "{output}");
+        assert!(output.contains("\"xy\""), "{output}");
+        assert!(!output.contains("\\\n"), "raw splice leaked: {output}");
+        assert!(!output.contains("\\\r"), "raw CRLF splice leaked: {output}");
+        let tokens = mini_c_syntax::lexer::scan(&output).unwrap();
+        let values: Vec<_> = tokens.iter().map(|t| t.text).collect();
+        assert!(values.contains(&"\"abcdef\""), "{values:?}");
+        assert!(values.contains(&"\"xy\""), "{values:?}");
+    }
+
+    #[test]
+    fn internal_cpp_matches_external_cpp_on_spliced_string_literals() {
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-rcc-splice-parity-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("splice.c");
+        std::fs::write(&src, concat!(
+            "#define GREETING \"hello\\\n world\"\n",
+            "const char *a = \"abc\\\ndef\";\n",
+            "const char *b = GREETING;\n",
+            "const char *c = \"q\\\n\\\"r\";\n",
+            "int main(void) { return a[3] == 'd' && b[5] == ' ' && c[1] == 'q'; }\n",
+        )).unwrap();
+        let args = [OsString::from("-E"), OsString::from("-nostdinc")];
+        let internal = file(&src, &args);
+        let external = crate::file(&src, &crate::Config {
+            executable: OsString::from("cc"),
+            args: args.to_vec(),
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        let internal = internal.unwrap();
+        let external = match external {
+            Ok(text) => text,
+            // No host C preprocessor available: parity cannot be checked.
+            Err(crate::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => panic!("external cc -E failed: {e}"),
+        };
+        let scan = |text: &str| {
+            mini_c_syntax::lexer::scan(text).unwrap().iter()
+                .map(|t| t.text.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(scan(&internal), scan(&external));
     }
 
     #[test]

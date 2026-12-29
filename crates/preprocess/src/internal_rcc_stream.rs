@@ -220,11 +220,17 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
             let physical = map.file(token.span.file);
             let start = token.span.lo.0 as usize;
             let end = token.span.hi.0 as usize;
-            let Some(spelling) = physical.src.get(start..end) else {
+            let Some(raw) = physical.src.get(start..end) else {
                 output_error = Some("preprocessor returned an invalid token span".into());
                 context.request_cancel();
                 break;
             };
+            // C99 §5.1.1.2 phase 2 splices backslash-newline before
+            // tokenization, and token spans keep physical byte ranges, so
+            // the logical spelling recovered from a span must drop any
+            // splice bytes it covers (#10650). SourceSite keeps the
+            // physical start/end so diagnostics still map to the origin.
+            let spelling = rcc_lexer::strip_line_splices(raw);
             let logical_file = context.line_overrides.effective_file(
                 &map, token.span.file, token.span.lo,
             );
@@ -241,7 +247,7 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
                 start, end,
             };
             buffered.push(OwnedPpToken {
-                spelling: Arc::from(spelling), file, line, column, site, expansion,
+                spelling: Arc::from(spelling.into_boxed_str()), file, line, column, site, expansion,
             });
             if buffered.len() == TOKENS_PER_BATCH &&
                 sender.send(Message::Tokens(std::mem::take(&mut buffered))).is_err()
@@ -454,6 +460,108 @@ mod tests {
         let mut stream = start(&root, &[OsString::from("-E"), OsString::from("-nostdinc")]).unwrap();
         assert!(stream.next().is_some());
         drop(stream);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repro_10650_backslash_newline_splice_inside_string_literal() {
+        let dir = directory();
+        let root = dir.join("splice.c");
+        std::fs::write(&root,
+            "int f(void) {\n    const char *s = \"abc\\\ndef\";\n    return s[3] == 'd' && s[6] == 0;\n}\n")
+            .unwrap();
+        let tokens = start(&root, &[OsString::from("-E"), OsString::from("-nostdinc")])
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        let spellings: Vec<&str> = tokens.iter().map(|t| t.spelling.as_ref()).collect();
+        assert!(spellings.contains(&"\"abcdef\""), "{spellings:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// C99 §5.1.1.2 phase 2 splices backslash-newline before tokenization,
+    /// so a string literal continued across a physical line break must
+    /// reach the parser as one logical spelling (#10650).
+    #[test]
+    fn backslash_newline_splices_yield_logical_string_spellings() {
+        let dir = directory();
+        let root = dir.join("splices.c");
+        // Ordinary LF splice, CRLF splice, splice directly after the
+        // opening quote (fasta.c:120 shape), escape-then-splice
+        // (queens.c:210 shape), escaped quote after a splice, a spliced
+        // character constant, and a splice joining two identifier halves.
+        std::fs::write(&root, concat!(
+            "const char *a = \"abc\\\ndef\";\n",
+            "const char *b = \"abc\\\r\ndef\";\n",
+            "const char *c = \"\\\nGGCC\\\nGG\";\n",
+            "const char *d = \"Usage: %s [-ac] n\\n\\\n\\tn\\tNumber\\n\";\n",
+            "const char *e = \"a\\\n\\\"b\";\n",
+            "const char f = 'a\\\n';\n",
+            "int int\\\nx;\n",
+        )).unwrap();
+        let tokens = start(&root, &[OsString::from("-E"), OsString::from("-nostdinc")])
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        let spellings: Vec<&str> = tokens.iter().map(|t| t.spelling.as_ref()).collect();
+        for expected in [
+            "\"abcdef\"",
+            "\"GGCCGG\"",
+            "\"Usage: %s [-ac] n\\n\\tn\\tNumber\\n\"",
+            "\"a\\\"b\"",
+            "'a'",
+            "intx",
+        ] {
+            assert!(spellings.contains(&expected), "missing {expected:?} in {spellings:?}");
+        }
+        // No delivered spelling may retain a raw splice byte pair.
+        for spelling in &spellings {
+            assert!(!spelling.contains("\\\n"), "raw splice leaked: {spelling:?}");
+            assert!(!spelling.contains("\\\r"), "raw CRLF splice leaked: {spelling:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn backslash_newline_splices_survive_macro_boundaries() {
+        let dir = directory();
+        let root = dir.join("macro_splice.c");
+        std::fs::write(&root, concat!(
+            "#define GREETING \"hello\\\n world\"\n",
+            "#define ID(x) x\n",
+            "#define STR(x) #x\n",
+            "const char *g = GREETING;\n",
+            "const char *h = ID(\"ab\\\ncd\");\n",
+            "const char *s = STR(\"a\\\nb\");\n",
+            "const char *t = STR(ab\\\ncd);\n",
+        )).unwrap();
+        let tokens = start(&root, &[OsString::from("-E"), OsString::from("-nostdinc")])
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        let spellings: Vec<&str> = tokens.iter().map(|t| t.spelling.as_ref()).collect();
+        for expected in [
+            "\"hello world\"",
+            "\"abcd\"",
+            "\"\\\"ab\\\"\"",
+        ] {
+            assert!(spellings.contains(&expected), "missing {expected:?} in {spellings:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn spliced_literals_keep_physical_diagnostic_locations() {
+        let dir = directory();
+        let root = dir.join("locations.c");
+        std::fs::write(&root, concat!(
+            "int before;\n",
+            "const char *s = \"x\\\ny\";\n",
+            "int after;\n",
+        )).unwrap();
+        let tokens = start(&root, &[OsString::from("-E"), OsString::from("-nostdinc")])
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        let line_of = |name: &str| tokens.iter()
+            .find(|t| t.spelling.as_ref() == name).map(|t| t.line);
+        // Locations stay physical: the spliced literal occupies lines 2-3,
+        // so the following declaration is reported on line 4, matching GCC.
+        assert_eq!(line_of("before"), Some(1));
+        assert_eq!(line_of("\"xy\""), Some(2));
+        assert_eq!(line_of("after"), Some(4));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
