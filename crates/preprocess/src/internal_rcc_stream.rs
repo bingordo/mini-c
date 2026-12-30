@@ -150,18 +150,11 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
     let opts = options_from_args(&cpp_args)?;
     let (mut session, captured) = Session::for_test();
     session.opts = opts;
-    // SourceMap still owns the root text; do not impose an artificial byte cap.
-    let root_bytes = std::fs::read(path)
-        .map_err(|e| format!("cannot read C source {}: {e}", path.display()))?;
-    // GCC-compatible input charset: valid UTF-8 passes through unchanged and
-    // any other byte is preserved as a private-use escape character, so
-    // legacy-encoded bytes in comments and literals keep their exact bytes
-    // instead of rejecting the file (mini-c-syntax source_charset). Bytes in
-    // token position are still diagnosed by the lexer as stray characters.
-    let source = mini_c_syntax::source_charset::decode_source_bytes(&root_bytes);
+    // The source map retains the decoded root, not the raw read buffer.
+    let source = super::read_root_source(path)?;
     let root = session.source_map.write()
         .map_err(|_| "internal source map lock poisoned")?
-        .add_file(path.to_path_buf(), Arc::from(source));
+        .add_file(path.to_path_buf(), source);
 
     let mut pp = rcc_preprocess::Preprocessor::new(&mut session);
     if restricted { pp.restrict_preview_directives(); }
@@ -234,7 +227,12 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
             // the logical spelling recovered from a span must drop any
             // splice bytes it covers (#10650). SourceSite keeps the
             // physical start/end so diagnostics still map to the origin.
-            let spelling = rcc_lexer::strip_line_splices(raw);
+            // Avoid allocating an intermediate String for ordinary tokens.
+            let spelling: Arc<str> = if !raw.contains('\\') && !raw.contains("??") {
+                Arc::from(raw)
+            } else {
+                Arc::from(rcc_lexer::strip_line_splices(raw))
+            };
             let logical_file = context.line_overrides.effective_file(
                 &map, token.span.file, token.span.lo,
             );
@@ -251,7 +249,7 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
                 start, end,
             };
             buffered.push(OwnedPpToken {
-                spelling: Arc::from(spelling.into_boxed_str()), file, line, column, site, expansion,
+                spelling, file, line, column, site, expansion,
             });
             if buffered.len() == TOKENS_PER_BATCH &&
                 sender.send(Message::Tokens(std::mem::take(&mut buffered))).is_err()
