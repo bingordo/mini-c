@@ -1,0 +1,261 @@
+{
+  "e_12_8.t": {
+    "diagnostic": "integer literal `123456789012345678901` overflows uintmax_t",
+    "status": "matching-rejection"
+  },
+  "e_14.t": {
+    "diagnostic": "expected integer constant in #if expression",
+    "status": "matching-rejection"
+  },
+  "e_14_7.t": {
+    "diagnostic": "unexpected trailing token in #if expression",
+    "status": "matching-rejection"
+  },
+  "e_14_9.t": {
+    "diagnostic": "division by zero in #if expression",
+    "status": "matching-rejection"
+  },
+  "e_15_3.t": {
+    "diagnostic": "expected identifier after `#ifdef`",
+    "status": "matching-rejection"
+  },
+  "e_16.t": {
+    "diagnostic": "unexpected tokens after conditional directive",
+    "status": "matching-rejection"
+  },
+  "e_17.t": {
+    "diagnostic": "unmatched `#endif`",
+    "status": "matching-rejection"
+  },
+  "e_18_4.t": {
+    "diagnostic": "invalid #define directive",
+    "status": "matching-rejection"
+  },
+  "e_19_3.t": {
+    "diagnostic": "macro `OBJ_LIKE` redefined with a different body",
+    "status": "matching-rejection"
+  },
+  "e_23_3.t": {
+    "diagnostic": "`##` cannot begin or end a macro replacement list",
+    "status": "matching-rejection"
+  },
+  "e_24_6.t": {
+    "diagnostic": "`#` must be followed by a macro parameter",
+    "status": "matching-rejection"
+  },
+  "e_25_6.t": {
+    "diagnostic": "unterminated macro invocation",
+    "status": "matching-rejection"
+  },
+  "e_27_7.t": {
+    "diagnostic": "macro invocation has 3 argument slots; expected 2",
+    "status": "matching-rejection"
+  },
+  "e_29_3.t": {
+    "diagnostic": "invalid #undef directive",
+    "status": "matching-rejection"
+  },
+  "e_31.t": {
+    "diagnostic": "macro invocation has 3 argument slots; expected 2",
+    "status": "matching-rejection"
+  },
+  "e_31_3.t": {
+    "diagnostic": "unterminated macro invocation",
+    "status": "matching-rejection"
+  },
+  "e_32_5.t": {
+    "diagnostic": "numeric escape exceeds unsigned char range",
+    "status": "matching-rejection"
+  },
+  "e_33_2.t": {
+    "diagnostic": "hex character escape out of range",
+    "status": "matching-rejection"
+  },
+  "e_4_3.t": {
+    "diagnostic": "empty character constant",
+    "status": "matching-rejection"
+  },
+  "e_7_4.t": {
+    "diagnostic": "malformed #line directive",
+    "status": "matching-rejection"
+  },
+  "e_pragma.t": {
+    "diagnostic": "malformed _Pragma operator",
+    "status": "matching-rejection"
+  },
+  "e_std.t": {
+    "diagnostic": "empty character constant",
+    "status": "matching-rejection"
+  },
+  "e_std99.t": {
+    "diagnostic": "malformed _Pragma operator",
+    "status": "matching-rejection"
+  },
+  "e_ucn.t": {
+    "diagnostic": "invalid universal character name in identifier",
+    "status": "matching-rejection"
+  },
+  "e_vargs.t": {
+    "diagnostic": "reserved __VA_ARGS__ macro name",
+    "status": "matching-rejection"
+  },
+  "i_32_3.t": {
+    "status": "matching-tokens"
+  },
+  "i_35.t": {
+    "status": "matching-tokens"
+  },
+  "n_1.t": {
+    "status": "matching-tokens"
+  },
+  "n_10.t": {
+    "status": "matching-tokens"
+  },
+  "n_11.t": {
+    "status": "matching-tokens"
+  },
+  "n_12.t": {
+    "status": "matching-tokens"
+  },
+  "n_13.t": {
+    "status": "matching-tokens"
+  },
+  "n_13_13.t": {
+    "status": "matching-tokens"
+  },
+  "n_13_5.t": {
+    "status": "matching-tokens"
+  },
+  "n_13_7.t": {
+    "status": "matching-tokens"
+  },
+  "n_13_8.t": {
+    "status": "matching-tokens"
+  },
+  "n_15.t": {
+    "status": "matching-tokens"
+  },
+  "n_18.t": {
+    "status": "matching-tokens"
+  },
+  "n_19.t": {
+    "status": "matching-tokens"
+  },
+  "n_2.t": {
+    "status": "matching-tokens"
+  },
+  "n_21.t": {
+    "status": "matching-tokens"
+  },
+  "n_22.t": {
+    "status": "matching-tokens"
+  },
+  "n_23.t": {
+    "status": "matching-tokens"
+  },
+  "n_24.t": {
+    "status": "matching-tokens"
+  },
+  "n_25.t": {
+    "status": "matching-tokens"
+  },
+  "n_26.t": {
+    "status": "matching-tokens"
+  },
+  "n_27.t": {
+    "status": "matching-tokens"
+  },
+  "n_28.t": {
+    "status": "matching-tokens"
+  },
+  "n_29.t": {
+    "status": "matching-tokens"
+  },
+  "n_3.t": {
+    "status": "matching-tokens"
+  },
+  "n_30.t": {
+    "status": "matching-tokens"
+  },
+  "n_32.t": {
+    "status": "matching-tokens"
+  },
+  "n_37.t": {
+    "status": "matching-tokens"
+  },
+  "n_3_4.t": {
+    "diagnostic": "#error: Message of first physical line.",
+    "status": "matching-rejection"
+  },
+  "n_4.t": {
+    "status": "matching-tokens"
+  },
+  "n_5.t": {
+    "status": "matching-tokens"
+  },
+  "n_7.t": {
+    "status": "matching-tokens"
+  },
+  "n_8.t": {
+    "diagnostic": "#error: MACRO is not a positive number.",
+    "status": "matching-rejection"
+  },
+  "n_8_2.t": {
+    "diagnostic": "#error directive encountered",
+    "status": "matching-rejection"
+  },
+  "n_9.t": {
+    "status": "matching-tokens"
+  },
+  "n_dslcom.t": {
+    "status": "matching-tokens"
+  },
+  "n_line.t": {
+    "status": "matching-tokens"
+  },
+  "n_nularg.t": {
+    "status": "matching-tokens"
+  },
+  "n_ppnum.t": {
+    "status": "matching-tokens"
+  },
+  "n_pragma.t": {
+    "status": "matching-tokens"
+  },
+  "n_stdmac.t": {
+    "status": "matching-tokens"
+  },
+  "n_tlim_2.t": {
+    "status": "matching-tokens"
+  },
+  "n_tlim_3.t": {
+    "status": "matching-tokens"
+  },
+  "n_tlim_4.t": {
+    "status": "matching-tokens"
+  },
+  "n_tlim_5.t": {
+    "status": "matching-tokens"
+  },
+  "n_tlim_6.t": {
+    "status": "matching-tokens"
+  },
+  "n_tlim_7.t": {
+    "status": "matching-tokens"
+  },
+  "n_tlim_8.t": {
+    "status": "matching-tokens"
+  },
+  "n_tlim_9.t": {
+    "status": "matching-tokens"
+  },
+  "n_tlimit.t": {
+    "status": "matching-tokens"
+  },
+  "n_ucn2.t": {
+    "status": "matching-tokens"
+  },
+  "n_vargs.t": {
+    "status": "matching-tokens"
+  }
+}
