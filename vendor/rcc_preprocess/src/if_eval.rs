@@ -806,7 +806,10 @@ fn shift_count(b: Val, span: Span, eval: bool) -> Result<u32, Diagnostic> {
 
 fn shl(a: Val, b: Val, span: Span, eval: bool) -> Result<Val, Diagnostic> {
     let shift = shift_count(b, span, eval)?;
-    if eval && a.signed && a.bits > (i64::MAX as u64 >> shift) {
+    // GCC and Clang support two's-complement shifts of a negative left
+    // operand in #if (the MCPP conversion fixture depends on this extension).
+    // Diagnose nonnegative signed results outside the representable range.
+    if eval && a.signed && (a.bits as i64) >= 0 && a.bits > (i64::MAX as u64 >> shift) {
         return Err(signed_overflow(span));
     }
     let bits = a.bits.wrapping_shl(shift);
@@ -1334,7 +1337,6 @@ mod tests {
             "(-9223372036854775807 - 1) / -1",
             "(-9223372036854775807 - 1) % -1",
             "1 << 63",
-            "-1 << 1",
             "1U << 64",
             "1 >> -1",
         ];
@@ -1358,6 +1360,7 @@ mod tests {
             "1U << 63 == 9223372036854775808U",
             "(-9223372036854775807 - 1) == -9223372036854775807 - 1",
             "(-2 >> 1) == -1",
+            "(-1 << 3U) == -8",
             "1 + 9223372036854775807U == 9223372036854775808U",
         ] {
             let (mut sess, cond, macros, _cap) = seed_if(&format!("#if {expr}\n"));
