@@ -80,7 +80,8 @@ jobs:
           cargo build -p mini-c-preprocess --features internal-rcc --example mcpp_probe
           python3 tools/mcpp_baseline.py \
             --suite target/mcpp-source/mcpp-2.7.2/test-t \
-            --probe target/debug/examples/mcpp_probe --output target/mcpp-report
+            --probe target/debug/examples/mcpp_probe --output target/mcpp-report \
+            --expect tools/mcpp_expected.json
       - name: Upload MCPP differential inventory and diagnostics
         if: always()
         uses: actions/upload-artifact@v4
