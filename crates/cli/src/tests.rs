@@ -31,6 +31,51 @@
 
     #[cfg(feature = "internal-cpp")]
     #[test]
+    fn streaming_prunes_origins_without_losing_deferred_inline_diagnostics() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-direct-prune-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("main.c");
+        let batch = preprocess::Config {
+            executable: "internal".into(), args: vec!["-E".into(), "-nostdinc".into()],
+        };
+        let stream = preprocess::Config {
+            executable: "internal-stream".into(), args: batch.args.clone(),
+        };
+        // Both deferred forms point into an earlier external item; the
+        // first also needs the macro invocation and definition excerpts.
+        for (prefix, message) in [
+            ("#line 88 \"logical.h\"\n#define DECL inline int\nDECL missing(void);\n",
+             "requires a definition"),
+            ("#line 22 \"body.c\"\n#define LOCAL static int storage\ninline int f(void) { LOCAL; return storage; }\n",
+             "inline-only definition cannot define modifiable static object"),
+        ] {
+            let mut text = prefix.to_owned();
+            for n in 0..200 {
+                text.push_str(&format!("int g{n}(void) {{ return {n}; }}\n"));
+            }
+            std::fs::write(&root, text).unwrap();
+            let expected = check(root.to_str().unwrap(), Some(&batch)).unwrap_err();
+            let actual = check(root.to_str().unwrap(), Some(&stream)).unwrap_err();
+            assert!(expected.contains(message), "{expected}");
+            assert_eq!(actual, expected);
+            // The complete earlier line and macro notes must still exist.
+            assert!(actual.contains("in expansion of macro"), "{actual}");
+        }
+        // A comma group's common prefix and parser lookahead must not be
+        // pruned before its final declarator has been checked.
+        std::fs::write(&root, "int a, b, c = ;\n").unwrap();
+        assert_eq!(check(root.to_str().unwrap(), Some(&batch)).unwrap_err(),
+                   check(root.to_str().unwrap(), Some(&stream)).unwrap_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "internal-cpp")]
+    #[test]
     fn opt_in_bounded_cpp_pipe_reports_late_error_and_logical_file() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let dir = std::env::temp_dir().join(format!(

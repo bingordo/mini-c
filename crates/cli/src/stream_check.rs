@@ -4,10 +4,11 @@
 //! worker produces tokens with Arc-backed spellings; the parser asks for only
 //! the next token, keeping typedef classification in the syntax frontend.
 //!
-//! This is still experimental. SourceMap loads each input/header fully and
-//! macro-bearing stretches are buffered by the existing Prosser expander.
+//! SourceMap still loads each input/header fully. The fail-fast checker
+//! discards consumed token origins at external-item boundaries, retaining
+//! lookahead and any deferred inline diagnostics.
 use mini_c_preprocess::{self as preprocess, internal_rcc::{stream, CppTokens}};
-use mini_c_sema::{Checker, Target};
+use mini_c_sema::{CheckedItem, Checker, Target};
 use mini_c_syntax::{
     diag::Diagnostic,
     parser::Parser,
@@ -53,7 +54,20 @@ pub(super) fn check(
             item.map(|item| checker.check_item(item)).transpose()
         });
         match checked {
-            Ok(Some(_)) => {}
+            Ok(Some(item)) => {
+                let name = match &item {
+                    CheckedItem::Declaration(decl) => Some(decl.name.as_str()),
+                    CheckedItem::Function(func) => Some(func.name.as_str()),
+                    _ => None,
+                };
+                let mut origins = origins.borrow_mut();
+                if let Some(name) = name {
+                    for span in checker.deferred_inline_diagnostic_spans(name).into_iter().flatten() {
+                        origins.pin_offset(span.lo);
+                    }
+                }
+                origins.discard_before(parser.origin_retention_start());
+            }
             Ok(None) => return checker.finish_translation_unit().map_err(|error| {
                 render(&origins.borrow(), path, &error, "error")
             }),

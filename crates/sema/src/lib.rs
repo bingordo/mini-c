@@ -630,6 +630,15 @@ impl Checker {
         }
     }
 
+    /// Previously consumed spans that may be used by the final inline
+    /// constraints of this global. A streaming diagnostic consumer retains
+    /// these before dropping the active item's origin records.
+    pub fn deferred_inline_diagnostic_spans(&self, name: &str) -> [Option<Span>; 2] {
+        let Some(inline) = self.globals.get(name)
+            .and_then(|symbol| symbol.inline_declaration.as_deref()) else { return [None; 2]; };
+        [Some(inline.span), inline.body_violation.as_ref().map(|error| error.span)]
+    }
+
     /// Complete constraints whose meaning depends on later file declarations.
     /// No checked function ASTs need to survive semantic checking.
     pub fn finish_translation_unit(&self) -> Result<(), Diagnostic> {
