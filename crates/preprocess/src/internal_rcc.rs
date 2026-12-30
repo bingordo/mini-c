@@ -319,26 +319,27 @@ fn format_pack_event(event: &PackPragmaEvent) -> String {
     }
 }
 
+// The source map takes ownership of the decoded Arc. Scope the disk byte
+// buffer here so it is freed *before* line indexing/expansion, rather
+// than retaining a second whole-root allocation throughout compilation.
+fn read_root_source(path: &Path) -> Result<Arc<str>, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("cannot read C source {}: {e}", path.display()))?;
+    // Valid UTF-8 borrows the original bytes; legacy bytes are mapped to
+    // private-use escape characters for reversible literal handling.
+    Ok(Arc::from(mini_c_syntax::source_charset::decode_source_bytes(&bytes)))
+}
+
 fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy: bool)
     -> Result<(String, TokenOrigins, SourceWarningPolicy), String>
 {
     let opts = options_from_args(args)?;
     let (mut session, captured) = Session::for_test();
     session.opts = opts;
-    // Source size is not a language restriction. Read the complete root;
-    // the preprocessor's lexical/token work limits still bound pathological
-    // macro expansion.
-    let root_bytes = std::fs::read(path)
-        .map_err(|e| format!("cannot read C source {}: {e}", path.display()))?;
-    // GCC-compatible input charset: valid UTF-8 passes through unchanged and
-    // any other byte is preserved as a private-use escape character, so
-    // legacy-encoded bytes in comments and literals keep their exact bytes
-    // instead of rejecting the file (mini-c-syntax source_charset). Bytes in
-    // token position are still diagnosed by the lexer as stray characters.
-    let source = mini_c_syntax::source_charset::decode_source_bytes(&root_bytes);
+    let source = read_root_source(path)?;
     let root = session.source_map.write()
         .map_err(|_| "internal source map lock poisoned")?
-        .add_file(path.to_path_buf(), Arc::from(source));
+        .add_file(path.to_path_buf(), source);
     let mut preprocessor = rcc_preprocess::Preprocessor::new(&mut session);
     if track { preprocessor.enable_expansion_traces(); }
     if track_policy { preprocessor.enable_diagnostic_events(); }
