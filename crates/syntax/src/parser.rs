@@ -439,6 +439,22 @@ impl<'a> Parser<'a> {
         errors
     }
 
+    /// Earliest virtual input offset whose origin a future item may use.
+    /// Call after a successful external-item delivery, once the consumer
+    /// has retained any diagnostics or other spans from the delivered item.
+    /// The common prefix of a comma-separated declaration and both tokens
+    /// of nonconsuming lookahead must remain available.
+    pub fn origin_retention_start(&self) -> usize {
+        let mut offset = self.last_seen_end;
+        for token in self.lookahead.iter().chain(self.second_lookahead.iter().flatten()) {
+            offset = offset.min(token.span.lo);
+        }
+        if let Some((_, start, ..)) = &self.pending_file_group {
+            offset = offset.min(*start);
+        }
+        offset
+    }
+
     fn peek(&mut self) -> Result<Option<ParserToken<'a>>, Diagnostic> {
         if self.lookahead.is_none() {
             self.lookahead = self.scanner.next_parser_token(Some(&self.scopes))?;

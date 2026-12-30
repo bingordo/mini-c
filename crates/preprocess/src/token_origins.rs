@@ -1,5 +1,5 @@
 //! Side table mapping expanded byte offsets to physical token spellings.
-use std::sync::Arc;
+use std::{collections::{BTreeMap, VecDeque}, sync::Arc};
 
 /// An invocation frame with source buffers independent of the CPP session.
 #[derive(Debug, Clone)]
@@ -23,6 +23,46 @@ impl SourceSite {
     pub fn excerpt(&self) -> Option<(&str, usize, usize)> {
         excerpt_at(&self.source, self.start, self.end)
     }
+}
+
+// Preserve every physical line crossed by a token, plus the surrounding
+// diagnostic line. The returned offsets are relative to the detached text.
+fn snapshot_source(source: &str, lo: usize, hi: usize) -> Option<(Arc<str>, usize, usize)> {
+    if hi < lo { return None; }
+    let base = source.get(..lo)?.rfind('\n').map_or(0, |i| i + 1);
+    let tail = source.get(hi..)?;
+    let end = hi + tail.find('\n').unwrap_or(tail.len());
+    Some((Arc::from(source.get(base..end)?), lo - base, hi - base))
+}
+
+impl SourceSite {
+    fn detach(&mut self) {
+        if let Some((source, start, end)) = snapshot_source(&self.source, self.start, self.end) {
+            self.source = source;
+            self.start = start;
+            self.end = end;
+        }
+    }
+}
+
+// A retained diagnostic may have a deep expansion stack. Snapshot it
+// iteratively so retaining a diagnostic does not require recursive walking.
+fn detach_expansion(origin: &Arc<MacroOrigin>) -> Arc<MacroOrigin> {
+    let mut frames = Vec::new();
+    let mut frame = Some(origin.as_ref());
+    while let Some(current) = frame {
+        frames.push(current);
+        frame = current.parent.as_deref();
+    }
+    let mut parent = None;
+    for current in frames.into_iter().rev() {
+        let mut detached = current.clone();
+        detached.invocation.detach();
+        if let Some(site) = detached.definition.as_mut() { site.detach(); }
+        detached.parent = parent;
+        parent = Some(Arc::new(detached));
+    }
+    parent.expect("nonempty macro expansion")
 }
 
 fn excerpt_at(source: &str, lo: usize, hi: usize) -> Option<(&str, usize, usize)> {
@@ -58,18 +98,57 @@ impl TokenOrigin {
     }
 }
 
+/// Origins for active parser input plus explicitly retained old diagnostics.
+/// The non-streaming consumer may continue to use this as an append-only map.
 #[derive(Debug, Default)]
-pub struct TokenOrigins(Vec<TokenOrigin>);
+pub struct TokenOrigins {
+    active: VecDeque<TokenOrigin>,
+    retained: BTreeMap<usize, TokenOrigin>,
+}
 
 impl TokenOrigins {
     pub fn push(&mut self, origin: TokenOrigin) {
-        self.0.push(origin);
+        self.active.push_back(origin);
     }
 
     pub fn lookup(&self, offset: usize) -> Option<&TokenOrigin> {
-        let index = self.0.partition_point(|o| o.output_start <= offset).checked_sub(1)?;
-        let origin = &self.0[index];
-        (offset < origin.output_end).then_some(origin)
+        let active = self.active.partition_point(|o| o.output_start <= offset)
+            .checked_sub(1).and_then(|index| self.active.get(index))
+            .filter(|origin| offset < origin.output_end);
+        active.or_else(|| self.retained.range(..=offset).next_back()
+            .map(|(_, origin)| origin).filter(|origin| offset < origin.output_end))
+    }
+
+    /// Retain the origin covering an outstanding diagnostic's starting
+    /// offset. Store only its physical excerpt and expansion excerpts, not
+    /// references which would keep an entire earlier source buffer alive.
+    pub fn pin_offset(&mut self, offset: usize) {
+        let Some(origin) = self.lookup(offset) else { return; };
+        if self.retained.contains_key(&origin.output_start) { return; }
+        let mut retained = origin.clone();
+        if let Some((source, lo, hi)) = snapshot_source(
+            &retained.source, retained.source_start, retained.source_end,
+        ) {
+            retained.source = source;
+            retained.source_start = lo;
+            retained.source_end = hi;
+        }
+        retained.expansion = retained.expansion.as_ref().map(detach_expansion);
+        self.retained.insert(retained.output_start, retained);
+    }
+
+    /// Release consumed origins at a successful external-item boundary.
+    /// Origins spanning the boundary (including unconsumed lookahead) stay
+    /// active. The caller must pin any outstanding old diagnostics first.
+    pub fn discard_before(&mut self, offset: usize) {
+        // Span::default() is used by diagnostics without a specific location.
+        // Preserve the existing first-token fallback without retaining its file.
+        if self.active.front().is_some_and(|origin| origin.output_start == 0) {
+            self.pin_offset(0);
+        }
+        while self.active.front().is_some_and(|origin| origin.output_end <= offset) {
+            self.active.pop_front();
+        }
     }
 }
 
@@ -89,4 +168,58 @@ mod tests {
         assert_eq!(origin.column, 2);
         assert!(origins.lookup(103).is_none());
     }
+    #[test]
+    fn discards_consumed_origins_but_keeps_pinned_excerpts_and_lookahead() {
+        let source: Arc<str> = Arc::from("first\nold token\nnext\n");
+        let weak = Arc::downgrade(&source);
+        let site = SourceSite {
+            file: "physical.h".into(), line: 2, source: source.clone(), start: 6, end: 9,
+        };
+        let expansion = Arc::new(MacroOrigin {
+            name: "M".into(), invocation: site.clone(), definition: Some(site), parent: None,
+        });
+        let mut origins = TokenOrigins::default();
+        for (output_start, source_start, length) in [(0, 0, 5), (10, 6, 3), (14, 10, 5), (20, 16, 4)] {
+            origins.push(TokenOrigin {
+                output_start, output_end: output_start + length, source: source.clone(),
+                source_start, source_end: source_start + length, file: "logical.c".into(),
+                line: 2, column: 1,
+                expansion: (output_start == 10).then(|| expansion.clone()),
+            });
+        }
+        origins.pin_offset(11);
+        origins.discard_before(20);
+        assert!(origins.lookup(14).is_none());
+        assert!(origins.lookup(20).is_some());
+        assert_eq!(origins.lookup(11).unwrap().excerpt(11, 13), Some(("old token", 2, 4)));
+        assert_eq!(origins.lookup(11).unwrap().expansion.as_ref().unwrap()
+            .invocation.excerpt(), Some(("old token", 1, 4)));
+        assert!(origins.lookup(0).is_some());
+        assert_eq!(origins.active.len(), 1);
+        assert_eq!(origins.retained.len(), 2);
+        origins.discard_before(24);
+        drop(expansion);
+        drop(source);
+        assert!(weak.upgrade().is_none(), "pinned excerpts must not retain whole files");
+        assert_eq!(origins.lookup(10).unwrap().excerpt(10, 13), Some(("old token", 1, 4)));
+    }
+
+    #[test]
+    fn pinned_spliced_token_preserves_physical_line_selection() {
+        let mut origins = TokenOrigins::default();
+        origins.push(TokenOrigin {
+            output_start: 20, output_end: 28, source: "prefix\nab\\\ncd ef\ntail".into(),
+            source_start: 7, source_end: 13, file: "root.c".into(),
+            line: 2, column: 1, expansion: None,
+        });
+        let before = origins.lookup(24).unwrap().excerpt(24, 26)
+            .map(|(line, lo, hi)| (line.to_owned(), lo, hi));
+        origins.pin_offset(24);
+        origins.discard_before(28);
+        let after = origins.lookup(24).unwrap().excerpt(24, 26)
+            .map(|(line, lo, hi)| (line.to_owned(), lo, hi));
+        assert_eq!(after, before);
+        assert!(after.is_some());
+    }
+
 }
