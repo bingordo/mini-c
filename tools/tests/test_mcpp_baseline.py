@@ -27,6 +27,18 @@ class MCppBaselineTests(unittest.TestCase):
         self.assertEqual(classify("positive", [0, 0, 0], [b"a", b"a", None], []),
                          "normalization-failure")
 
+    def test_gcc_utf8_profile(self):
+        for statuses, tokens, expected in [
+            ([0, 1, 0], [b"a", None, b"a"], "matching-gcc-utf8-profile"),
+            ([0, 0, 0], [b"a", b"b", b"a"], "matching-gcc-utf8-profile"),
+            ([0, 1, 0], [b"a", None, b"b"], "token-mismatch"),
+            ([0, 1, 1], [b"a", None, None], "internal-rejection"),
+            ([1, 1, 0], [None, None, b"a"], "reference-inconclusive"),
+            ([0, 2, 0], [b"a", None, b"a"], "execution-failure"),
+            ([0, 0, 0], [b"a", None, b"a"], "normalization-failure"),
+        ]:
+            self.assertEqual(classify("positive", statuses, tokens, [], True), expected)
+
     def test_pp_tokens(self):
         self.assertEqual(normalize(rb'12E+EXP .2e-EXP 12p+A \ ^ ?? %:%:'),
                          ["12E+EXP", ".2e-EXP", "12p+A", "\\", "^", "?", "?", "##"])

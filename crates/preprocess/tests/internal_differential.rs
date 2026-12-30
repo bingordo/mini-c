@@ -773,3 +773,44 @@ int ifdef_ok;
 int done;
 "#, &[]);
 }
+
+#[test]
+fn c99_raw_utf8_and_ucn_macro_identity() {
+    compare(r#"
+#define café 13
+#define macro\u5b57 29
+#define F(é) \u00e9
+int values[] = { caf\u00e9, macro字, F(41) };
+#if !defined(caf\u00e9) || !defined(macro字)
+#error inconsistent UTF-8 and UCN identity
+#endif
+#undef macro字
+#ifdef macro\u5b57
+#error undef identity mismatch
+#endif
+"#, &[]);
+}
+
+#[test]
+fn c99_annex_d_rejects_invalid_identifier_ucns() {
+    let dir = std::env::temp_dir().join(format!(
+        "mini-c-annex-d-{}-{}",
+        std::process::id(), NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bad.c");
+    for source in [
+        r"#define \u0660 1",
+        r"#define x\u2603 1",
+        r"#define x\U0001f600 1",
+    ] {
+        std::fs::write(&path, format!("{source}\n")).unwrap();
+        let result = file(&path, &Config {
+            executable: OsString::from("internal"),
+            args: vec![OsString::from("-E")],
+        });
+        let error = result.expect_err("internal preprocessor accepted invalid Annex D UCN");
+        assert!(format!("{error:?}").contains("invalid universal character name"), "{source}: {error:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -259,6 +259,9 @@
   "n_tlimit.t": {
     "status": "matching-tokens"
   },
+  "n_ucn1.t": {
+    "status": "matching-gcc-utf8-profile"
+  },
   "n_ucn2.t": {
     "status": "matching-tokens"
   },

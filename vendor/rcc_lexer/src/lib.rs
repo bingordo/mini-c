@@ -19,6 +19,7 @@ use rcc_span::{BytePos, FileId, Span};
 mod cursor;
 mod kinds;
 mod line_splice;
+mod ucn;
 pub mod pretty;
 #[cfg(test)]
 mod test_util;
@@ -257,8 +258,8 @@ impl Iterator for Tokenizer<'_> {
                     return Some(self.scan_string_literal(lo, StringEncoding::Utf16));
                 }
 
-                // ── Identifier (ASCII start) ──────────────────────────
-                c if is_ident_start_ascii(c) => {
+                // ── Identifier (ASCII or allowed raw UTF-8 start) ──────────────────────────
+                c if is_ident_start(c) => {
                     self.cursor.bump();
                     self.scan_ident_body();
                     return Some(self.make_token(PpTokenKind::Ident, lo));
@@ -271,7 +272,7 @@ impl Iterator for Tokenizer<'_> {
                 // body loop as usual.
                 '\\' if matches!(self.cursor.second(), Some('u' | 'U')) => {
                     let u = self.scan_ucn();
-                    self.validate_ident_ucn(&u);
+                    self.validate_ident_ucn(&u, true);
                     self.scan_ident_body();
                     return Some(self.make_token(PpTokenKind::Ident, lo));
                 }
@@ -468,7 +469,7 @@ impl Tokenizer<'_> {
                         self.cursor.bump();
                     }
                 }
-                Some(c) if is_ident_continue_ascii(c) => {
+                Some(c) if is_ident_continue(c) => {
                     self.cursor.bump();
                 }
                 // A UCN is a valid identifier-nondigit continuation.
@@ -727,12 +728,12 @@ impl Tokenizer<'_> {
     fn scan_ident_body(&mut self) {
         loop {
             match self.cursor.first() {
-                Some(c) if is_ident_continue_ascii(c) => {
+                Some(c) if is_ident_continue(c) => {
                     self.cursor.bump();
                 }
                 Some('\\') if matches!(self.cursor.second(), Some('u' | 'U')) => {
                     let u = self.scan_ucn();
-                    self.validate_ident_ucn(&u);
+                    self.validate_ident_ucn(&u, false);
                 }
                 _ => break,
             }
@@ -776,10 +777,10 @@ impl Tokenizer<'_> {
     /// Emit E0005 if a scanned UCN is ill-formed (wrong digit count)
     /// or if its code point is disallowed for the identifier position
     /// by C99 §6.4.3 (constraint list) and §6.4.2.1 (Annex D).
-    fn validate_ident_ucn(&mut self, u: &ScannedUcn) {
+    fn validate_ident_ucn(&mut self, u: &ScannedUcn, initial: bool) {
         match u.code {
             None => self.emit_ucn_error(u, "malformed universal character name"),
-            Some(cp) if !is_allowed_ucn_in_ident(cp) => {
+            Some(cp) if !ucn::allowed(cp, initial) => {
                 self.emit_ucn_error(u, "universal character name not allowed in identifier")
             }
             Some(_) => {}
@@ -1044,36 +1045,37 @@ fn is_punct_start(c: char) -> bool {
     )
 }
 
-/// ASCII identifier starts, including the GNU C dollar extension.
-/// UCN starts are handled by the caller.
-fn is_ident_start_ascii(c: char) -> bool {
+/// ASCII identifier starts (including GNU dollar), and raw UTF-8 for
+/// the same Annex D characters accepted in universal-character-name form.
+/// Legacy source bytes escaped into the private-use range remain excluded.
+fn is_ident_start(c: char) -> bool {
     matches!(c, '_' | '$') || c.is_ascii_alphabetic()
+        || (!c.is_ascii() && ucn::allowed(c as u32, true))
 }
 
-/// ASCII identifier continuations, including the GNU C dollar extension.
-/// UCN continuations are handled by the caller.
-fn is_ident_continue_ascii(c: char) -> bool {
+/// The initial-vs-continuation digit rule also applies to raw UTF-8.
+fn is_ident_continue(c: char) -> bool {
     matches!(c, '_' | '$') || c.is_ascii_alphanumeric()
+        || (!c.is_ascii() && ucn::allowed(c as u32, false))
 }
 
-/// Whether a UCN-decoded Unicode code point is permitted inside a C99
-/// identifier.
-///
-/// This is the intersection of two rules:
-/// - C99 §6.4.3 constraint list: no surrogates (D800..=DFFF), and no
-///   short identifier < 0x00A0 except the three exceptions 0x0024
-///   (`$`), 0x0040 (`@`), 0x0060 (`` ` ``).
-/// - C99 §6.4.2.1 identifier rule: each UCN in an identifier must
-///   designate a character in one of the Annex D ranges — which
-///   *excludes* the three §6.4.3 exceptions.
-///
-/// For the purposes of the lexer we approximate Annex D by the
-/// conservative rule "code point ≥ 0x00A0 and not a surrogate and
-/// within Unicode scalar range". This correctly rejects `\u0024` /
-/// `\u0040` / `\u0060` in identifier position, as well as all control
-/// characters below U+00A0, while accepting the letter-like ranges
-/// used in practice. A tighter Annex-D whitelist is deferred to a
-/// future identifier-body hardening task.
-fn is_allowed_ucn_in_ident(cp: u32) -> bool {
-    (0x00A0..=0x10_FFFF).contains(&cp) && !(0xD800..=0xDFFF).contains(&cp)
+#[cfg(test)]
+mod annex_d_tests {
+    use super::*;
+
+    #[test]
+    fn validates_c99_initial_and_continuation_ucns() {
+        for spelling in [r"\u00e9", r"\u5b57", r"x\u0660", r"\U00005b57", "café", "x٠"] {
+            let mut tokens = Tokenizer::new(FileId(0), spelling);
+            let token = tokens.next().unwrap();
+            assert_eq!(token.kind, PpTokenKind::Ident, "{spelling}");
+            assert_eq!(token.span.hi.0 as usize, spelling.len());
+            assert_eq!(tokens.first_invalid_ucn(), None, "{spelling}");
+        }
+        for spelling in [r"\u0660", r"x\u00a0", r"x\u2603", r"\U0001f600", r"x\uD800"] {
+            let mut tokens = Tokenizer::new(FileId(0), spelling);
+            assert_eq!(tokens.next().unwrap().kind, PpTokenKind::Ident);
+            assert!(tokens.first_invalid_ucn().is_some(), "{spelling}");
+        }
+    }
 }

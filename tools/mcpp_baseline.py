@@ -24,6 +24,10 @@ IMPLEMENTATION_PRAGMAS = {
     "n_std99.t": ("vfunction", "ivdep", "duplicate"),
 }
 
+# This fixture exercises implementation-defined narrow-character UTF-8
+# conversions; GCC is the implementation profile, not a second ISO oracle.
+GCC_UTF8_CASES = {"n_ucn1.t"}
+
 CPP_ONLY = {"n_bool", "n_cnvucn", "n_cplus", "e_operat", "u_cplus"}
 
 
@@ -53,10 +57,20 @@ def run(command, outdir, name, timeout, data=None):
     return status, stdout, stderr
 
 
-def classify(kind, statuses, tokens, diagnostics):
+def classify(kind, statuses, tokens, diagnostics, gcc_utf8_profile=False):
     gcc, clang, mini = statuses
     if any(not isinstance(s, int) or s < 0 for s in statuses):
         return "execution-failure"
+    if gcc_utf8_profile:
+        if kind != "positive" or any(s not in (0, 1) for s in statuses):
+            return "execution-failure"
+        if gcc != 0:
+            return "reference-inconclusive"
+        if mini != 0:
+            return "internal-rejection"
+        if tokens[0] is None or tokens[2] is None or (clang == 0 and tokens[1] is None):
+            return "normalization-failure"
+        return "matching-gcc-utf8-profile" if tokens[0] == tokens[2] else "token-mismatch"
     if kind == "negative":
         # A matching rejection alone cannot establish diagnostic correctness.
         if gcc != 1 or clang != 1:
@@ -125,6 +139,9 @@ def main():
                "scope": {"n_": "normative-c", "i_": "ascii-dependent",
                          "e_": "diagnostic"}.get(path.name[:2], kind)
                if kind in ("positive", "negative") else kind}
+        gcc_utf8_profile = path.name in GCC_UTF8_CASES
+        if gcc_utf8_profile:
+            row["scope"] = "gcc-utf8-implementation"
         rows.append(row)
         if path.name == "e_14_10.t":
             # Entire test is guarded by __STDC_VERSION__ < 199901L.
@@ -168,7 +185,7 @@ def main():
                     diagnostic_present(stderr, expected[path.name]["diagnostic"]))
             tokens.append(normalized)
         row["exit_status"] = dict(zip(("gcc", "clang", "mini"), statuses))
-        row["status"] = classify(kind, statuses, tokens, diagnostics)
+        row["status"] = classify(kind, statuses, tokens, diagnostics, gcc_utf8_profile)
         row["artifacts"] = str(out.relative_to(args.output))
     counts = dict(collections.Counter(row["status"] for row in rows))
     failures = gate_failures(rows, expected) if args.expect else []
@@ -177,7 +194,7 @@ def main():
     (args.output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(counts, sort_keys=True))
     for row in rows:
-        if row["status"] not in ("excluded", "not-applicable-c99", "matching-tokens", "matching-rejection"):
+        if row["status"] not in ("excluded", "not-applicable-c99", "matching-tokens", "matching-rejection", "matching-gcc-utf8-profile"):
             print(f'{row["scope"]}: {row["case"]}: {row["status"]} {row["exit_status"]}')
     if failures:
         raise SystemExit("MCPP regression gate failed:\n" + "\n".join(failures))
