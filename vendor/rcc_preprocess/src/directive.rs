@@ -11,7 +11,7 @@ use rcc_errors::{codes::E0019, Diagnostic, Label, Level};
 use rcc_lexer::{PpToken, PpTokenKind, Punct};
 use rcc_span::{Interner, SourceMap, Span, Symbol};
 
-use crate::macros::{MacroDef, MacroKind};
+use crate::macros::{identifier_spelling, MacroDef, MacroKind};
 
 /// Whether the token that introduces a `#define NAME<?>…` parameter
 /// list is the function-like `(`. Per C99 §6.10.3p10, a `(` *without*
@@ -301,7 +301,7 @@ fn parse_define(
     if name_tok.kind != PpTokenKind::Ident {
         return Err(malformed_define(name_tok.span));
     }
-    let name_text = rcc_lexer::strip_line_splices(token_text(name_tok, src));
+    let name_text = identifier_spelling(token_text(name_tok, src));
     if name_text == "__VA_ARGS__" {
         return Err(define_constraint(name_tok.span, "reserved __VA_ARGS__ macro name", rcc_errors::codes::E0026));
     }
@@ -356,9 +356,9 @@ fn validate_replacement(
             if let Some((params, variadic, named)) = function {
                 let valid = tokens.get(i + 1).is_some_and(|next| {
                     if next.kind != PpTokenKind::Ident { return false; }
-                    let text = rcc_lexer::strip_line_splices(token_text(next, src));
-                    params.iter().any(|param| interner.get(*param) == text)
-                        || named.is_some_and(|param| interner.get(param) == text)
+                    let text = identifier_spelling(token_text(next, src));
+                    params.iter().any(|param| interner.get(*param) == text.as_ref())
+                        || named.is_some_and(|param| interner.get(param) == text.as_ref())
                         || (variadic && text == "__VA_ARGS__")
                 });
                 if !valid {
@@ -411,7 +411,7 @@ fn parse_function_like_signature(
                 let tok = rest.get(idx).ok_or_else(|| malformed_define_param_list(lparen_span))?;
                 match tok.kind {
                     PpTokenKind::Ident => {
-                        let text = rcc_lexer::strip_line_splices(token_text(tok, src));
+                        let text = identifier_spelling(token_text(tok, src));
                         if text == "__VA_ARGS__" {
                             return Err(define_constraint(tok.span,
                                 "reserved __VA_ARGS__ parameter name", rcc_errors::codes::E0026));
@@ -493,7 +493,7 @@ fn parse_undef(
     if name_tok.kind != PpTokenKind::Ident {
         return Err(malformed_undef(name_tok.span));
     }
-    let name = interner.intern(&rcc_lexer::strip_line_splices(token_text(name_tok, src)));
+    let name = interner.intern(&identifier_spelling(token_text(name_tok, src)));
     Ok(Directive::Undef { span, name })
 }
 

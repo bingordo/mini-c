@@ -743,3 +743,33 @@ fn c99_intmax_width_matches_reference() {
 int ok;
 "#, &[]);
 }
+
+#[test]
+fn c99_ucn_macro_identity_and_wide_character_constants() {
+    compare(r#"
+#define macro\u5B57 9
+#define macro\U00006F22 99
+#define F(arg\u5B57) arg\U00005b57
+#define S(arg\u5B57) #arg\U00005b57
+int values[] = { macro\u5b57, macro\U00005B57, macro\U00006f22, F(12) };
+const char *text = S(123);
+#if !defined(macro\U00005b57) || !defined macro\u6f22
+#error inconsistent macro identity
+#endif
+#if !defi\
+ned(macro\u5b57)
+#error line-spliced defined
+#endif
+#ifdef macro\u5b57
+int ifdef_ok;
+#endif
+#undef macro\U00005b57
+#ifdef macro\u5B57
+#error undef failed
+#endif
+#if L'\u5B57' != 0x5b57 || L'\U00006f22' != 0x6f22
+#error incorrect wide UCN constant
+#endif
+int done;
+"#, &[]);
+}
