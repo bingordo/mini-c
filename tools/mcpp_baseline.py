@@ -141,6 +141,11 @@ def main():
              "-Wno-keyword-macro", str(path)],
             [str(probe), "--preprocess", str(path), "-E"],
         ]
+        if path.name == "e_intmax.t":
+            # Clang diagnoses signed constant-expression overflow as a
+            # warning even with -pedantic-errors; require a rejection for
+            # this intentionally invalid test just as GCC does.
+            commands[1].insert(-1, "-Werror")
         statuses, tokens, diagnostics = [], [], []
         ignored = IMPLEMENTATION_PRAGMAS.get(path.name, ())
         if ignored:

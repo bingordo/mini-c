@@ -79,6 +79,10 @@
     "diagnostic": "malformed #line directive",
     "status": "matching-rejection"
   },
+  "e_intmax.t": {
+    "diagnostic": "integer overflow in preprocessor expression",
+    "status": "matching-rejection"
+  },
   "e_pragma.t": {
     "diagnostic": "malformed _Pragma operator",
     "status": "matching-rejection"
@@ -142,6 +146,9 @@
     "status": "matching-tokens"
   },
   "n_2.t": {
+    "status": "matching-tokens"
+  },
+  "n_20.t": {
     "status": "matching-tokens"
   },
   "n_21.t": {

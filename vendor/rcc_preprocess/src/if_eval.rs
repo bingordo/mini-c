@@ -21,13 +21,9 @@
 //!   requires the target's widest standard integer types, which are
 //!   64 bits on the supported Mini-C targets (including ILP32/LLP64).
 //!
-//! Division or remainder by zero in a *live* branch is E0028. Since
-//! task 04-14 (conditional stack) has not landed yet the "live"
-//! predicate is trivially true — any `#if` expression we parse here
-//! is being evaluated for a branch we must materialise. When 04-14
-//! arrives the Preprocessor::run call site gates this evaluator
-//! behind the live-branch check; the evaluator itself does not need
-//! to know.
+//! Invalid evaluated arithmetic (including signed overflow and division
+//! by zero) is diagnosed. Dead operands of short-circuiting operators
+//! are still parsed for their types and syntax, but are not evaluated.
 
 use std::cell::Cell;
 use std::sync::{Arc, RwLock};
@@ -600,11 +596,13 @@ impl<'a> Parser<'a> {
         let mut lhs = self.parse_additive(eval)?;
         loop {
             if self.eat_punct(Punct::ShlShl) {
+                let op_span = self.prev_span();
                 let rhs = self.parse_additive(eval)?;
-                lhs = shl(lhs, rhs);
+                lhs = shl(lhs, rhs, op_span, eval)?;
             } else if self.eat_punct(Punct::ShrShr) {
+                let op_span = self.prev_span();
                 let rhs = self.parse_additive(eval)?;
-                lhs = shr(lhs, rhs);
+                lhs = shr(lhs, rhs, op_span, eval)?;
             } else {
                 return Ok(lhs);
             }
@@ -615,11 +613,13 @@ impl<'a> Parser<'a> {
         let mut lhs = self.parse_multiplicative(eval)?;
         loop {
             if self.eat_punct(Punct::Plus) {
+                let op_span = self.prev_span();
                 let rhs = self.parse_multiplicative(eval)?;
-                lhs = arith(lhs, rhs, |a, b| a.wrapping_add(b));
+                lhs = arith(lhs, rhs, ArithOp::Add, op_span, eval)?;
             } else if self.eat_punct(Punct::Minus) {
+                let op_span = self.prev_span();
                 let rhs = self.parse_multiplicative(eval)?;
-                lhs = arith(lhs, rhs, |a, b| a.wrapping_sub(b));
+                lhs = arith(lhs, rhs, ArithOp::Sub, op_span, eval)?;
             } else {
                 return Ok(lhs);
             }
@@ -630,8 +630,9 @@ impl<'a> Parser<'a> {
         let mut lhs = self.parse_unary(eval)?;
         loop {
             if self.eat_punct(Punct::Star) {
+                let op_span = self.prev_span();
                 let rhs = self.parse_unary(eval)?;
-                lhs = arith(lhs, rhs, |a, b| a.wrapping_mul(b));
+                lhs = arith(lhs, rhs, ArithOp::Mul, op_span, eval)?;
             } else if self.eat_punct(Punct::Slash) {
                 let op_span = self.prev_span();
                 let rhs = self.parse_unary(eval)?;
@@ -661,11 +662,9 @@ impl<'a> Parser<'a> {
             return self.parse_unary(eval);
         }
         if self.eat_punct(Punct::Minus) {
+            let op_span = self.prev_span();
             let v = self.parse_unary(eval)?;
-            // Two's-complement negation works for both signed and
-            // unsigned 64-bit bit patterns: `0u - v`.
-            let bits = 0u64.wrapping_sub(v.bits);
-            return Ok(Val { bits, signed: v.signed });
+            return arith(Val::signed_from(0), v, ArithOp::Sub, op_span, eval);
         }
         if self.eat_punct(Punct::Bang) {
             let v = self.parse_unary(eval)?;
@@ -716,9 +715,38 @@ fn bitop(a: Val, b: Val, f: impl Fn(u64, u64) -> u64) -> Val {
     Val { bits, signed: Val::promote(a, b) }
 }
 
-fn arith(a: Val, b: Val, f: impl Fn(u64, u64) -> u64) -> Val {
-    let bits = f(a.bits, b.bits);
-    Val { bits, signed: Val::promote(a, b) }
+#[derive(Copy, Clone)]
+enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+}
+
+fn signed_overflow(span: Span) -> Diagnostic {
+    expr_error(span, "integer overflow in preprocessor expression".into())
+}
+
+fn arith(a: Val, b: Val, op: ArithOp, span: Span, eval: bool) -> Result<Val, Diagnostic> {
+    let signed = Val::promote(a, b);
+    let bits = if signed && eval {
+        let a = a.bits as i64;
+        let b = b.bits as i64;
+        let n = match op {
+            ArithOp::Add => a.checked_add(b),
+            ArithOp::Sub => a.checked_sub(b),
+            ArithOp::Mul => a.checked_mul(b),
+        };
+        n.ok_or_else(|| signed_overflow(span))? as u64
+    } else {
+        // Unsigned arithmetic is defined modulo 2^64. For a dead signed
+        // operand only its type matters; wrapping avoids spurious errors.
+        match op {
+            ArithOp::Add => a.bits.wrapping_add(b.bits),
+            ArithOp::Sub => a.bits.wrapping_sub(b.bits),
+            ArithOp::Mul => a.bits.wrapping_mul(b.bits),
+        }
+    };
+    Ok(Val { bits, signed })
 }
 
 fn div_or_rem(a: Val, b: Val, op: DivOp, op_span: Span, eval: bool) -> Result<Val, Diagnostic> {
@@ -749,8 +777,11 @@ fn div_or_rem(a: Val, b: Val, op: DivOp, op_span: Span, eval: bool) -> Result<Va
     let bits = if signed {
         let an = a.bits as i64;
         let bn = b.bits as i64;
-        // §6.10.1 demands the widest integer type; wrapping on the
-        // INT_MIN / -1 corner is what GCC and chibicc do here.
+        // C99 6.5.5: the signed quotient must be representable for
+        // both division and remainder.
+        if eval && an == i64::MIN && bn == -1 {
+            return Err(signed_overflow(op_span));
+        }
         let r = match op {
             DivOp::Div => an.wrapping_div(bn),
             DivOp::Rem => an.wrapping_rem(bn),
@@ -765,21 +796,35 @@ fn div_or_rem(a: Val, b: Val, op: DivOp, op_span: Span, eval: bool) -> Result<Va
     Ok(Val { bits, signed })
 }
 
-fn shl(a: Val, b: Val) -> Val {
-    let shift = (b.bits & 63) as u32;
-    let bits = a.bits.wrapping_shl(shift);
-    Val { bits, signed: a.signed }
+fn shift_count(b: Val, span: Span, eval: bool) -> Result<u32, Diagnostic> {
+    // Negative signed values also have an unsigned bit pattern >= 64.
+    if eval && b.bits >= 64 {
+        return Err(expr_error(span, "shift count outside intmax_t width in #if expression".into()));
+    }
+    Ok((b.bits & 63) as u32)
 }
 
-fn shr(a: Val, b: Val) -> Val {
-    let shift = (b.bits & 63) as u32;
+fn shl(a: Val, b: Val, span: Span, eval: bool) -> Result<Val, Diagnostic> {
+    let shift = shift_count(b, span, eval)?;
+    // GCC and Clang support two's-complement shifts of a negative left
+    // operand in #if (the MCPP conversion fixture depends on this extension).
+    // Diagnose nonnegative signed results outside the representable range.
+    if eval && a.signed && (a.bits as i64) >= 0 && a.bits > (i64::MAX as u64 >> shift) {
+        return Err(signed_overflow(span));
+    }
+    let bits = a.bits.wrapping_shl(shift);
+    Ok(Val { bits, signed: a.signed })
+}
+
+fn shr(a: Val, b: Val, span: Span, eval: bool) -> Result<Val, Diagnostic> {
+    let shift = shift_count(b, span, eval)?;
     let bits = if a.signed {
         let n = a.bits as i64;
         n.wrapping_shr(shift) as u64
     } else {
         a.bits.wrapping_shr(shift)
     };
-    Val { bits, signed: a.signed }
+    Ok(Val { bits, signed: a.signed })
 }
 
 fn cmp_eq(a: Val, b: Val) -> bool {
@@ -1280,6 +1325,47 @@ mod tests {
         let (mut sess, cond, macros, _cap) = seed_if("#if 1 ? 42 : 1/0\n");
         let v = run_eval(&mut sess, &cond, &macros);
         assert!(v.is_ok(), "dead `1/0` must not trigger E0028: {v:?}");
+    }
+
+    #[test]
+    fn evaluated_signed_overflow_and_invalid_shifts_are_diagnosed() {
+        let invalid = [
+            "9223372036854775807 + 1",
+            "(-9223372036854775807 - 1) - 1",
+            "9223372036854775807 * 2",
+            "-(-9223372036854775807 - 1)",
+            "(-9223372036854775807 - 1) / -1",
+            "(-9223372036854775807 - 1) % -1",
+            "1 << 63",
+            "1U << 64",
+            "1 >> -1",
+        ];
+        for expr in invalid {
+            let (mut sess, cond, macros, _cap) = seed_if(&format!("#if {expr}\n"));
+            let error = run_eval(&mut sess, &cond, &macros).expect_err(expr);
+            assert_eq!(error.code, Some(E0028), "{expr}");
+            assert!(error.message.contains("overflow") || error.message.contains("shift count"), "{expr}: {error:?}");
+            for dead in [format!("0 && ({expr})"), format!("1 || ({expr})"), format!("1 ? 7 : ({expr})")] {
+                let (mut sess, cond, macros, _cap) = seed_if(&format!("#if {dead}\n"));
+                assert!(run_eval(&mut sess, &cond, &macros).is_ok(), "{dead}");
+            }
+        }
+    }
+
+    #[test]
+    fn unsigned_wrap_and_signed_boundaries_are_valid() {
+        for expr in [
+            "18446744073709551615U + 1U == 0",
+            "18446744073709551615U * 2U == 18446744073709551614U",
+            "1U << 63 == 9223372036854775808U",
+            "(-9223372036854775807 - 1) == -9223372036854775807 - 1",
+            "(-2 >> 1) == -1",
+            "(-1 << 3U) == -8",
+            "1 + 9223372036854775807U == 9223372036854775808U",
+        ] {
+            let (mut sess, cond, macros, _cap) = seed_if(&format!("#if {expr}\n"));
+            assert_ne!(run_eval(&mut sess, &cond, &macros).unwrap(), 0, "{expr}");
+        }
     }
 
     // ── Operator coverage spot-checks ─────────────────────────────
