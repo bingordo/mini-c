@@ -991,7 +991,7 @@ impl<'a> Preprocessor<'a> {
                     )
                 })
                 .collect();
-            let name_sym = self.session.interner.intern(&name);
+            let name_sym = self.session.interner.intern(&macros::identifier_spelling(&name));
             let def_span = Span::new(file_id, BytePos(0), BytePos(body_src.len() as u32));
             self.macros.define(MacroDef {
                 name: name_sym,
@@ -1011,7 +1011,7 @@ impl<'a> Preprocessor<'a> {
     pub fn install_cli_undefines(&mut self) {
         let undefines = self.session.opts.cli_undefines.clone();
         for name in undefines {
-            let sym = self.session.interner.intern(&name);
+            let sym = self.session.interner.intern(&macros::identifier_spelling(&name));
             self.macros.undef(sym);
         }
     }
@@ -1740,13 +1740,13 @@ impl<'a> Preprocessor<'a> {
     }
 
     fn push_macro_pragma(&mut self, name: &str) {
-        let sym = self.session.interner.intern(name);
+        let sym = self.session.interner.intern(&macros::identifier_spelling(name));
         let snapshot = self.macros.get(sym).cloned();
         self.macro_stack.entry(sym).or_default().push(snapshot);
     }
 
     fn pop_macro_pragma(&mut self, name: &str) {
-        let sym = self.session.interner.intern(name);
+        let sym = self.session.interner.intern(&macros::identifier_spelling(name));
         let Some(stack) = self.macro_stack.get_mut(&sym) else {
             return;
         };
@@ -2056,7 +2056,7 @@ impl<'a> Preprocessor<'a> {
             return None;
         }
         let text = &src[tok.span.lo.0 as usize..tok.span.hi.0 as usize];
-        let sym = self.session.interner.intern(&rcc_lexer::strip_line_splices(text));
+        let sym = self.session.interner.intern(&macros::identifier_spelling(text));
         let defined = self.macros.is_defined(sym);
         Some(if is_ndef { !defined } else { defined })
     }

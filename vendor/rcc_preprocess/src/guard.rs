@@ -115,7 +115,7 @@ fn ident_is(tok: &PpToken, src: &str, want: &str) -> bool {
 }
 
 fn token_text(tok: &PpToken, src: &str) -> String {
-    rcc_lexer::strip_line_splices(&src[tok.span.lo.0 as usize..tok.span.hi.0 as usize])
+    crate::macros::identifier_spelling(&src[tok.span.lo.0 as usize..tok.span.hi.0 as usize]).into_owned()
 }
 
 #[cfg(test)]
@@ -126,6 +126,14 @@ mod tests {
 
     fn tokens_of(src: &str) -> Vec<PpToken> {
         tokenize(FileId(0), src).collect()
+    }
+
+    #[test]
+    fn guard_identity_ignores_ucn_escape_length_and_case() {
+        let src = "#ifndef guard\\u5b57\n#define guard\\U00005B57\n#endif\n";
+        let mut interner = Interner::new();
+        let actual = detect_guard(&tokens_of(src), src, &mut interner);
+        assert_eq!(actual, Some(interner.intern("guard字")));
     }
 
     /// `ok.h` — the canonical header shape every C project uses. Must

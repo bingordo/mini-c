@@ -18,6 +18,44 @@ use rcc_errors::{
 use rcc_lexer::PpToken;
 use rcc_span::{Interner, SourceMap, Span, Symbol};
 
+/// Canonical identifier identity, independent of UCN escape length/case
+/// and physical line splices. Keep the original token span for stringizing,
+/// diagnostic text and replacement-list spelling comparisons.
+pub(crate) fn identifier_spelling(text: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if !text.contains('\\') && !text.contains("??") {
+        return Cow::Borrowed(text);
+    }
+    let logical = rcc_lexer::strip_line_splices(text);
+    let mut result = String::with_capacity(logical.len());
+    let mut rest = logical.as_str();
+    while !rest.is_empty() {
+        let digits = if rest.starts_with("\\u") { 4 }
+            else if rest.starts_with("\\U") { 8 }
+            else { 0 };
+        if digits != 0 {
+            if let Some(hex) = rest.get(2..2 + digits) {
+                if hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if let Some(ch) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
+                        // The lexer diagnoses invalid UCNs. Never alias a
+                        // forbidden escape to an ordinary ASCII identifier.
+                        if ch as u32 >= 0xA0 {
+                            result.push(ch);
+                            rest = &rest[2 + digits..];
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = rest.chars().next().expect("nonempty identifier spelling");
+        result.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    Cow::Owned(result)
+}
+
+
 /// Dynamic built-in macros whose replacement depends on the use site
 /// (C99 §6.10.8p1). Static predefined macros (`__STDC__`,
 /// `__STDC_VERSION__`, `__STDC_HOSTED__`, `__DATE__`, `__TIME__`) are

@@ -206,7 +206,7 @@ fn resolve_defined(
             };
             let sym = {
                 let sm = source_map.read().unwrap();
-                let txt = token_span_text(&sm, name_tok.span).to_owned();
+                let txt = crate::macros::identifier_spelling(token_span_text(&sm, name_tok.span));
                 interner.intern(&txt)
             };
             let is_def = macros.is_defined(sym);
@@ -347,7 +347,7 @@ fn header_name_from_single_token(
 
 fn token_text_is(source_map: &Arc<RwLock<SourceMap>>, tok: PpToken, needle: &str) -> bool {
     let sm = source_map.read().unwrap();
-    token_span_text(&sm, tok.span) == needle
+    crate::macros::identifier_spelling(token_span_text(&sm, tok.span)) == needle
 }
 
 fn token_span_text(sm: &SourceMap, span: Span) -> &str {
@@ -984,6 +984,7 @@ fn parse_char_constant(
     let mut count = 0;
     while let Some(c) = it.next() {
         let mut numeric_escape = false;
+        let mut universal_escape = false;
         let code = if c != '\\' { c as u32 } else {
             let next = it.next().ok_or_else(||
                 expr_error(tok.span, "trailing backslash in character constant".into()))?;
@@ -1014,6 +1015,21 @@ fn parse_char_constant(
                     }
                     v
                 }
+                'u' | 'U' => {
+                    universal_escape = true;
+                    let mut v = 0u32;
+                    let digits = if next == 'u' { 4 } else { 8 };
+                    for _ in 0..digits {
+                        let digit = it.next().and_then(|c| c.to_digit(16))
+                            .ok_or_else(|| expr_error(tok.span, "malformed universal character name in character constant".into()))?;
+                        v = (v << 4) | digit;
+                    }
+                    if char::from_u32(v).is_none() || (v < 0xA0 && !matches!(v, 0x24 | 0x40 | 0x60)) {
+                        return Err(expr_error(tok.span,
+                            "invalid universal character name in character constant".into()));
+                    }
+                    v
+                }
                 '\\' => 0x5c, '\'' => 0x27, '"' => 0x22, '?' => 0x3f,
                 'a' => 0x07, 'b' => 0x08, 'f' => 0x0c, 'v' => 0x0b,
                 _ => return Err(expr_error(tok.span,
@@ -1023,14 +1039,27 @@ fn parse_char_constant(
         if numeric_escape && code > 255 && text.starts_with('\'') {
             return Err(expr_error(tok.span, "numeric escape exceeds unsigned char range".into()));
         }
-        // The supported ASCII targets use GCC/Clang's byte packing for
-        // ordinary multi-character constants. Wide constants are scalar.
-        if count > 0 && (count >= 4 || code > 255 || value > 0x00ff_ffff || text.starts_with('L')
-            || text.starts_with('u') || text.starts_with('U')) {
-            return Err(expr_error(tok.span, "unsupported multi-character constant".into()));
+        // An ordinary UCN character constant is implementation-defined.
+        // Match GCC's UTF-8 execution character set and byte packing on
+        // the supported targets; a wide constant denotes the scalar.
+        let narrow = text.starts_with('\'');
+        if universal_escape && narrow {
+            let mut buffer = [0u8; 4];
+            let bytes = char::from_u32(code).expect("validated UCN").encode_utf8(&mut buffer).as_bytes();
+            if count + bytes.len() > 4 || (count > 0 && value > (u32::MAX >> (8 * bytes.len()))) {
+                return Err(expr_error(tok.span, "unsupported multi-character constant".into()));
+            }
+            for byte in bytes {
+                value = (value << 8) | u32::from(*byte);
+                count += 1;
+            }
+        } else {
+            if count > 0 && (count >= 4 || code > 255 || value > 0x00ff_ffff || !narrow) {
+                return Err(expr_error(tok.span, "unsupported multi-character constant".into()));
+            }
+            value = if count == 0 { code } else { (value << 8) | code };
+            count += 1;
         }
-        value = if count == 0 { code } else { (value << 8) | code };
-        count += 1;
     }
     let v = if count > 1 { value as i32 as i64 } else { value as i64 };
     Ok(Val::signed_from(v))
@@ -1365,6 +1394,23 @@ mod tests {
         ] {
             let (mut sess, cond, macros, _cap) = seed_if(&format!("#if {expr}\n"));
             assert_ne!(run_eval(&mut sess, &cond, &macros).unwrap(), 0, "{expr}");
+        }
+    }
+
+    #[test]
+    fn universal_character_constants_use_scalar_or_utf8_execution_encoding() {
+        for expr in [
+            r"L'\u5B57' == 0x5b57",
+            r"L'\U00006f22' == 0x6f22",
+            r"'\u5B57' == 0xe5ad97",
+            r"'\U00006F22' == 0xe6bca2",
+        ] {
+            let (mut sess, cond, macros, _cap) = seed_if(&format!("#if {expr}\n"));
+            assert_ne!(run_eval(&mut sess, &cond, &macros).unwrap(), 0, "{expr}");
+        }
+        for expr in [r"L'\uD800'", r"L'\U00110000'", r"L'\u0041'", r"L'\u123'"] {
+            let (mut sess, cond, macros, _cap) = seed_if(&format!("#if {expr}\n"));
+            assert!(run_eval(&mut sess, &cond, &macros).is_err(), "{expr}");
         }
     }
 

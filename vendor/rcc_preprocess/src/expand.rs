@@ -1352,12 +1352,11 @@ impl Expander<'_> {
     /// canonical [`Symbol`]. `PpToken` does not carry a symbol; we
     /// recover it on demand from the token's span.
     fn symbol_of(&mut self, tok: &PpToken) -> Symbol {
-        let text = {
-            let sm = self.source_map.read().unwrap();
-            let src = &sm.file(tok.span.file).src;
-            strip_line_splices(&src[tok.span.lo.0 as usize..tok.span.hi.0 as usize])
-        };
-        self.interner.intern(&text)
+        let sm = self.source_map.read().unwrap();
+        let src = &sm.file(tok.span.file).src;
+        let spelling = crate::macros::identifier_spelling(
+            &src[tok.span.lo.0 as usize..tok.span.hi.0 as usize]);
+        self.interner.intern(&spelling)
     }
 }
 
