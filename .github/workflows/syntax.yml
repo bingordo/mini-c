@@ -65,6 +65,21 @@ jobs:
             mini-c-${{ runner.os }}-${{ steps.rust.outputs.release }}-
       - name: Workspace tests (single Cargo invocation)
         run: cargo test -p c-builtin-contracts -p mini-c-syntax -p mini-c-preprocess -p mini-c-sema -p mini-c -p mini-c-fuzz
+      - name: Downstream preprocessor dependency smoke (no workspace patch)
+        run: |
+          smoke_dir=$(mktemp -d)
+          trap 'rm -rf "$smoke_dir"' EXIT
+          mkdir -p "$smoke_dir/src"
+          cat > "$smoke_dir/Cargo.toml" <<EOF
+          [package]
+          name = "mini-c-external-consumer-smoke"
+          version = "0.1.0"
+          edition = "2021"
+          [dependencies]
+          mini-c-preprocess = { path = "$GITHUB_WORKSPACE/crates/preprocess", features = ["internal-rcc"] }
+          EOF
+          echo 'fn main() { let _ = std::mem::size_of::<mini_c_preprocess::Config>(); }' > "$smoke_dir/src/main.rs"
+          cargo check --manifest-path "$smoke_dir/Cargo.toml" --target-dir "$GITHUB_WORKSPACE/target"
       - name: Vendored source-map unit tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path vendor/rcc_span/Cargo.toml --target-dir target

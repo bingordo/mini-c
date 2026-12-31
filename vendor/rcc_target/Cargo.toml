@@ -1,0 +1,11 @@
+[package]
+name = "rcc_target"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/noname0310/rcc"
+publish = false
+description = "Target triples and target-dependent C type layout facts"
+
+[dependencies]
