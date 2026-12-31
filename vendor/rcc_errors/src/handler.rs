@@ -112,7 +112,8 @@ impl Handler {
     }
 
     fn warning_config_for(&self, d: &Diagnostic) -> &WarningConfig {
-        let Some(primary) = d.labels.first().map(|label| label.span) else {
+        let Some(primary) = d.labels.iter().find(|label| label.primary)
+            .or_else(|| d.labels.first()).map(|label| label.span) else {
             return &self.warning_config;
         };
         let mut selected = &self.warning_config;
@@ -127,5 +128,27 @@ impl Handler {
             }
         }
         selected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{codes, CaptureEmitter};
+    use rcc_span::{BytePos, FileId};
+
+    #[test]
+    fn positioned_warning_uses_primary_not_first_secondary_label() {
+        let cap = CaptureEmitter::new();
+        let mut handler = Handler::with_emitter(Box::new(cap.clone()));
+        let mut policy = WarningConfig::default();
+        policy.disable_warning("gnu-statement-expression");
+        let primary = Span::new(FileId(1), BytePos(20), BytePos(21));
+        let secondary = Span::new(FileId(2), BytePos(0), BytePos(1));
+        handler.record_warning_config_at(Span::new(FileId(1), BytePos(10), BytePos(11)), policy);
+        DiagnosticBuilder::new(&mut handler, Level::Warning, "extension")
+            .code(codes::W0013).label(secondary, "related")
+            .primary(primary, "location").emit();
+        assert!(cap.diagnostics().is_empty());
     }
 }

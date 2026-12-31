@@ -1,3 +1,3 @@
 Vendored from noname0310/rcc at aa7ba4115a986cd533965ae297de6490315c35cb (crates/rcc_errors).
 Upstream license: MIT OR Apache-2.0, as declared by its workspace.
-Manifest dependencies are explicit so downstream Cargo workspaces use the same local rcc types. Mini-C clarifies promoted warning code identity and completes the two missing warning policy records.
+Manifest dependencies are explicit so downstream Cargo workspaces use the same local rcc types. Mini-C clarifies promoted warning code identity and completes two missing warning policy records, and anchors positioned policy on the primary label.
