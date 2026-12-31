@@ -518,7 +518,7 @@ pub fn parse_expanded_line_operands(
 ) -> Result<(u32, Option<String>), Diagnostic> {
     parse_line_operands(span, body, |tok| {
         let file = source_map.file(tok.span.file);
-        file.src.get(tok.span.lo.0 as usize..tok.span.hi.0 as usize).map(ToString::to_string)
+        file.source_slice(tok.span.lo.0 as usize..tok.span.hi.0 as usize).map(ToString::to_string)
     })
 }
 
@@ -569,7 +569,7 @@ pub fn parse_expanded_include_operands(
 
 fn expanded_token_text(tok: &PpToken, source_map: &SourceMap) -> Option<String> {
     let file = source_map.file(tok.span.file);
-    file.src.get(tok.span.lo.0 as usize..tok.span.hi.0 as usize).map(ToString::to_string)
+    file.source_slice(tok.span.lo.0 as usize..tok.span.hi.0 as usize).map(ToString::to_string)
 }
 
 fn parse_line_operands<F>(

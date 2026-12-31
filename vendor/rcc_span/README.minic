@@ -1,0 +1,3 @@
+Vendored from noname0310/rcc at aa7ba4115a986cd533965ae297de6490315c35cb (crates/rcc_span).
+Upstream license: MIT OR Apache-2.0, as declared by its workspace.
+Mini-C adds sparse source retention for the streaming preprocessor, retaining original file IDs and byte offsets.

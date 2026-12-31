@@ -1,0 +1,13 @@
+[package]
+name = "rcc_span"
+version = "0.0.1"
+edition = "2021"
+rust-version = "0.0.1"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/noname0310/rcc"
+publish = false
+description = "Source positions, Span, SourceMap, and Symbol interner for the rcc C compiler"
+
+[dependencies]
+rustc-hash = "2"
+

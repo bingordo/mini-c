@@ -159,6 +159,7 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
     let mut pp = rcc_preprocess::Preprocessor::new(&mut session);
     if restricted { pp.restrict_preview_directives(); }
     pp.enable_large_streaming_inputs();
+    pp.enable_header_reclamation();
     pp.enable_expansion_traces();
     pp.enable_diagnostic_events();
     pp.enable_pack_events();
@@ -217,7 +218,7 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
             let physical = map.file(token.span.file);
             let start = token.span.lo.0 as usize;
             let end = token.span.hi.0 as usize;
-            let Some(raw) = physical.src.get(start..end) else {
+            let Some(raw) = physical.source_slice(start..end) else {
                 output_error = Some("preprocessor returned an invalid token span".into());
                 context.request_cancel();
                 break;
@@ -244,9 +245,13 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
             );
             let column = map.lookup_line_col(token.span.file, token.span.lo).col as usize;
             let expansion = capture_expansion!(context, &map, index, frame_cache);
+            let Some((source, start, end)) = physical.source_origin(start..end) else {
+                output_error = Some("preprocessor returned an invalid source origin".into());
+                context.request_cancel();
+                break;
+            };
             let site = SourceSite {
-                file: file.clone(), line: line as usize, source: physical.src.clone(),
-                start, end,
+                file: file.clone(), line: line as usize, source, start, end,
             };
             buffered.push(OwnedPpToken {
                 spelling, file, line, column, site, expansion,
@@ -396,6 +401,41 @@ mod tests {
         let output = stream.map(|t| t.unwrap().spelling.to_string())
             .collect::<Vec<_>>().join(" ");
         assert!(output.contains("int answer = ( ( 41 ) + 1 ) ;"), "{output}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compacted_header_keeps_macro_tokens_and_saved_definition_origins() {
+        let dir = directory();
+        let root = dir.join("main.c");
+        let header = dir.join("once.h");
+        let padding = "padding ".repeat(16_384);
+        std::fs::write(&header, format!(
+            "#pragma once\n/*{padding}*/\n#define VALUE 42\n#define F(x) ((x)+VALUE)\n#define SAVED 7\n#pragma push_macro(\"SAVED\")\n#undef SAVED\n#define SAVED 9\n"
+        )).unwrap();
+        std::fs::write(&root,
+            "#include \"once.h\"\n#include \"once.h\"\n#pragma pop_macro(\"SAVED\")\n#if VALUE != 42 || SAVED != 7\n#error lost macro\n#endif\nint x=F(SAVED);\n"
+        ).unwrap();
+        let tokens = start(&root, &[OsString::from("-E"), OsString::from("-nostdinc")])
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        let output = tokens.iter().map(|t| t.spelling.as_ref()).collect::<Vec<_>>();
+        assert_eq!(output, ["int", "x", "=", "(", "(", "7", ")", "+", "42", ")", ";"]);
+        let number = tokens.iter().find(|t| t.spelling.as_ref() == "42").unwrap();
+        assert!(number.expansion.is_some());
+        let mut trace = number.expansion.as_deref();
+        let mut found = false;
+        while let Some(frame) = trace {
+            if frame.name.as_ref() == "VALUE" {
+                let site = frame.definition.as_ref().unwrap();
+                assert!(site.file.ends_with("once.h"));
+                assert_eq!(site.line, 3);
+                assert!(site.excerpt().unwrap().0.contains("#define VALUE 42"));
+                assert!(site.source.len() < 1024);
+                found = true;
+            }
+            trace = frame.parent.as_deref();
+        }
+        assert!(found, "missing compacted macro definition provenance");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

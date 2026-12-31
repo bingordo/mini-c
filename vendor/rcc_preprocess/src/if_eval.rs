@@ -352,7 +352,7 @@ fn token_text_is(source_map: &Arc<RwLock<SourceMap>>, tok: PpToken, needle: &str
 
 fn token_span_text(sm: &SourceMap, span: Span) -> &str {
     let f = sm.file(span.file);
-    &f.src[span.lo.0 as usize..span.hi.0 as usize]
+    f.source_slice(span.lo.0 as usize..span.hi.0 as usize).expect("live conditional span")
 }
 
 /// Replace every surviving [`PpTokenKind::Ident`] with a synthetic

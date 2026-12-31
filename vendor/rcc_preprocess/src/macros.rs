@@ -333,8 +333,8 @@ fn bodies_equivalent(a: &[PpToken], b: &[PpToken], source_map: &SourceMap) -> bo
 }
 
 fn token_text<'a>(tok: &PpToken, source_map: &'a SourceMap) -> &'a str {
-    let src = &source_map.file(tok.span.file).src;
-    &src[tok.span.lo.0 as usize..tok.span.hi.0 as usize]
+    source_map.file(tok.span.file)
+        .source_slice(tok.span.lo.0 as usize..tok.span.hi.0 as usize).expect("live macro span")
 }
 
 fn predefined_tamper_diagnostic(
