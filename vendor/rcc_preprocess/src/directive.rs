@@ -186,6 +186,15 @@ pub fn parse_directive_ext(
     interner: &mut Interner,
     gnu_named_variadic: bool,
 ) -> Result<Directive, Diagnostic> {
+    parse_directive_window(line, crate::source_window::SourceWindow::new(src, 0), interner, gnu_named_variadic)
+}
+
+pub(crate) fn parse_directive_window(
+    line: &[PpToken],
+    src: crate::source_window::SourceWindow<'_>,
+    interner: &mut Interner,
+    gnu_named_variadic: bool,
+) -> Result<Directive, Diagnostic> {
     let hash = line.first().expect("parse_directive called on empty line");
     debug_assert!(
         matches!(hash.kind, PpTokenKind::Punct(Punct::Hash)) && hash.at_line_start,
@@ -230,15 +239,15 @@ pub fn parse_directive_ext(
     }
 }
 
-fn token_text<'a>(tok: &PpToken, src: &'a str) -> &'a str {
-    &src[tok.span.lo.0 as usize..tok.span.hi.0 as usize]
+fn token_text<'a>(tok: &PpToken, src: crate::source_window::SourceWindow<'a>) -> &'a str {
+    src.slice(tok.span.lo.0 as usize..tok.span.hi.0 as usize)
 }
 
 fn make_conditional(span: Span, kind: ConditionalKind, condition: Vec<PpToken>) -> Directive {
     Directive::Conditional { span, kind, condition }
 }
 
-fn parse_include(span: Span, body: &[PpToken], src: &str) -> Result<Directive, Diagnostic> {
+fn parse_include(span: Span, body: &[PpToken], src: crate::source_window::SourceWindow<'_>) -> Result<Directive, Diagnostic> {
     let Some(first) = body.first() else {
         return Err(malformed_include(span));
     };
@@ -253,7 +262,7 @@ fn parse_include(span: Span, body: &[PpToken], src: &str) -> Result<Directive, D
     }
 }
 
-fn parse_include_next(span: Span, body: &[PpToken], src: &str) -> Result<Directive, Diagnostic> {
+fn parse_include_next(span: Span, body: &[PpToken], src: crate::source_window::SourceWindow<'_>) -> Result<Directive, Diagnostic> {
     let (is_system, header) = parse_include_header(span, body, src)?;
     Ok(Directive::IncludeNext { span, is_system, header })
 }
@@ -261,7 +270,7 @@ fn parse_include_next(span: Span, body: &[PpToken], src: &str) -> Result<Directi
 fn parse_include_header(
     span: Span,
     body: &[PpToken],
-    src: &str,
+    src: crate::source_window::SourceWindow<'_>,
 ) -> Result<(bool, String), Diagnostic> {
     let Some(first) = body.first() else {
         return Err(malformed_include(span));
@@ -283,7 +292,7 @@ fn parse_include_header(
     // strips delimiters.
     let lo = first.span.lo.0 as usize;
     let hi = last.span.hi.0 as usize;
-    let header = src[lo..hi].to_string();
+    let header = src.slice(lo..hi).to_string();
 
     Ok((is_system, header))
 }
@@ -291,7 +300,7 @@ fn parse_include_header(
 fn parse_define(
     span: Span,
     body: &[PpToken],
-    src: &str,
+    src: crate::source_window::SourceWindow<'_>,
     interner: &mut Interner,
     gnu_named_variadic: bool,
 ) -> Result<Directive, Diagnostic> {
@@ -330,7 +339,7 @@ fn parse_define(
 fn validate_replacement(
     kind: &MacroKind,
     tokens: &[PpToken],
-    src: &str,
+    src: crate::source_window::SourceWindow<'_>,
     interner: &Interner,
 ) -> Result<(), Diagnostic> {
     for token in tokens.first().into_iter().chain(tokens.last()) {
@@ -385,7 +394,7 @@ fn validate_replacement(
 /// `identifier-list` is a comma-separated list of distinct identifiers.
 fn parse_function_like_signature(
     rest: &[PpToken],
-    src: &str,
+    src: crate::source_window::SourceWindow<'_>,
     interner: &mut Interner,
     gnu_named_variadic: bool,
 ) -> Result<(MacroKind, Vec<PpToken>), Diagnostic> {
@@ -484,7 +493,7 @@ fn parse_function_like_signature(
 fn parse_undef(
     span: Span,
     body: &[PpToken],
-    src: &str,
+    src: crate::source_window::SourceWindow<'_>,
     interner: &mut Interner,
 ) -> Result<Directive, Diagnostic> {
     let Some(name_tok) = body.first() else {
@@ -497,7 +506,7 @@ fn parse_undef(
     Ok(Directive::Undef { span, name })
 }
 
-fn parse_line_directive(span: Span, body: &[PpToken], src: &str) -> Result<Directive, Diagnostic> {
+fn parse_line_directive(span: Span, body: &[PpToken], src: crate::source_window::SourceWindow<'_>) -> Result<Directive, Diagnostic> {
     let (line_no, file) =
         parse_line_operands(span, body, |tok| Some(token_text(tok, src).to_string()))?;
     Ok(Directive::Line { span, line: line_no, file })
@@ -606,12 +615,12 @@ where
     Ok((line_no, file))
 }
 
-fn parse_error_directive(span: Span, body: &[PpToken], src: &str) -> Directive {
+fn parse_error_directive(span: Span, body: &[PpToken], src: crate::source_window::SourceWindow<'_>) -> Directive {
     let message = match (body.first(), body.last()) {
         (Some(f), Some(l)) => {
             let lo = f.span.lo.0 as usize;
             let hi = l.span.hi.0 as usize;
-            src[lo..hi].to_string()
+            src.slice(lo..hi).to_string()
         }
         _ => String::new(),
     };
@@ -620,7 +629,7 @@ fn parse_error_directive(span: Span, body: &[PpToken], src: &str) -> Directive {
 
 // ── Diagnostic constructors ──────────────────────────────────────────
 
-fn unknown_directive(span: Span, src: &str) -> Diagnostic {
+fn unknown_directive(span: Span, src: crate::source_window::SourceWindow<'_>) -> Diagnostic {
     // E0019's registry description already reads "unknown preprocessor
     // directive"; the task spec names the code E0020, but E0019 is the
     // pre-existing matching code and task 16 (#error) has dibs on

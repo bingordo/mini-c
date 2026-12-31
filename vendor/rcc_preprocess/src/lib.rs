@@ -33,6 +33,9 @@ pub mod line_map;
 pub mod line_stream;
 pub mod macros;
 pub mod source_charset;
+mod source_window;
+mod source_reader;
+use source_window::SourceWindow;
 
 pub use cond_stack::{CondFrame, CondStack};
 pub use directive::{parse_directive, ConditionalKind, Directive};
@@ -78,6 +81,46 @@ pub enum PackPragmaEvent {
     Pop,
     /// Set the current pack alignment cap (`None` resets to natural alignment).
     Set(Option<u32>),
+}
+
+enum RawSource<'a> {
+    Borrowed(rcc_lexer::Tokenizer<'a>),
+    Streamed(source_reader::SourceReader<io::BufReader<std::fs::File>>),
+}
+
+impl Iterator for RawSource<'_> {
+    type Item = PpToken;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self { Self::Borrowed(raw) => raw.next(), Self::Streamed(raw) => raw.next() }
+    }
+}
+
+impl RawSource<'_> {
+    fn first_invalid_ucn(&self) -> Option<Span> {
+        match self { Self::Borrowed(raw) => raw.first_invalid_ucn(), Self::Streamed(raw) => raw.first_invalid_ucn() }
+    }
+
+    fn raw_bytes(&self) -> usize {
+        match self { Self::Borrowed(_) => 0, Self::Streamed(raw) => raw.raw_bytes() }
+    }
+
+    fn take_error(&mut self) -> Option<String> {
+        match self { Self::Borrowed(_) => None, Self::Streamed(raw) => raw.take_error() }
+    }
+}
+
+fn line_source_window(
+    map: &std::sync::RwLock<rcc_span::SourceMap>,
+    line: &[PpToken],
+) -> (Arc<str>, usize) {
+    let (Some(first), Some(last)) = (line.first(), line.last()) else {
+        return (Arc::from(""), 0);
+    };
+    let lo = first.span.lo.0 as usize;
+    let hi = last.span.hi.0 as usize;
+    let (text, local_lo, _) = map.read().unwrap().file(first.span.file)
+        .source_origin(lo..hi).expect("logical line in one source window");
+    (text, lo - local_lo)
 }
 
 /// Stateful preprocessor. One per compilation unit.
@@ -322,6 +365,29 @@ impl<'a> Preprocessor<'a> {
         self.session.source_map.write().unwrap().compact_file(file, &spans);
     }
 
+    fn retire_root_windows(
+        &self, file: FileId, consumed: usize, retired: &mut usize,
+        check_at: &mut usize, cursor: Option<&expand::ExpansionCursor>,
+    ) {
+        if consumed < *check_at { return; }
+        let (frontier, next) = self.session.source_map.read().unwrap().file(file).stream_frontier(consumed);
+        *check_at = next.unwrap_or_else(|| frontier.saturating_add(1));
+        if frontier <= *retired { return; }
+        let mut live = Vec::new();
+        let mut retain = |span: Span| {
+            if span.file == file {
+                live.push((span.lo.0 as usize, span.hi.0 as usize));
+            }
+        };
+        for def in self.macros.iter().chain(self.macro_stack.values().flatten().filter_map(Option::as_ref)) {
+            retain(def.def_span);
+            for token in &def.body { retain(token.span); }
+        }
+        if let Some(cursor) = cursor { cursor.visit_live_spans(retain); }
+        self.session.source_map.write().unwrap().retire_stream_windows(file, frontier, &live);
+        *retired = frontier;
+    }
+
     /// Enable invocation traces for subsequently emitted chunks.
     pub fn enable_expansion_traces(&mut self) {
         self.track_expansions = true;
@@ -465,44 +531,82 @@ impl<'a> Preprocessor<'a> {
             self.install_cli_undefines();
         }
 
+        let (src, streaming, path) = {
+            let map = self.session.source_map.read().unwrap();
+            let file = map.file(root);
+            (file.src.clone(), file.is_streaming(), file.name.clone())
+        };
+        let source_map = self.session.source_map.clone();
+        let mut raw = if streaming {
+            match std::fs::File::open(&path) {
+                Ok(file) => RawSource::Streamed(source_reader::SourceReader::new(
+                    io::BufReader::new(file), source_map.clone(), root)
+                    .with_byte_limit(self.source_byte_limit.saturating_sub(self.source_bytes_seen))),
+                Err(error) => {
+                    self.session.handler.err(format!("cannot read C source {}: {error}", path.display())).emit();
+                    self.halted = true;
+                    return;
+                }
+            }
+        } else {
+            RawSource::Borrowed(rcc_lexer::Tokenizer::new(root, &src))
+        };
         self.include_stack.push(root);
         self.self_include_revision_stack.push(Some(0));
         self.local_macro_revision_stack.push(0);
 
-        let src = self.session.source_map.read().unwrap().file(root).src.clone();
-        // Scan only the raw tokens required by the next logical line. The
-        // older eager tokenize_source_bounded() is still used for include-
-        // guard detection, but the normal source walk no longer allocates a
-        // whole-file Vec<PpToken> before processing the first directive.
         let scanned = Cell::new(0usize);
         let last_span = Cell::new(None);
         let ceiling = Cell::new(self.input_token_limit.saturating_sub(self.input_tokens_seen).saturating_add(1));
-        let mut raw = rcc_lexer::Tokenizer::new(root, &src);
+        let streamed_bytes = Cell::new(0usize);
         let tokens = std::iter::from_fn(|| {
             if scanned.get() >= ceiling.get() { return None; }
-            raw.next().inspect(|tok| {
+            let token = raw.next();
+            streamed_bytes.set(raw.raw_bytes());
+            token.inspect(|tok| {
                 scanned.set(scanned.get() + 1);
                 last_span.set(Some(tok.span));
             })
         });
         let mut ls = line_stream::LineStream::new(tokens);
         let mut accounted = 0usize;
+        let mut accounted_bytes = 0usize;
         let mut cond = cond_stack::CondStack::new();
         let mut guard_probe = crate::guard::GuardProbe::default();
+        let probe_guard = self.include_depth > 0;
+        let retire_root = streaming && self.include_depth == 0;
+        let mut retired = 0;
+        let mut retire_check_at = 0;
         // The expansion cursor may look ahead as far as the next directive,
         // but must not consume or execute it until the region is drained.
         let mut next_directive = None;
         while !self.halted && !self.cancelled.get() {
             let Some(line) = next_directive.take().or_else(|| ls.next_line()) else { break; };
-            guard_probe.push(&line, &src);
-            if !self.account_stream_scan(scanned.get(), &mut accounted, last_span.get()) {
+            if probe_guard && !line.is_empty() {
+                if streaming {
+                    let (text, base) = line_source_window(&source_map, &line);
+                    guard_probe.push(&line, SourceWindow::new(&text, base));
+                } else {
+                    guard_probe.push(&line, SourceWindow::new(&src, 0));
+                }
+            }
+            if !self.account_stream_bytes(root, streamed_bytes.get(), &mut accounted_bytes)
+                || !self.account_stream_scan(scanned.get(), &mut accounted, last_span.get()) {
                 break;
             }
             if is_directive_line(&line) {
                 if line.len() > 1 {
+                    let window = streaming.then(|| line_source_window(&source_map, &line));
+                    let source = window.as_ref().map_or(SourceWindow::new(&src, 0),
+                        |(text, base)| SourceWindow::new(text, *base));
                     let directive_output =
-                        self.dispatch_directive_with_sink(&line, &src, &mut cond, emitted_tokens, sink);
+                        self.dispatch_directive_with_sink(&line, source, &mut cond, emitted_tokens, sink);
                     self.emit_output_bounded(emitted_tokens, directive_output, line[0].span, sink);
+                }
+                if retire_root {
+                    if let Some(last) = last_span.get() {
+                        self.retire_root_windows(root, last.hi.0 as usize, &mut retired, &mut retire_check_at, None);
+                    }
                 }
                 // Child include work has reduced the shared budget while
                 // this file's scanner was suspended. Permit only one
@@ -511,25 +615,44 @@ impl<'a> Preprocessor<'a> {
                     self.input_token_limit.saturating_sub(self.input_tokens_seen)).saturating_add(1));
                 continue;
             }
-            if !cond.is_active() || line.is_empty() { continue; }
+            if !cond.is_active() || line.is_empty() {
+                if retire_root {
+                    if let Some(last) = last_span.get() {
+                        self.retire_root_windows(root, last.hi.0 as usize, &mut retired, &mut retire_check_at, None);
+                    }
+                }
+                continue;
+            }
 
             let span = line[0].span;
             let mut current = line.into_iter();
+            let consumed = Cell::new(span.lo.0 as usize);
             let mut region_done = false;
             let mut input = std::iter::from_fn(|| {
                 loop {
-                    if let Some(token) = current.next() { return Some(token); }
+                    if let Some(token) = current.next() {
+                        consumed.set(token.span.hi.0 as usize);
+                        return Some(token);
+                    }
                     if region_done || scanned.get() >= ceiling.get() {
                         return None;
                     }
                     match ls.next_line() {
                         Some(line) if is_directive_line(&line) => {
+                            consumed.set(line[0].span.lo.0 as usize);
                             next_directive = Some(line);
                             region_done = true;
                             return None;
                         }
                         Some(line) => {
-                            guard_probe.push(&line, &src);
+                            if probe_guard && !line.is_empty() {
+                                if streaming {
+                                    let (text, base) = line_source_window(&source_map, &line);
+                                    guard_probe.push(&line, SourceWindow::new(&text, base));
+                                } else {
+                                    guard_probe.push(&line, SourceWindow::new(&src, 0));
+                                }
+                            }
                             // Never hand a truncated over-budget logical
                             // line to the expansion engine.
                             if scanned.get() >= ceiling.get() {
@@ -570,19 +693,28 @@ impl<'a> Preprocessor<'a> {
                     &self.synthetic_bytes, self.synthetic_byte_limit,
                     self.track_expansions.then_some(&mut traces),
                 );
-                if !self.account_stream_scan(scanned.get(), &mut accounted, last_span.get()) {
+                if !self.account_stream_bytes(root, streamed_bytes.get(), &mut accounted_bytes)
+                    || !self.account_stream_scan(scanned.get(), &mut accounted, last_span.get()) {
                     break;
                 }
                 self.flush_expanded_text_sink(expanded, traces, emitted_tokens, span, sink);
+                if retire_root {
+                    self.retire_root_windows(root, consumed.get(), &mut retired, &mut retire_check_at, Some(&cursor));
+                }
                 if self.expansion_steps.get() > self.expansion_step_limit {
                     self.halted = true;
                 }
             }
         }
         // A final scanner pull can consume a trailing empty logical line.
+        self.account_stream_bytes(root, streamed_bytes.get(), &mut accounted_bytes);
         self.account_stream_scan(scanned.get(), &mut accounted, last_span.get());
 
         drop(ls);
+        if let Some(error) = raw.take_error() {
+            self.session.handler.err(format!("cannot read C source {}: {error}", path.display())).emit();
+            self.halted = true;
+        }
         if let Some(span) = raw.first_invalid_ucn() {
             self.session.handler.emit(&rcc_errors::Diagnostic {
                 level: rcc_errors::Level::Error,
@@ -630,6 +762,12 @@ impl<'a> Preprocessor<'a> {
         self.local_macro_revision_stack.pop();
         self.include_stack.pop();
 
+    }
+
+    fn account_stream_bytes(&mut self, file: FileId, observed: usize, accounted: &mut usize) -> bool {
+        let delta = observed.saturating_sub(*accounted);
+        *accounted = observed;
+        delta == 0 || self.charge_source_bytes(delta, Span::new(file, BytePos(0), BytePos(0)))
     }
 
     /// Charge the total source-byte budget, including files that were
@@ -991,7 +1129,7 @@ impl<'a> Preprocessor<'a> {
                 )
             })
             .collect::<Vec<_>>();
-        self.dispatch_pragma_directive(span, &tokens, body);
+        self.dispatch_pragma_directive(span, &tokens, SourceWindow::new(body, 0));
     }
 
     fn is_ident_text(&self, token: &PpToken, expected: &str) -> bool {
@@ -1472,7 +1610,7 @@ impl<'a> Preprocessor<'a> {
     fn dispatch_directive_with_sink<F>(
         &mut self,
         line: &[PpToken],
-        src: &str,
+        src: SourceWindow<'_>,
         cond: &mut cond_stack::CondStack,
         emitted_tokens: &mut usize,
         sink: &mut F,
@@ -1508,7 +1646,7 @@ impl<'a> Preprocessor<'a> {
             return Vec::new();
         }
 
-        match directive::parse_directive_ext(
+        match directive::parse_directive_window(
             line,
             src,
             &mut self.session.interner,
@@ -1676,9 +1814,9 @@ impl<'a> Preprocessor<'a> {
     /// - Anything else (including a bare `#pragma` with no tokens)
     ///   is unknown; we warn with W0001 and proceed. Warnings do
     ///   **not** bump `Handler::has_errors`.
-    fn dispatch_pragma_directive(&mut self, span: Span, tokens: &[PpToken], src: &str) {
+    fn dispatch_pragma_directive(&mut self, span: Span, tokens: &[PpToken], src: SourceWindow<'_>) {
         let first_name = tokens.first().and_then(|tok| match tok.kind {
-            PpTokenKind::Ident => Some(&src[tok.span.lo.0 as usize..tok.span.hi.0 as usize]),
+            PpTokenKind::Ident => Some(src.slice(tok.span.lo.0 as usize..tok.span.hi.0 as usize)),
             _ => None,
         });
         // Preserve token-only pragma semantics, including include guards and
@@ -1722,7 +1860,7 @@ impl<'a> Preprocessor<'a> {
         }
     }
 
-    fn dispatch_gcc_diagnostic_pragma(&mut self, span: Span, tokens: &[PpToken], src: &str) {
+    fn dispatch_gcc_diagnostic_pragma(&mut self, span: Span, tokens: &[PpToken], src: SourceWindow<'_>) {
         let parsed = parse_gcc_diagnostic_pragma(tokens, src);
         if self.track_diagnostic_events {
             let event = match parsed {
@@ -1803,7 +1941,7 @@ impl<'a> Preprocessor<'a> {
         }
     }
 
-    fn dispatch_pack_pragma(&mut self, tokens: &[PpToken], src: &str) {
+    fn dispatch_pack_pragma(&mut self, tokens: &[PpToken], src: SourceWindow<'_>) {
         let parsed = parse_pack_pragma(tokens, src);
         if self.track_pack_events {
             let event = match parsed {
@@ -1954,7 +2092,7 @@ impl<'a> Preprocessor<'a> {
     fn dispatch_conditional(
         &mut self,
         line: &[PpToken],
-        src: &str,
+        src: SourceWindow<'_>,
         cond: &mut cond_stack::CondStack,
         kind: directive::ConditionalKind,
     ) {
@@ -2049,7 +2187,7 @@ impl<'a> Preprocessor<'a> {
     /// controlling-expression diagnostic (already emitted through
     /// [`Self::eval_conditional`]); callers treat that as a false
     /// branch so the stack state stays well-defined.
-    fn eval_if_line(&mut self, line: &[PpToken], _src: &str) -> Option<bool> {
+    fn eval_if_line(&mut self, line: &[PpToken], _src: SourceWindow<'_>) -> Option<bool> {
         let tail = &line[2..];
         let current_file = line[0].span.file;
         let current_dir = {
@@ -2075,7 +2213,7 @@ impl<'a> Preprocessor<'a> {
     fn eval_ifdef_line(
         &mut self,
         line: &[PpToken],
-        src: &str,
+        src: SourceWindow<'_>,
         keyword_span: Span,
         is_ndef: bool,
     ) -> Option<bool> {
@@ -2090,7 +2228,7 @@ impl<'a> Preprocessor<'a> {
             self.session.handler.emit(&diag);
             return None;
         }
-        let text = &src[tok.span.lo.0 as usize..tok.span.hi.0 as usize];
+        let text = src.slice(tok.span.lo.0 as usize..tok.span.hi.0 as usize);
         let sym = self.session.interner.intern(&macros::identifier_spelling(text));
         let defined = self.macros.is_defined(sym);
         Some(if is_ndef { !defined } else { defined })
@@ -2154,7 +2292,7 @@ fn is_directive_line(line: &[PpToken]) -> bool {
 /// the dead group is a new nesting level. Matching on the raw
 /// directive-name text is sufficient and sidesteps the parser
 /// entirely.
-fn is_conditional_by_name(line: &[PpToken], src: &str) -> Option<directive::ConditionalKind> {
+fn is_conditional_by_name(line: &[PpToken], src: SourceWindow<'_>) -> Option<directive::ConditionalKind> {
     // `is_directive_line` guards `line[0] == Hash`; `dispatch_directive`
     // guards `line.len() >= 2`. The name slot must therefore exist
     // and be an identifier to name any directive at all.
@@ -2162,7 +2300,7 @@ fn is_conditional_by_name(line: &[PpToken], src: &str) -> Option<directive::Cond
     if name_tok.kind != PpTokenKind::Ident {
         return None;
     }
-    let name = rcc_lexer::strip_line_splices(&src[name_tok.span.lo.0 as usize..name_tok.span.hi.0 as usize]);
+    let name = rcc_lexer::strip_line_splices(src.slice(name_tok.span.lo.0 as usize..name_tok.span.hi.0 as usize));
     match name.as_str() {
         "if" => Some(directive::ConditionalKind::If),
         "ifdef" => Some(directive::ConditionalKind::IfDef),
@@ -2174,14 +2312,14 @@ fn is_conditional_by_name(line: &[PpToken], src: &str) -> Option<directive::Cond
     }
 }
 
-fn is_directive_named(line: &[PpToken], src: &str, expected: &str) -> bool {
+fn is_directive_named(line: &[PpToken], src: SourceWindow<'_>, expected: &str) -> bool {
     let Some(name_tok) = line.get(1) else {
         return false;
     };
     if name_tok.kind != PpTokenKind::Ident {
         return false;
     }
-    rcc_lexer::strip_line_splices(&src[name_tok.span.lo.0 as usize..name_tok.span.hi.0 as usize]) == expected
+    rcc_lexer::strip_line_splices(src.slice(name_tok.span.lo.0 as usize..name_tok.span.hi.0 as usize)) == expected
 }
 
 fn recover_pragma_operator_end(tokens: &[PpToken], start: usize) -> usize {
@@ -2301,7 +2439,7 @@ fn malformed_pragma_operator(span: Span, label_span: Span, label: &str) -> rcc_e
     }
 }
 
-fn pragma_macro_name<'src>(tokens: &[PpToken], src: &'src str) -> Option<&'src str> {
+fn pragma_macro_name<'src>(tokens: &[PpToken], src: SourceWindow<'src>) -> Option<&'src str> {
     let [name, lparen, string, rparen] = tokens else {
         return None;
     };
@@ -2325,14 +2463,14 @@ enum DiagnosticPragma<'src> {
     Error(&'src str),
 }
 
-fn is_gcc_diagnostic_candidate(tokens: &[PpToken], src: &str) -> bool {
+fn is_gcc_diagnostic_candidate(tokens: &[PpToken], src: SourceWindow<'_>) -> bool {
     matches!(tokens, [gcc, diagnostic, ..] if is_ident_text(gcc, src, "GCC")
         && is_ident_text(diagnostic, src, "diagnostic"))
 }
 
 fn parse_gcc_diagnostic_pragma<'src>(
     tokens: &[PpToken],
-    src: &'src str,
+    src: SourceWindow<'src>,
 ) -> Option<DiagnosticPragma<'src>> {
     let [gcc, diagnostic, action, rest @ ..] = tokens else {
         return None;
@@ -2361,7 +2499,7 @@ fn parse_gcc_diagnostic_pragma<'src>(
     }
 }
 
-fn pragma_warning_name<'src>(token: &PpToken, src: &'src str) -> Option<&'src str> {
+fn pragma_warning_name<'src>(token: &PpToken, src: SourceWindow<'src>) -> Option<&'src str> {
     if !matches!(token.kind, PpTokenKind::StringLit { .. }) {
         return None;
     }
@@ -2378,7 +2516,7 @@ enum PackPragma {
     Set(Option<u32>),
 }
 
-fn parse_pack_pragma(tokens: &[PpToken], src: &str) -> Option<PackPragma> {
+fn parse_pack_pragma(tokens: &[PpToken], src: SourceWindow<'_>) -> Option<PackPragma> {
     let [name, lparen, rest @ .., rparen] = tokens else {
         return None;
     };
@@ -2403,7 +2541,7 @@ fn parse_pack_pragma(tokens: &[PpToken], src: &str) -> Option<PackPragma> {
     }
 }
 
-fn pack_value(token: &PpToken, src: &str) -> Option<u32> {
+fn pack_value(token: &PpToken, src: SourceWindow<'_>) -> Option<u32> {
     if !matches!(token.kind, PpTokenKind::PpNumber(_)) {
         return None;
     }
@@ -2412,7 +2550,7 @@ fn pack_value(token: &PpToken, src: &str) -> Option<u32> {
     matches!(value, 1 | 2 | 4 | 8 | 16).then_some(value)
 }
 
-fn is_ident_text(token: &PpToken, src: &str, expected: &str) -> bool {
+fn is_ident_text(token: &PpToken, src: SourceWindow<'_>, expected: &str) -> bool {
     token.kind == PpTokenKind::Ident
         && src
             .get(token.span.lo.0 as usize..token.span.hi.0 as usize)
@@ -2425,7 +2563,7 @@ fn is_ident_text(token: &PpToken, src: &str, expected: &str) -> bool {
 /// `#pragma` has no body tokens to point at (that edge case currently
 /// dispatches as a silent no-op, but keep the fallback so future
 /// callers can reuse this helper safely).
-fn unknown_pragma(span: Span, tokens: &[PpToken], src: &str) -> rcc_errors::Diagnostic {
+fn unknown_pragma(span: Span, tokens: &[PpToken], src: SourceWindow<'_>) -> rcc_errors::Diagnostic {
     use rcc_errors::{codes::W0001, Diagnostic, Label, Level};
     let (label_span, label_msg) = match tokens.first() {
         Some(tok) => {
@@ -2453,7 +2591,7 @@ fn unknown_pragma(span: Span, tokens: &[PpToken], src: &str) -> rcc_errors::Diag
 fn malformed_diagnostic_pragma(
     span: Span,
     tokens: &[PpToken],
-    src: &str,
+    src: SourceWindow<'_>,
 ) -> rcc_errors::Diagnostic {
     use rcc_errors::{codes::W0001, Diagnostic, Label, Level};
     let label_span = tokens.get(2).map_or(span, |tok| tok.span);
@@ -3753,6 +3891,46 @@ A _Pragma("pop_macro(\"A\")") A
 
         assert_eq!(joined_text(&pp, &out), "012");
         assert!(cap.diagnostics().is_empty(), "unexpected diagnostics: {:?}", cap.diagnostics());
+    }
+
+    #[test]
+    fn streamed_root_releases_consumed_windows_and_keeps_live_macro_spans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("root.c");
+        let mut input = String::from("#define VALUE 42\n");
+        for _ in 0..20_000 { input.push_str("ordinary tokens ordinary tokens\n"); }
+        input.push_str("#line 200 \"virtual.c\"\n#if VALUE != 42\n#error missing macro\n#endif\nVALUE\n");
+        fs::write(&path, &input).unwrap();
+        let (mut sess, cap) = Session::for_test();
+        let root = sess.source_map.write().unwrap().add_stream_file(path);
+        let mut pp = Preprocessor::new(&mut sess);
+        let mut windows: Vec<std::sync::Weak<str>> = Vec::new();
+        let mut answer = false;
+        pp.run_with_context_sink(root, &mut |context, chunk| {
+            let map = context.session.source_map.read().unwrap();
+            for token in chunk {
+                let lo = token.span.lo.0 as usize;
+                let hi = token.span.hi.0 as usize;
+                let file = map.file(token.span.file);
+                let text = file.source_slice(lo..hi).unwrap();
+                if text == "ordinary" {
+                    let (window, _, _) = file.source_origin(lo..hi).unwrap();
+                    let weak = Arc::downgrade(&window);
+                    if !windows.iter().any(|previous| previous.ptr_eq(&weak)) {
+                        windows.push(weak);
+                    }
+                } else if text == "42" {
+                    answer = true;
+                }
+            }
+        });
+        assert!(cap.diagnostics().is_empty(), "{:?}", cap.diagnostics());
+        assert!(answer);
+        assert!(windows.len() > 3, "expected multiple lexical windows");
+        assert!(windows.iter().filter(|window| window.upgrade().is_none()).count() >= 2);
+        let map = pp.session.source_map.read().unwrap();
+        assert!(map.file(root).src.is_empty());
+        assert_eq!(map.file(root).source_slice(14..16), Some("42"));
     }
 
     #[test]

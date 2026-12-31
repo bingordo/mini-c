@@ -52,7 +52,7 @@ pub(crate) struct GuardProbe {
 }
 
 impl GuardProbe {
-    pub(crate) fn push(&mut self, line: &[PpToken], src: &str) {
+    pub(crate) fn push(&mut self, line: &[PpToken], src: crate::source_window::SourceWindow<'_>) {
         if line.is_empty() { return; }
         self.nonblank = self.nonblank.saturating_add(1);
         if self.nonblank == 1 {
@@ -99,7 +99,7 @@ where
     I: Iterator<Item = PpToken>,
 {
     let mut probe = GuardProbe::default();
-    for line in crate::line_stream::LineStream::new(tokens) { probe.push(&line, src); }
+    for line in crate::line_stream::LineStream::new(tokens) { probe.push(&line, crate::source_window::SourceWindow::new(src, 0)); }
     probe.finish(interner)
 }
 
@@ -110,12 +110,12 @@ fn is_hash(tok: &PpToken) -> bool {
     tok.kind == PpTokenKind::Punct(Punct::Hash) && tok.at_line_start
 }
 
-fn ident_is(tok: &PpToken, src: &str, want: &str) -> bool {
+fn ident_is(tok: &PpToken, src: crate::source_window::SourceWindow<'_>, want: &str) -> bool {
     tok.kind == PpTokenKind::Ident && token_text(tok, src) == want
 }
 
-fn token_text(tok: &PpToken, src: &str) -> String {
-    crate::macros::identifier_spelling(&src[tok.span.lo.0 as usize..tok.span.hi.0 as usize]).into_owned()
+fn token_text(tok: &PpToken, src: crate::source_window::SourceWindow<'_>) -> String {
+    crate::macros::identifier_spelling(src.slice(tok.span.lo.0 as usize..tok.span.hi.0 as usize)).into_owned()
 }
 
 #[cfg(test)]

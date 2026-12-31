@@ -99,6 +99,21 @@ pub(crate) struct ExpansionCursor {
 
 impl ExpansionCursor {
     pub(crate) fn is_done(&self) -> bool { self.done }
+    /// Every raw spelling and diagnostic frame still referenced by the
+    /// resumable expansion queue after a completed output batch.
+    pub(crate) fn visit_live_spans(&self, mut visit: impl FnMut(Span)) {
+        for item in &self.work {
+            visit(item.tok.span);
+            if let Some(span) = item.expansion_site { visit(span); }
+            let mut trace = item.trace.as_deref();
+            while let Some(frame) = trace {
+                visit(frame.invocation);
+                visit(frame.definition);
+                trace = frame.parent.as_deref();
+            }
+        }
+    }
+
 }
 
 /// Expand one logical line.

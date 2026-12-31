@@ -1,6 +1,7 @@
 //! Source file identity and contents.
 
 use std::ops::Range;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -20,12 +21,15 @@ pub struct SourceFile {
     pub id: FileId,
     /// Logical file name (may be synthetic, e.g. `<stdin>`).
     pub name: PathBuf,
-    /// File contents.
+    /// Full file contents for the compatibility path; streamed or compacted
+    /// files use physical windows accessed through `source_slice`.
     pub src: Arc<str>,
     /// Cumulative byte offsets of every line start; `line_starts[0] == 0`.
     pub line_starts: Vec<u32>,
     /// Sparse physical excerpts retained after a completed streaming include.
     fragments: Option<Vec<(usize, Arc<str>)>>,
+    stream_end: Option<usize>,
+    stream_windows: Vec<(usize, usize, u64)>,
 }
 
 impl SourceFile {
@@ -39,13 +43,72 @@ impl SourceFile {
                 line_starts.push(next);
             }
         }
-        Self { id, name, src, line_starts, fragments: None }
+        Self { id, name, src, line_starts, fragments: None, stream_end: None, stream_windows: Vec::new() }
     }
 
     /// A compacted file cannot be scanned again; its original coordinates
     /// and retained text are still valid for macro expansion/diagnostics.
     pub fn is_compacted(&self) -> bool {
-        self.fragments.is_some()
+        self.fragments.is_some() && self.stream_end.is_none()
+    }
+
+    /// Whether this physical file is being supplied in lexical windows.
+    pub fn is_streaming(&self) -> bool { self.stream_end.is_some() }
+
+    pub(crate) fn new_stream(id: FileId, name: PathBuf) -> Self {
+        let mut file = Self::new(id, name, Arc::from(""));
+        file.fragments = Some(Vec::new());
+        file.stream_end = Some(0);
+        file
+    }
+
+    pub(crate) fn append_window(&mut self, base: usize, text: Arc<str>) -> Result<(), &'static str> {
+        let end = self.stream_end.ok_or("not a streaming source")?;
+        let new_end = base.checked_add(text.len()).ok_or("source offset overflow")?;
+        if new_end > u32::MAX as usize { return Err("source exceeds 32-bit physical offsets"); }
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        let hash = hasher.finish();
+        if base < end {
+            // Recursive inclusion may revisit an already retired window.
+            // Preserve the original line index; verify the re-read layout.
+            let i = self.stream_windows.binary_search_by_key(&base, |window| window.0)
+                .map_err(|_| "source window changed during recursive inclusion")?;
+            if self.stream_windows[i] != (base, new_end, hash) {
+                return Err("source changed during recursive inclusion");
+            }
+            let fragments = self.fragments.as_mut().expect("stream storage");
+            match fragments.binary_search_by_key(&base, |fragment| fragment.0) {
+                Ok(_) => {},
+                Err(i) => fragments.insert(i, (base, text)),
+            }
+            return Ok(());
+        }
+        if base != end { return Err("noncontiguous streaming source"); }
+        for (index, byte) in text.bytes().enumerate() {
+            if byte == b'\n' { self.line_starts.push((base + index + 1) as u32); }
+        }
+        self.fragments.as_mut().expect("stream storage").push((base, text));
+        self.stream_windows.push((base, new_end, hash));
+        self.stream_end = Some(new_end);
+        Ok(())
+    }
+
+    /// Largest completed window end and next known end after the consumed position.
+    pub fn stream_frontier(&self, consumed: usize) -> (usize, Option<usize>) {
+        let i = self.stream_windows.partition_point(|window| window.1 <= consumed);
+        (i.checked_sub(1).map_or(0, |i| self.stream_windows[i].1),
+         self.stream_windows.get(i).map(|window| window.1))
+    }
+
+    pub(crate) fn retire_windows(&mut self, consumed: usize, live: &[(usize, usize)]) {
+        if !self.is_streaming() { return; }
+        self.fragments.as_mut().expect("stream storage").retain(|(base, text)| {
+            let end = *base + text.len();
+            end > consumed || live.iter().any(|&(lo, hi)| {
+                lo < end && (hi > *base || (lo == hi && lo >= *base))
+            })
+        });
     }
 
     fn fragment(&self, range: Range<usize>) -> Option<(usize, &Arc<str>)> {
@@ -77,7 +140,7 @@ impl SourceFile {
     /// regions share one allocation; the line-start index preserves
     /// original physical coordinates. Called only at a source boundary.
     pub(crate) fn compact(&mut self, spans: &[(usize, usize)]) {
-        if self.is_compacted() { return; }
+        if self.is_compacted() || self.is_streaming() { return; }
         let mut ranges: Vec<(usize, usize)> = spans.iter().map(|&(lo, hi)| {
             assert!(self.src.get(lo..hi).is_some(), "invalid live source span");
             let line = self.line_starts.partition_point(|&p| p as usize <= lo) - 1;

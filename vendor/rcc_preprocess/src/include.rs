@@ -539,6 +539,49 @@ impl Preprocessor<'_> {
         if self.halted {
             return None;
         }
+        if self.session.source_map.read().unwrap().file(file).is_streaming() {
+            // A recursive include of the streamed root may require the same
+            // guard fingerprint as a normal file. Reuse the window reader
+            // and physical identity, including any retired windows it restores.
+            let path = self.session.source_map.read().unwrap().file(file).name.clone();
+            let input = match std::fs::File::open(&path) {
+                Ok(input) => input,
+                Err(error) => {
+                    self.session.handler.err(format!("cannot read C source {}: {error}", path.display())).emit();
+                    self.halted = true;
+                    return None;
+                }
+            };
+            let map = self.session.source_map.clone();
+            let mut raw = crate::source_reader::SourceReader::new(std::io::BufReader::new(input), map.clone(), file);
+            let remaining = self.input_token_limit.saturating_sub(self.input_tokens_seen);
+            let mut seen = 0usize;
+            let mut last_span = None;
+            let mut probe = crate::guard::GuardProbe::default();
+            {
+                let tokens = raw.by_ref().take(remaining.saturating_add(1)).inspect(|token| {
+                    seen += 1;
+                    last_span = Some(token.span);
+                });
+                for line in crate::line_stream::LineStream::new(tokens) {
+                    if need_guard && !line.is_empty() {
+                        let (text, base) = crate::line_source_window(&map, &line);
+                        probe.push(&line, crate::source_window::SourceWindow::new(&text, base));
+                    }
+                }
+            }
+            if let Some(error) = raw.take_error() {
+                self.session.handler.err(format!("cannot read C source {}: {error}", path.display())).emit();
+                self.halted = true;
+                return None;
+            }
+            if seen > remaining {
+                self.report_input_token_limit(last_span.expect("overflow has a token"));
+                return None;
+            }
+            self.input_tokens_seen += seen;
+            return Some(if need_guard { probe.finish(&mut self.session.interner) } else { None });
+        }
         let remaining = self.input_token_limit.saturating_sub(self.input_tokens_seen);
         let mut seen = 0usize;
         let mut last_span = None;

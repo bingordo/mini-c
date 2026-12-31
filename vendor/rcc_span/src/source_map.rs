@@ -34,6 +34,24 @@ impl SourceMap {
         id
     }
 
+    /// Register a physical file whose text will arrive in lexical windows.
+    pub fn add_stream_file(&mut self, name: PathBuf) -> FileId {
+        let id = FileId(self.files.len() as u32);
+        self.files.push(SourceFile::new_stream(id, name));
+        id
+    }
+
+    /// Register the next complete source window with its physical base.
+    pub fn append_stream_window(&mut self, file: FileId, base: usize, text: Arc<str>) -> Result<(), &'static str> {
+        self.files[file.0 as usize].append_window(base, text)
+    }
+
+    /// Drop completed source windows unless they contain live macro or
+    /// expansion spans. Consumers holding source-origin Arcs remain valid.
+    pub fn retire_stream_windows(&mut self, file: FileId, consumed: usize, live: &[(usize, usize)]) {
+        self.files[file.0 as usize].retire_windows(consumed, live);
+    }
+
     /// Load a file from disk.
     pub fn load_file(&mut self, path: &Path) -> std::io::Result<FileId> {
         let bytes = std::fs::read(path)?;
