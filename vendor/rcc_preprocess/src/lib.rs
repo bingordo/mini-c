@@ -598,7 +598,9 @@ impl<'a> Preprocessor<'a> {
         // but must not consume or execute it until the region is drained.
         let mut next_directive = None;
         while !self.halted && !self.cancelled.get() && !stream_failed.get() {
-            let Some(line) = next_directive.take().or_else(|| ls.next_line()) else { break; };
+            let Some((line, line_end)) = next_directive.take().or_else(|| {
+                ls.next_line().map(|line| (line, last_span.get().map(|span| span.hi)))
+            }) else { break; };
             if probe_guard && !line.is_empty() {
                 if streaming {
                     let (text, base) = line_source_window(&source_map, &line);
@@ -617,10 +619,9 @@ impl<'a> Preprocessor<'a> {
                     let window = streaming.then(|| line_source_window(&source_map, &line));
                     let source = window.as_ref().map_or(SourceWindow::new(&src, 0),
                         |(text, base)| SourceWindow::new(text, *base));
-                    // The last raw token is the logical line's terminating
-                    // newline (or its last token at EOF). Lookahead stops
-                    // at the buffered directive until it is dispatched.
-                    let line_end = last_span.get().map_or(line.last().unwrap().span.hi, |span| span.hi);
+                    // The scanner records the terminator when it reads this
+                    // logical line, including when expansion buffers it.
+                    let line_end = line_end.unwrap_or_else(|| line.last().unwrap().span.hi);
                     let directive_output =
                         self.dispatch_directive_with_sink(&line, source, line_end, &mut cond, emitted_tokens, sink);
                     self.emit_output_bounded(emitted_tokens, directive_output, line[0].span, sink);
@@ -666,7 +667,7 @@ impl<'a> Preprocessor<'a> {
                             // The buffered directive is not consumed: its
                             // first byte caps window reclamation.
                             consumed.set(line[0].span.lo.0 as usize);
-                            next_directive = Some(line);
+                            next_directive = Some((line, last_span.get().map(|span| span.hi)));
                             region_done = true;
                             return None;
                         }
