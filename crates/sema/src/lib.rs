@@ -2604,9 +2604,13 @@ impl Checker {
                     return Err(type_error(*span,
                         "extended asm supports one output or a reviewed two-output GP/memory pair"));
                 }
-                if inputs.len()>2 {
-                    return Err(type_error(*span,
-                        "extended asm supports at most two input operands"));
+                let max_inputs = if outputs.is_empty() { 6 } else { 2 };
+                if inputs.len() > max_inputs {
+                    return Err(type_error(*span, if outputs.is_empty() {
+                        "extended asm supports at most six input operands without outputs"
+                    } else {
+                        "extended asm supports at most two input operands"
+                    }));
                 }
                 let mut checked_outputs=Vec::new();
                 for (output_index,output) in outputs.iter().enumerate() {
@@ -2726,18 +2730,22 @@ impl Checker {
                             "matching input requires a non-early GP output"));
                     }
                     let expr=self.check_expr(&input.expr,input.span)?;
-                    if !matches!(expr.ty.unqualified(),CType::Integer { .. })
-                        || !matches!(expr.ty.size_bytes(self.target),Some(4|8))
-                    {
-                        return Err(type_error(input.span,"extended asm input must be i32/i64 scalar"));
+                    let is_int_scalar = matches!(expr.ty.unqualified(), CType::Integer { .. })
+                        && matches!(expr.ty.size_bytes(self.target), Some(4 | 8));
+                    let is_ptr_scalar = matches!(expr.ty.unqualified(), CType::Pointer(_))
+                        && !expr.ty.contains_volatile()
+                        && !expr.ty.contains_atomic()
+                        && expr.ty.size_bytes(self.target) == Some(8);
+                    if !is_int_scalar && !is_ptr_scalar {
+                        return Err(type_error(input.span,"extended asm input must be i32/i64 scalar or non-volatile/non-atomic 64-bit pointer"));
                     }
-                    if cpuid_contract && expr.ty.size_bytes(self.target)!=Some(4) {
+                    if cpuid_contract && (!is_int_scalar || expr.ty.size_bytes(self.target)!=Some(4)) {
                         return Err(type_error(input.span,"cpuid input must be 32-bit integer scalar"));
                     }
-                    if xgetbv_contract && expr.ty.size_bytes(self.target)!=Some(4) {
+                    if xgetbv_contract && (!is_int_scalar || expr.ty.size_bytes(self.target)!=Some(4)) {
                         return Err(type_error(input.span,"xgetbv input must be 32-bit integer scalar"));
                     }
-                    if gp_memory_read && (expr.category!=Category::LValue
+                    if gp_memory_read && (!is_int_scalar || expr.category!=Category::LValue
                         || expr.ty.size_bytes(self.target)
                             !=checked_outputs[0].expr.ty.size_bytes(self.target))
                     {
@@ -2777,7 +2785,7 @@ impl Checker {
                     {
                         return Err(type_error(input.span,"matching 0 input/output GP widths must agree"));
                     }
-                    if inputs.len()==2 &&
+                    if inputs.len()==2 && !checked_outputs.is_empty() &&
                         expr.ty.size_bytes(self.target)!=checked_outputs[0].expr.ty.size_bytes(self.target)
                     {
                         return Err(type_error(input.span,

@@ -6186,9 +6186,82 @@ fn recovery_rolls_back_block_scope_function_declarations() {
 }
 
 #[test]
-fn extended_asm_rejects_more_than_two_inputs_fail_closed() {
-    let source = r#"void f(int a, int b, int c) { __asm__ __volatile__("nop" : : "r"(a), "r"(b), "r"(c) : "memory"); }"#;
+fn extended_asm_rejects_more_than_two_inputs_with_output_fail_closed() {
+    let source = r#"int f(int a, int b, int c) { int out; __asm__ __volatile__("nop" : "=r"(out) : "r"(a), "r"(b), "r"(c) : "memory"); return out; }"#;
     reject(source, "extended asm supports at most two input operands");
+}
+
+#[test]
+fn extended_asm_admits_pointer_inputs_and_up_to_six_without_outputs() {
+    let two_ptrs = r#"
+        void f(unsigned short *a, const unsigned char *b) {
+            __asm__ __volatile__("nop" : : "r"(a), "r"(b) : "memory");
+        }
+    "#;
+    let items = check(two_ptrs).expect("2 pointer inputs with 0 outputs must check");
+    let CheckedItem::Function(f) = &items[0] else { panic!("expected function") };
+    let CheckedStmt::Block(stmts) = &f.body else { panic!("expected block") };
+    let CheckedStmt::ExtendedAsm { outputs, inputs, clobbers, .. } = &stmts[0]
+        else { panic!("expected extended asm") };
+    assert!(outputs.is_empty());
+    assert_eq!(inputs.len(), 2);
+    assert_eq!(clobbers, &["memory"]);
+    assert!(inputs.iter().all(|i| matches!(i.expr.ty.unqualified(), CType::Pointer(_))));
+
+    let six_ptrs = r#"
+        void f(unsigned short *a, unsigned short *b, unsigned char *c,
+               unsigned char *d, const unsigned short *e, const unsigned char *g) {
+            __asm__ __volatile__("nop" : : "r"(a), "r"(b), "r"(c), "r"(d), "r"(e), "r"(g) : "memory");
+        }
+    "#;
+    let items = check(six_ptrs).expect("6 pointer inputs with 0 outputs must check");
+    let CheckedItem::Function(f) = &items[0] else { panic!("expected function") };
+    let CheckedStmt::Block(stmts) = &f.body else { panic!("expected block") };
+    let CheckedStmt::ExtendedAsm { outputs, inputs, clobbers, .. } = &stmts[0]
+        else { panic!("expected extended asm") };
+    assert!(outputs.is_empty());
+    assert_eq!(inputs.len(), 6);
+    assert_eq!(clobbers, &["memory"]);
+    assert!(inputs.iter().all(|i| matches!(i.expr.ty.unqualified(), CType::Pointer(_))));
+}
+
+#[test]
+fn extended_asm_rejects_seven_inputs_and_qualified_pointers_fail_closed() {
+    let seven = r#"
+        void f(unsigned short *a, unsigned short *b, unsigned char *c,
+               unsigned char *d, unsigned short *e, unsigned char *g, unsigned char *h) {
+            __asm__ __volatile__("nop" : : "r"(a), "r"(b), "r"(c), "r"(d), "r"(e), "r"(g), "r"(h) : "memory");
+        }
+    "#;
+    reject(seven, "extended asm supports at most six input operands without outputs");
+
+    let volatile_ptr = r#"
+        void f(unsigned short *volatile p) {
+            __asm__ __volatile__("nop" : : "r"(p) : "memory");
+        }
+    "#;
+    reject(volatile_ptr, "non-volatile/non-atomic 64-bit pointer");
+
+    let volatile_pointee = r#"
+        void f(volatile unsigned short *p) {
+            __asm__ __volatile__("nop" : : "r"(p) : "memory");
+        }
+    "#;
+    reject(volatile_pointee, "non-volatile/non-atomic 64-bit pointer");
+
+    let atomic_ptr = r#"
+        void f(unsigned short *_Atomic p) {
+            __asm__ __volatile__("nop" : : "r"(p) : "memory");
+        }
+    "#;
+    reject(atomic_ptr, "non-volatile/non-atomic 64-bit pointer");
+
+    let atomic_pointee = r#"
+        void f(_Atomic(unsigned short) *p) {
+            __asm__ __volatile__("nop" : : "r"(p) : "memory");
+        }
+    "#;
+    reject(atomic_pointee, "non-volatile/non-atomic 64-bit pointer");
 }
 
 #[test]
