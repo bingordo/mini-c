@@ -15,7 +15,9 @@
 //! Warning codes use the `WNNNN` spelling and live in their own
 //! namespace; task 04-16 introduces the first, W0001 for unknown
 //! `#pragma` directives, and task 07-12 introduces W0012 for
-//! complex-to-real imaginary-part discard.
+//! complex-to-real imaginary-part discard. The code identifies the original
+//! diagnostic even when warning policy promotes its severity to an error
+//! (for example, `-Werror` retains the W code and sets the error level).
 //!
 //! The preprocessor block E0001..E0020 was filled during lexer work, so
 //! task 04-03 borrows the first slot of the parser window for the

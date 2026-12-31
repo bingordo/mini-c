@@ -170,6 +170,16 @@ const WARNING_RECORDS: &[WarningRecord] = &[
         category: WarningCategory::Default,
     },
     WarningRecord {
+        code: Some(codes::W0034),
+        names: &["gnu-extension-prefix"],
+        category: WarningCategory::Extension,
+    },
+    WarningRecord {
+        code: Some(codes::W0035),
+        names: &["c11-anonymous-struct", "c11-anonymous-union"],
+        category: WarningCategory::Extension,
+    },
+    WarningRecord {
         code: Some(codes::W0027),
         names: &["unused-function"],
         category: WarningCategory::Wall,
@@ -429,6 +439,27 @@ fn warning_name_matches(query: &str, configured: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_registered_warning_has_a_policy_record() {
+        for &(code, _) in codes::ALL_CODES {
+            if code.starts_with('W') {
+                assert!(warning_record_for_code(code).is_some(), "missing warning policy: {code}");
+            }
+        }
+        for (code, name) in [
+            (codes::W0034, "gnu-extension-prefix"),
+            (codes::W0035, "c11-anonymous-struct"),
+            (codes::W0035, "c11-anonymous-union"),
+        ] {
+            let mut policy = WarningConfig::default();
+            assert!(policy.should_emit_warning(Some(code)));
+            policy.promote_warning(name);
+            assert!(policy.promotes_warning_to_error(Some(code)));
+            policy.disable_warning(name);
+            assert!(!policy.should_emit_warning(Some(code)));
+        }
+    }
 
     #[test]
     fn named_warning_matches_code_and_alias() {
