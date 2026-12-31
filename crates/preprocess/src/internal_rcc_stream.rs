@@ -426,6 +426,21 @@ mod tests {
     }
 
     #[test]
+    fn line_directive_with_multiline_comment_matches_gcc() {
+        // GCC maps the physical line after the directive's terminating
+        // newline to 200. Clang instead reports 201 for this fixture.
+        let dir = directory();
+        let root = dir.join("root.c");
+        std::fs::write(&root, "#line 200 /* multiline\ncomment */\nint x=__LINE__;\n").unwrap();
+        let tokens = start(&root, &[OsString::from("-E"), OsString::from("-nostdinc")])
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(tokens.iter().map(|t| t.spelling.as_ref()).collect::<Vec<_>>(),
+            ["int", "x", "=", "200", ";"]);
+        assert_eq!(tokens[1].line, 200);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn compacted_header_keeps_macro_tokens_and_saved_definition_origins() {
         let dir = directory();
         let root = dir.join("main.c");
