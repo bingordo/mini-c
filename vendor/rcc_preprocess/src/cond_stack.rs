@@ -193,6 +193,11 @@ impl CondStack {
         }
     }
 
+    /// Physical opening sites still needed by deferred diagnostics.
+    pub(crate) fn open_spans(&self) -> impl Iterator<Item = Span> + '_ {
+        self.frames.iter().map(|frame| frame.open_span)
+    }
+
     /// Consume the stack and return any remaining (unclosed) frames.
     /// Called from [`crate::Preprocessor::run`] at end-of-file; the
     /// caller emits one E0018 per returned frame.

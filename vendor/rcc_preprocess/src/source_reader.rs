@@ -40,6 +40,8 @@ impl<R: BufRead> SourceReader<R> {
     }
 
     pub(crate) fn with_byte_limit(mut self, limit: usize) -> Self { self.byte_limit = limit; self }
+    pub(crate) fn set_byte_limit(&mut self, limit: usize) { self.byte_limit = limit; }
+    pub(crate) fn has_error(&self) -> bool { self.error.is_some() }
     pub(crate) fn raw_bytes(&self) -> usize { self.raw_bytes }
 
     pub(crate) fn first_invalid_ucn(&self) -> Option<Span> { self.first_invalid_ucn }
@@ -55,7 +57,10 @@ impl<R: BufRead> SourceReader<R> {
                     .read_until(b'\n', &mut bytes).map_err(|e| e.to_string())?;
                 self.raw_bytes = self.raw_bytes.saturating_add(read);
                 if self.raw_bytes > self.byte_limit { return Err("preprocessing source byte limit exceeded".into()); }
-                self.eof = read == 0;
+                // read_until stops at a newline, EOF, or the bounded
+                // sentinel (already rejected above). A non-newline tail
+                // is therefore final, even if it is larger than target.
+                self.eof = read == 0 || bytes.last() != Some(&b'\n');
             }
             if bytes.is_empty() { return Ok(()); }
             let text = crate::source_charset::decode_source_bytes(&bytes);

@@ -104,6 +104,14 @@ impl RawSource<'_> {
         match self { Self::Borrowed(_) => 0, Self::Streamed(raw) => raw.raw_bytes() }
     }
 
+    fn set_byte_limit(&mut self, limit: usize) {
+        if let Self::Streamed(raw) = self { raw.set_byte_limit(limit); }
+    }
+
+    fn has_error(&self) -> bool {
+        matches!(self, Self::Streamed(raw) if raw.has_error())
+    }
+
     fn take_error(&mut self) -> Option<String> {
         match self { Self::Borrowed(_) => None, Self::Streamed(raw) => raw.take_error() }
     }
@@ -368,6 +376,7 @@ impl<'a> Preprocessor<'a> {
     fn retire_root_windows(
         &self, file: FileId, consumed: usize, retired: &mut usize,
         check_at: &mut usize, cursor: Option<&expand::ExpansionCursor>,
+        cond: &cond_stack::CondStack, invalid_ucn: Option<Span>,
     ) {
         if consumed < *check_at { return; }
         let (frontier, next) = self.session.source_map.read().unwrap().file(file).stream_frontier(consumed);
@@ -383,6 +392,8 @@ impl<'a> Preprocessor<'a> {
             retain(def.def_span);
             for token in &def.body { retain(token.span); }
         }
+        for span in cond.open_spans() { retain(span); }
+        if let Some(span) = invalid_ucn { retain(span); }
         if let Some(cursor) = cursor { cursor.visit_live_spans(retain); }
         self.session.source_map.write().unwrap().retire_stream_windows(file, frontier, &live);
         *retired = frontier;
@@ -559,10 +570,16 @@ impl<'a> Preprocessor<'a> {
         let last_span = Cell::new(None);
         let ceiling = Cell::new(self.input_token_limit.saturating_sub(self.input_tokens_seen).saturating_add(1));
         let streamed_bytes = Cell::new(0usize);
+        let stream_limit = Cell::new(self.source_byte_limit.saturating_sub(self.source_bytes_seen));
+        let stream_failed = Cell::new(false);
+        let invalid_ucn = Cell::new(None);
         let tokens = std::iter::from_fn(|| {
             if scanned.get() >= ceiling.get() { return None; }
+            raw.set_byte_limit(stream_limit.get());
             let token = raw.next();
             streamed_bytes.set(raw.raw_bytes());
+            stream_failed.set(raw.has_error());
+            invalid_ucn.set(raw.first_invalid_ucn());
             token.inspect(|tok| {
                 scanned.set(scanned.get() + 1);
                 last_span.set(Some(tok.span));
@@ -580,7 +597,7 @@ impl<'a> Preprocessor<'a> {
         // The expansion cursor may look ahead as far as the next directive,
         // but must not consume or execute it until the region is drained.
         let mut next_directive = None;
-        while !self.halted && !self.cancelled.get() {
+        while !self.halted && !self.cancelled.get() && !stream_failed.get() {
             let Some(line) = next_directive.take().or_else(|| ls.next_line()) else { break; };
             if probe_guard && !line.is_empty() {
                 if streaming {
@@ -591,7 +608,8 @@ impl<'a> Preprocessor<'a> {
                 }
             }
             if !self.account_stream_bytes(root, streamed_bytes.get(), &mut accounted_bytes)
-                || !self.account_stream_scan(scanned.get(), &mut accounted, last_span.get()) {
+                || !self.account_stream_scan(scanned.get(), &mut accounted, last_span.get())
+                || stream_failed.get() {
                 break;
             }
             if is_directive_line(&line) {
@@ -599,13 +617,17 @@ impl<'a> Preprocessor<'a> {
                     let window = streaming.then(|| line_source_window(&source_map, &line));
                     let source = window.as_ref().map_or(SourceWindow::new(&src, 0),
                         |(text, base)| SourceWindow::new(text, *base));
+                    // The last raw token is the logical line's terminating
+                    // newline (or its last token at EOF). Lookahead stops
+                    // at the buffered directive until it is dispatched.
+                    let line_end = last_span.get().map_or(line.last().unwrap().span.hi, |span| span.hi);
                     let directive_output =
-                        self.dispatch_directive_with_sink(&line, source, &mut cond, emitted_tokens, sink);
+                        self.dispatch_directive_with_sink(&line, source, line_end, &mut cond, emitted_tokens, sink);
                     self.emit_output_bounded(emitted_tokens, directive_output, line[0].span, sink);
                 }
                 if retire_root {
                     if let Some(last) = last_span.get() {
-                        self.retire_root_windows(root, last.hi.0 as usize, &mut retired, &mut retire_check_at, None);
+                        self.retire_root_windows(root, last.hi.0 as usize, &mut retired, &mut retire_check_at, None, &cond, invalid_ucn.get());
                     }
                 }
                 // Child include work has reduced the shared budget while
@@ -613,12 +635,14 @@ impl<'a> Preprocessor<'a> {
                 // overflow sentinel beyond the newly remaining allowance.
                 ceiling.set(scanned.get().saturating_add(
                     self.input_token_limit.saturating_sub(self.input_tokens_seen)).saturating_add(1));
+                stream_limit.set(accounted_bytes.saturating_add(
+                    self.source_byte_limit.saturating_sub(self.source_bytes_seen)));
                 continue;
             }
             if !cond.is_active() || line.is_empty() {
                 if retire_root {
                     if let Some(last) = last_span.get() {
-                        self.retire_root_windows(root, last.hi.0 as usize, &mut retired, &mut retire_check_at, None);
+                        self.retire_root_windows(root, last.hi.0 as usize, &mut retired, &mut retire_check_at, None, &cond, invalid_ucn.get());
                     }
                 }
                 continue;
@@ -639,6 +663,8 @@ impl<'a> Preprocessor<'a> {
                     }
                     match ls.next_line() {
                         Some(line) if is_directive_line(&line) => {
+                            // The buffered directive is not consumed: its
+                            // first byte caps window reclamation.
                             consumed.set(line[0].span.lo.0 as usize);
                             next_directive = Some(line);
                             region_done = true;
@@ -655,7 +681,7 @@ impl<'a> Preprocessor<'a> {
                             }
                             // Never hand a truncated over-budget logical
                             // line to the expansion engine.
-                            if scanned.get() >= ceiling.get() {
+                            if scanned.get() >= ceiling.get() || stream_failed.get() {
                                 region_done = true;
                                 return None;
                             }
@@ -694,12 +720,15 @@ impl<'a> Preprocessor<'a> {
                     self.track_expansions.then_some(&mut traces),
                 );
                 if !self.account_stream_bytes(root, streamed_bytes.get(), &mut accounted_bytes)
-                    || !self.account_stream_scan(scanned.get(), &mut accounted, last_span.get()) {
+                    || !self.account_stream_scan(scanned.get(), &mut accounted, last_span.get())
+                    || stream_failed.get() {
+                    // Do not flush a partially scanned region after a read
+                    // error (including a byte-budget violation).
                     break;
                 }
                 self.flush_expanded_text_sink(expanded, traces, emitted_tokens, span, sink);
                 if retire_root {
-                    self.retire_root_windows(root, consumed.get(), &mut retired, &mut retire_check_at, Some(&cursor));
+                    self.retire_root_windows(root, consumed.get(), &mut retired, &mut retire_check_at, Some(&cursor), &cond, invalid_ucn.get());
                 }
                 if self.expansion_steps.get() > self.expansion_step_limit {
                     self.halted = true;
@@ -712,7 +741,9 @@ impl<'a> Preprocessor<'a> {
 
         drop(ls);
         if let Some(error) = raw.take_error() {
-            self.session.handler.err(format!("cannot read C source {}: {error}", path.display())).emit();
+            if !self.halted {
+                self.session.handler.err(format!("cannot read C source {}: {error}", path.display())).emit();
+            }
             self.halted = true;
         }
         if let Some(span) = raw.first_invalid_ucn() {
@@ -1611,6 +1642,7 @@ impl<'a> Preprocessor<'a> {
         &mut self,
         line: &[PpToken],
         src: SourceWindow<'_>,
+        line_end: BytePos,
         cond: &mut cond_stack::CondStack,
         emitted_tokens: &mut usize,
         sink: &mut F,
@@ -1642,7 +1674,7 @@ impl<'a> Preprocessor<'a> {
         // runtime path handles `#line MACRO` before parse_directive_ext
         // would reject the leading identifier as malformed.
         if is_directive_named(line, src, "line") {
-            self.dispatch_line_directive(line);
+            self.dispatch_line_directive(line, line_end);
             return Vec::new();
         }
 
@@ -1726,7 +1758,7 @@ impl<'a> Preprocessor<'a> {
                 }
             }
             Ok(directive::Directive::Line { span, line, file }) => {
-                self.apply_line_directive(span, line, file);
+                self.apply_line_directive(span, line_end, line, file);
             }
             Ok(directive::Directive::Error { span, message }) => {
                 self.dispatch_error_directive(span, &message);
@@ -1748,7 +1780,7 @@ impl<'a> Preprocessor<'a> {
         Vec::new()
     }
 
-    fn dispatch_line_directive(&mut self, line: &[PpToken]) {
+    fn dispatch_line_directive(&mut self, line: &[PpToken], line_end: BytePos) {
         let hash = &line[0];
         let span = line.last().map(|t| hash.span.to(t.span)).unwrap_or(hash.span);
         let expanded = self.expand_tokens(line[2..].to_vec());
@@ -1757,7 +1789,7 @@ impl<'a> Preprocessor<'a> {
             directive::parse_expanded_line_operands(span, &expanded, &sm)
         };
         match parsed {
-            Ok((line_no, file)) => self.apply_line_directive(span, line_no, file),
+            Ok((line_no, file)) => self.apply_line_directive(span, line_end, line_no, file),
             Err(diag) => self.session.handler.emit(&diag),
         }
     }
@@ -2046,7 +2078,7 @@ impl<'a> Preprocessor<'a> {
     ///
     /// `#line 0` and `#line N` for `N > 2147483647` are rejected with
     /// E0029 per §6.10.4p3 and no override is installed.
-    fn apply_line_directive(&mut self, span: Span, line: u32, file: Option<String>) {
+    fn apply_line_directive(&mut self, span: Span, line_end: BytePos, line: u32, file: Option<String>) {
         // §6.10.4p3: `0 < N <= 2147483647`. `u32::parse` already
         // capped at 4294967295, so we only have to guard the low and
         // high ends; `line as i64` keeps the check straightforward.
@@ -2059,7 +2091,10 @@ impl<'a> Preprocessor<'a> {
         let directive_file = span.file;
         let directive_phys_line = {
             let sm = self.session.source_map.read().unwrap();
-            sm.lookup_line_col(directive_file, span.lo).line
+            // The directive can span several physical lines through
+            // splices or block comments. The override starts after the
+            // physical line containing its terminating newline.
+            sm.lookup_line_col(directive_file, BytePos(line_end.0.saturating_sub(1))).line
         };
         let start = directive_phys_line.saturating_add(1);
 
@@ -3931,6 +3966,28 @@ A _Pragma("pop_macro(\"A\")") A
         let map = pp.session.source_map.read().unwrap();
         assert!(map.file(root).src.is_empty());
         assert_eq!(map.file(root).source_slice(14..16), Some("42"));
+    }
+
+    #[test]
+    fn streamed_root_rechecks_shared_byte_budget_after_include() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("root.c");
+        let header = tmp.path().join("large.h");
+        fs::write(&header, " ".repeat(4096)).unwrap();
+        let mut input = String::from("#include \"large.h\"\n");
+        input.push_str(&"\n".repeat(65_536 - input.len()));
+        input.push_str("rejected_window_marker\n");
+        input.push_str(&" ".repeat(4096));
+        fs::write(&path, &input).unwrap();
+        let (mut sess, cap) = Session::for_test();
+        let root = sess.source_map.write().unwrap().add_stream_file(path);
+        let mut pp = Preprocessor::new(&mut sess);
+        pp.source_byte_limit = 65_536 + 4096 + 8;
+        let mut output = Vec::new();
+        pp.run_with_context_sink(root, &mut |_, chunk| output.extend(chunk));
+        assert!(output.is_empty());
+        assert!(cap.diagnostics().iter().any(|d| d.message.contains("source byte limit exceeded")));
+        assert!(pp.source_bytes_seen <= pp.source_byte_limit);
     }
 
     #[test]

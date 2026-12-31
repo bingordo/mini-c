@@ -216,6 +216,17 @@ int second = __LINE__;
 }
 
 #[test]
+fn line_directive_uses_physical_terminator_after_splice_or_comment() {
+    compare(r#"#li??/
+ne 100 "generated.c"
+int first = __LINE__;
+#line 200 /* multiline
+comment */
+int second = __LINE__;
+"#, &[]);
+}
+
+#[test]
 fn line_and_file_builtins_in_object_function_and_indirect_macros() {
     compare(r#"
 #line 100 "virtual name.c"
