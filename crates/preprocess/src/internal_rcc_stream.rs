@@ -411,7 +411,7 @@ mod tests {
         let mut source = String::from("#define ADD(a,b) ((a)+(b))\n#define OLD 3\n");
         while source.len() < 63_000 { source.push_str("/* padding padding padding */\n"); }
         source.push_str("int result=ADD(\n");
-        while source.len() < 70_000 { source.push_str("\n"); }
+        while source.len() < 70_000 { source.push('\n'); }
         source.push_str("OLD,\n4);\n#li??/\nne 100 \"generated.c\"\n#define VALUE 8\nint x=VALUE;\n");
         std::fs::write(&root, &source).unwrap();
         let tokens = start(&root, &[OsString::from("-E"), OsString::from("-nostdinc")])
