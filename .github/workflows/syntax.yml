@@ -65,6 +65,9 @@ jobs:
             mini-c-${{ runner.os }}-${{ steps.rust.outputs.release }}-
       - name: Workspace tests (single Cargo invocation)
         run: cargo test -p c-builtin-contracts -p mini-c-syntax -p mini-c-preprocess -p mini-c-sema -p mini-c -p mini-c-fuzz
+      - name: Vendored source-map unit tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path vendor/rcc_span/Cargo.toml --target-dir target
       - name: Vendored lexer unit tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path vendor/rcc_lexer/Cargo.toml --target-dir target

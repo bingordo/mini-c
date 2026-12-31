@@ -1016,8 +1016,8 @@ impl Expander<'_> {
     /// materialise the paste operands' text before re-lexing.
     fn token_text(&self, tok: &PpToken) -> String {
         let sm = self.source_map.read().unwrap();
-        let src = &sm.file(tok.span.file).src;
-        strip_line_splices(&src[tok.span.lo.0 as usize..tok.span.hi.0 as usize])
+        let file = sm.file(tok.span.file);
+        strip_line_splices(file.source_slice(tok.span.lo.0 as usize..tok.span.hi.0 as usize).expect("live token span"))
     }
 
     /// Render a function-like macro argument's raw token sequence as a
@@ -1353,9 +1353,9 @@ impl Expander<'_> {
     /// recover it on demand from the token's span.
     fn symbol_of(&mut self, tok: &PpToken) -> Symbol {
         let sm = self.source_map.read().unwrap();
-        let src = &sm.file(tok.span.file).src;
+        let file = sm.file(tok.span.file);
         let spelling = crate::macros::identifier_spelling(
-            &src[tok.span.lo.0 as usize..tok.span.hi.0 as usize]);
+            file.source_slice(tok.span.lo.0 as usize..tok.span.hi.0 as usize).expect("live identifier span"));
         self.interner.intern(&spelling)
     }
 }

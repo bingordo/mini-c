@@ -34,12 +34,11 @@ macro_rules! capture_expansion {
         if span.file.0 == u32::MAX { return None; }
         let physical = map.file(span.file);
         let logical = context.line_overrides.effective_file(&map, span.file, span.lo);
+        let (source, start, end) = physical.source_origin(span.lo.0 as usize..span.hi.0 as usize)?;
         Some(SourceSite {
             file: Arc::from(map.file(logical).name.to_string_lossy().as_ref()),
             line: context.line_overrides.effective_line(&map, span.file, span.lo) as usize,
-            source: physical.src.clone(),
-            start: span.lo.0 as usize,
-            end: span.hi.0 as usize,
+            source, start, end,
         })
     };
     for (key, current) in pending.into_iter().rev() {
@@ -394,7 +393,7 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
             let source = map.file(token.span.file);
             let lo = token.span.lo.0 as usize;
             let hi = token.span.hi.0 as usize;
-            let Some(raw) = source.src.get(lo..hi) else {
+            let Some(raw) = source.source_slice(lo..hi) else {
                 adapter_error = Some("preprocessor returned an invalid token span".into());
                 return;
             };

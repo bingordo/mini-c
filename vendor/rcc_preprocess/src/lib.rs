@@ -198,6 +198,8 @@ pub struct Preprocessor<'a> {
     /// before EOF. This is not an error and emits no new diagnostics.
     cancelled: Cell<bool>,
     track_expansions: bool,
+    compact_completed_headers: bool,
+    reloaded_headers: FxHashMap<PathBuf, FileId>,
     output_traces: Vec<Option<Arc<expand::ExpansionFrame>>>,
 }
 
@@ -244,6 +246,8 @@ impl<'a> Preprocessor<'a> {
             halted: false,
             cancelled: Cell::new(false),
             track_expansions: false,
+            compact_completed_headers: false,
+            reloaded_headers: FxHashMap::default(),
             output_traces: Vec::new(),
         }
     }
@@ -269,7 +273,7 @@ impl<'a> Preprocessor<'a> {
     /// CPP-to-parser streaming driver used to audit bootstrap-sized C files.
     ///
     /// These are hard work/byte limits, not a promise of constant memory:
-    /// source text is still retained by SourceMap, and active macro regions
+    /// active sources are still retained by SourceMap, and active macro regions
     /// may require extra buffering. Legacy collector/adapter users retain
     /// their default 16 MiB source and one-million-token limits.
     ///
@@ -285,6 +289,37 @@ impl<'a> Preprocessor<'a> {
         self.expansion_step_limit = EXPANSION_STEPS;
         // Synthetic-token allocations are intentionally kept at the
         // existing 16 MiB limit, as are max include/macro recursion limits.
+    }
+
+    /// Opt into sparse storage for completed guarded/once-only headers.
+    /// The sink must own its emitted text and the diagnostic emitter must
+    /// not render source snippets from the full SourceFile::src field.
+    /// The legacy collector never opts in.
+    pub fn enable_header_reclamation(&mut self) {
+        self.compact_completed_headers = true;
+    }
+
+    fn reclaim_completed_header(&mut self, file: FileId) {
+        if !self.compact_completed_headers || self.include_stack.contains(&file)
+            || (!self.pragma_once.contains_key(&file) && !self.include_guards.contains_key(&file))
+        {
+            return;
+        }
+        // Replacement tokens and definition locations survive the end of
+        // the header, including definitions saved by push_macro.
+        let mut spans = Vec::new();
+        let mut retain = |span: Span| {
+            if span.file == file {
+                spans.push((span.lo.0 as usize, span.hi.0 as usize));
+            }
+        };
+        for def in self.macros.iter().chain(self.macro_stack.values().flatten().filter_map(Option::as_ref)) {
+            retain(def.def_span);
+            for token in &def.body {
+                retain(token.span);
+            }
+        }
+        self.session.source_map.write().unwrap().compact_file(file, &spans);
     }
 
     /// Enable invocation traces for subsequently emitted chunks.
@@ -1857,7 +1892,7 @@ impl<'a> Preprocessor<'a> {
         // identifier checks must see the same text the lexer tokenized
         // (#10650).
         rcc_lexer::strip_line_splices(
-            &file.src[token.span.lo.0 as usize..token.span.hi.0 as usize])
+            file.source_slice(token.span.lo.0 as usize..token.span.hi.0 as usize).expect("live token span"))
     }
 
     /// Install a `#line` override driven by a [`directive::Directive::Line`].
@@ -3718,6 +3753,44 @@ A _Pragma("pop_macro(\"A\")") A
 
         assert_eq!(joined_text(&pp, &out), "012");
         assert!(cap.diagnostics().is_empty(), "unexpected diagnostics: {:?}", cap.diagnostics());
+    }
+
+    #[test]
+    fn streaming_reclaims_completed_guarded_headers_and_reloads_on_undef() {
+        let tmp = tempfile::tempdir().unwrap();
+        let header = tmp.path().join("guard.h");
+        let large_comment = format!("/*{}*/\n", "padding ".repeat(4096));
+        fs::write(&header, format!(
+            "#ifndef GUARD_H\n#define GUARD_H\n{large_comment}#define VALUE 42\nheader_marker\n#endif\n"
+        )).unwrap();
+        let main = tmp.path().join("main.c");
+        fs::write(&main, "#include \"guard.h\"\nVALUE\n#include \"guard.h\"\n#undef GUARD_H\n#include \"guard.h\"\nVALUE\n").unwrap();
+        let (mut sess, cap) = Session::for_test();
+        let id = sess.source_map.write().unwrap().load_file(&main).unwrap();
+        let mut pp = Preprocessor::new(&mut sess);
+        pp.enable_header_reclamation();
+        let mut output = Vec::new();
+        let mut full_sources = Vec::new();
+        pp.run_with_context_sink(id, &mut |context, chunk| {
+            let map = context.session.source_map.read().unwrap();
+            for token in chunk {
+                if matches!(token.kind, PpTokenKind::Whitespace | PpTokenKind::Newline | PpTokenKind::Eof) { continue; }
+                let file = map.file(token.span.file);
+                let text = file.source_slice(token.span.lo.0 as usize..token.span.hi.0 as usize).unwrap();
+                if text == "header_marker" {
+                    full_sources.push(Arc::downgrade(&file.src));
+                }
+                output.push(text.to_owned());
+            }
+        });
+        assert!(cap.diagnostics().is_empty(), "{:?}", cap.diagnostics());
+        assert_eq!(output, ["header_marker", "42", "header_marker", "42"]);
+        assert_eq!(full_sources.len(), 2);
+        assert!(full_sources.iter().all(|weak| weak.upgrade().is_none()));
+        let map = pp.session.source_map.read().unwrap();
+        let headers: Vec<_> = map.files().filter(|f| f.name == header).collect();
+        assert_eq!(headers.len(), 2);
+        assert!(headers.iter().all(|f| f.is_compacted()));
     }
 
     #[test]

@@ -583,15 +583,11 @@ impl Preprocessor<'_> {
         // stable across repeat inclusions. `SourceMap::load_file`
         // always appends a fresh entry, so this check is what makes
         // the guard optimisation reachable at all.
-        let existing = self
-            .session
-            .source_map
-            .read()
-            .unwrap()
-            .files()
-            .find(|f| f.name == resolved)
-            .map(|f| f.id);
-        let new_file = match existing {
+        let existing = self.reloaded_headers.get(&resolved).copied().or_else(|| {
+            self.session.source_map.read().unwrap().files()
+                .find(|f| f.name == resolved).map(|f| f.id)
+        });
+        let mut new_file = match existing {
             Some(id) => id,
             None => match self.load_include_source_bounded(&resolved, directive_span) {
                 Ok(Some(id)) => id,
@@ -621,6 +617,23 @@ impl Preprocessor<'_> {
             if self.macros.is_defined(guard_sym) {
                 return;
             }
+        }
+
+        // A guarded header can be re-entered after its guard is undefined.
+        // Use a fresh physical identity for the reloaded source: surviving
+        // definitions and location metadata keep referencing the old sparse
+        // snapshot, regardless of whether the disk file has changed.
+        let compacted = self.session.source_map.read().unwrap().file(new_file).is_compacted();
+        if compacted {
+            new_file = match self.load_include_source_bounded(&resolved, directive_span) {
+                Ok(Some(id)) => id,
+                Ok(None) => return,
+                Err(err) => {
+                    self.session.handler.emit(&cannot_load_header(directive_span, &resolved, &err));
+                    return;
+                }
+            };
+            self.reloaded_headers.insert(resolved.clone(), new_file);
         }
 
         if let Some(&active_count) = self.active_includes.get(&new_file) {
@@ -728,6 +741,9 @@ impl Preprocessor<'_> {
             }
         }
 
+        // No scanner, conditional frame or expansion cursor of this header
+        // remains active after the recursive sink has returned.
+        self.reclaim_completed_header(new_file);
     }
 }
 

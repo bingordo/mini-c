@@ -1,10 +1,14 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-exclude = ["vendor/rcc_preprocess", "vendor/rcc_lexer"]
+exclude = ["vendor/rcc_preprocess", "vendor/rcc_lexer", "vendor/rcc_span"]
 
 [workspace.dependencies]
 # The generated expression parser consumes tokens from the handwritten lexer.
 # LALRPOP 0.23.1 `std` also activates the optional regex-automata crate;
 # disabling all optional features keeps the normal workspace dependency-free.
 lalrpop-util = { version = "=0.23.1", default-features = false }
+
+# Keep the span type shared with the pinned upstream session and diagnostics.
+[patch."https://github.com/noname0310/rcc.git"]
+rcc_span = { path = "vendor/rcc_span" }
