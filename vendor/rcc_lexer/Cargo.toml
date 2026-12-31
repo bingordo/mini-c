@@ -9,10 +9,6 @@ publish = false
 description = "Pinned rcc preprocessing-token lexer with GNU dollar identifiers"
 
 [dependencies]
-rcc_span = { git = "https://github.com/noname0310/rcc.git", rev = "aa7ba4115a986cd533965ae297de6490315c35cb" }
-rcc_errors = { git = "https://github.com/noname0310/rcc.git", rev = "aa7ba4115a986cd533965ae297de6490315c35cb" }
-rcc_session = { git = "https://github.com/noname0310/rcc.git", rev = "aa7ba4115a986cd533965ae297de6490315c35cb" }
-
-# Keep the span type shared with the pinned upstream session and diagnostics.
-[patch."https://github.com/noname0310/rcc.git"]
 rcc_span = { path = "../rcc_span" }
+rcc_errors = { path = "../rcc_errors" }
+rcc_session = { path = "../rcc_session" }
