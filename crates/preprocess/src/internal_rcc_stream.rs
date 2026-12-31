@@ -150,11 +150,11 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
     let opts = options_from_args(&cpp_args)?;
     let (mut session, captured) = Session::for_test();
     session.opts = opts;
-    // The source map retains the decoded root, not the raw read buffer.
-    let source = super::read_root_source(path)?;
+    // Register the physical identity before reading; the preprocessing
+    // scanner loads lexical windows on demand.
     let root = session.source_map.write()
         .map_err(|_| "internal source map lock poisoned")?
-        .add_file(path.to_path_buf(), source);
+        .add_stream_file(path.to_path_buf());
 
     let mut pp = rcc_preprocess::Preprocessor::new(&mut session);
     if restricted { pp.restrict_preview_directives(); }
@@ -401,6 +401,42 @@ mod tests {
         let output = stream.map(|t| t.unwrap().spelling.to_string())
             .collect::<Vec<_>>().join(" ");
         assert!(output.contains("int answer = ( ( 41 ) + 1 ) ;"), "{output}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn root_windows_preserve_splices_directives_and_cross_window_macro_calls() {
+        let dir = directory();
+        let root = dir.join("root.c");
+        let mut source = String::from("#define ADD(a,b) ((a)+(b))\n#define OLD 3\n");
+        while source.len() < 63_000 { source.push_str("/* padding padding padding */\n"); }
+        source.push_str("int result=ADD(\n");
+        while source.len() < 70_000 { source.push('\n'); }
+        source.push_str("OLD,\n4);\n#li??/\nne 100 \"generated.c\"\n#define VALUE 8\nint x=VALUE;\n");
+        std::fs::write(&root, &source).unwrap();
+        let tokens = start(&root, &[OsString::from("-E"), OsString::from("-nostdinc")])
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        let output = tokens.iter().map(|t| t.spelling.as_ref()).collect::<Vec<_>>();
+        assert_eq!(output, ["int", "result", "=", "(", "(", "3", ")", "+", "(", "4", ")", ")", ";",
+                            "int", "x", "=", "8", ";"]);
+        let x = tokens.iter().find(|t| t.spelling.as_ref() == "x").unwrap();
+        assert_eq!(x.file.as_ref(), "generated.c");
+        assert_eq!(x.line, 101);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn line_directive_with_multiline_comment_matches_gcc() {
+        // GCC maps the physical line after the directive's terminating
+        // newline to 200. Clang instead reports 201 for this fixture.
+        let dir = directory();
+        let root = dir.join("root.c");
+        std::fs::write(&root, "#line 200 /* multiline\ncomment */\nint x=__LINE__;\n").unwrap();
+        let tokens = start(&root, &[OsString::from("-E"), OsString::from("-nostdinc")])
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(tokens.iter().map(|t| t.spelling.as_ref()).collect::<Vec<_>>(),
+            ["int", "x", "=", "200", ";"]);
+        assert_eq!(tokens[1].line, 200);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
