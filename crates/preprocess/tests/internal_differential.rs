@@ -842,6 +842,60 @@ int values[] = { caf\u00e9, macro字, F(41) };
 }
 
 #[test]
+fn has_include_feature_guards_and_probes_match_reference() {
+    compare(r#"
+#if defined(__has_include)
+int feature_detected;
+#else
+#error __has_include unavailable to defined()
+#endif
+#ifdef __has_include
+int feature_detected_too;
+#else
+#error __has_include unavailable to ifdef
+#endif
+#if !defined __has_include_next
+#error __has_include_next unavailable to defined()
+#endif
+#ifndef __has_include
+#error __has_include unavailable to ifndef
+#endif
+#ifdef __has_include_next
+int next_feature_detected;
+#endif
+#if __has_include(<data.h>)
+int present_angle;
+#else
+#error present angle header missed
+#endif
+#if __has_include("data.h")
+int present_quoted;
+#else
+#error present quoted header missed
+#endif
+#if __has_include(<rcc_no_such_header_480.h>)
+#error missing header reported present
+#else
+int absent_angle;
+#endif
+#if __has_include(<data.h>) && __has_include(<rcc_no_such_header_480.h>)
+#error bad header combination
+#endif
+#if __has_include_next(<stddef.h>)
+int next_present;
+#else
+#error successor stddef header missed
+#endif
+#if __has_include_next(<rcc_no_such_next_480.h>)
+#error missing successor header reported present
+#else
+int next_absent;
+#endif
+int after;
+"#, &[]);
+}
+
+#[test]
 fn c99_annex_d_rejects_invalid_identifier_ucns() {
     let dir = std::env::temp_dir().join(format!(
         "mini-c-annex-d-{}-{}",

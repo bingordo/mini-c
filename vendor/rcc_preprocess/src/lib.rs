@@ -161,6 +161,9 @@ pub struct Preprocessor<'a> {
     /// reports each recursive edge once instead of flooding stderr during fuzz
     /// runs.
     pub diagnosed_include_cycles: FxHashMap<(FileId, FileId), ()>,
+    /// Built-in `__has_include` operators currently available for conditional
+    /// evaluation and `defined`/`#ifdef` queries.
+    has_include_operators: if_eval::HasIncludeOperators,
     /// Monotonic revision for source-level macro table mutations.
     macro_revision: u64,
     /// Current include expansion stack, mirrored by
@@ -275,6 +278,7 @@ impl<'a> Preprocessor<'a> {
             pragma_once: FxHashMap::default(),
             active_includes: FxHashMap::default(),
             diagnosed_include_cycles: FxHashMap::default(),
+            has_include_operators: if_eval::HasIncludeOperators::ALL,
             macro_revision: 0,
             include_stack: Vec::new(),
             self_include_revision_stack: Vec::new(),
@@ -1222,6 +1226,11 @@ impl<'a> Preprocessor<'a> {
                 def_span,
                 is_predefined: false,
             });
+            if if_eval::HasIncludeOperator::from_name(&name)
+                .is_some_and(|op| self.has_include_operators.disable(op))
+            {
+                self.bump_macro_revision();
+            }
         }
     }
 
@@ -1235,6 +1244,11 @@ impl<'a> Preprocessor<'a> {
         for name in undefines {
             let sym = self.session.interner.intern(&macros::identifier_spelling(&name));
             self.macros.undef(sym);
+            if if_eval::HasIncludeOperator::from_name(&name)
+                .is_some_and(|op| self.has_include_operators.disable(op))
+            {
+                self.bump_macro_revision();
+            }
         }
     }
 
@@ -1703,6 +1717,9 @@ impl<'a> Preprocessor<'a> {
             self.session.opts.gnu_named_variadic,
         ) {
             Ok(directive::Directive::Define(def)) => {
+                let operator = if_eval::HasIncludeOperator::from_name(
+                    self.session.interner.get(def.name),
+                );
                 let result = {
                     let sm = self.session.source_map.read().unwrap();
                     // GNU feature-test macros are frequently defined both
@@ -1733,6 +1750,9 @@ impl<'a> Preprocessor<'a> {
                     Ok(None) => {}
                     Err(diag) => self.session.handler.emit(&diag),
                 }
+                if operator.is_some_and(|op| self.has_include_operators.disable(op)) {
+                    self.bump_macro_revision();
+                }
                 self.bump_macro_revision();
             }
             Ok(directive::Directive::Undef { name, span }) => {
@@ -1741,10 +1761,21 @@ impl<'a> Preprocessor<'a> {
                 // intentionally ignored here. Attempting to `#undef`
                 // a protected standard or dynamic macro is a constraint violation per
                 // §6.10.8p2 and yields E0027.
-                match macros::undef_user(name, span, &mut self.macros, &self.session.interner) {
-                    Ok(true) => self.bump_macro_revision(),
-                    Ok(false) => {}
-                    Err(diag) => self.session.handler.emit(&diag),
+                let operator = if_eval::HasIncludeOperator::from_name(
+                    self.session.interner.get(name),
+                );
+                let removed = match macros::undef_user(
+                    name, span, &mut self.macros, &self.session.interner,
+                ) {
+                    Ok(removed) => removed,
+                    Err(diag) => {
+                        self.session.handler.emit(&diag);
+                        false
+                    }
+                };
+                let disabled = operator.is_some_and(|op| self.has_include_operators.disable(op));
+                if removed || disabled {
+                    self.bump_macro_revision();
                 }
             }
             Ok(directive::Directive::Include { span, is_system, header }) => {
@@ -2249,20 +2280,26 @@ impl<'a> Preprocessor<'a> {
     fn eval_if_line(&mut self, line: &[PpToken], _src: SourceWindow<'_>) -> Option<bool> {
         let tail = &line[2..];
         let current_file = line[0].span.file;
-        let current_dir = {
+        let (current_path, current_dir) = {
             let sm = self.session.source_map.read().unwrap();
-            sm.file(current_file)
-                .name
-                .parent()
+            let name = sm.file(current_file).name.clone();
+            let dir = name.parent()
                 .map(std::path::Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."))
+                .unwrap_or_else(|| PathBuf::from("."));
+            (name, dir)
         };
         let gnu_va_args_elision = self.session.opts.gnu_va_args_elision;
+        let has_include_operators = self.has_include_operators;
         let opts = &self.session.opts;
-        let mut has_include = |name: &str, system: bool, _span: Span| {
-            include::resolve_header_for_options(
-                name, system, &current_dir, opts, |path| path.is_file(),
-            ).is_some()
+        let mut has_include = |name: &str, system: bool, operator: if_eval::HasIncludeOperator, _span: Span| {
+            match operator {
+                if_eval::HasIncludeOperator::Include => include::resolve_header_for_options(
+                    name, system, &current_dir, opts, |path| path.is_file(),
+                ).is_some(),
+                if_eval::HasIncludeOperator::IncludeNext => include::resolve_header_next_for_options(
+                    name, &current_path, &current_dir, opts, |path| path.is_file(),
+                ).is_some(),
+            }
         };
         let raw = Self::eval_conditional_fields(
             &self.session.source_map,
@@ -2275,6 +2312,7 @@ impl<'a> Preprocessor<'a> {
             gnu_va_args_elision,
             tail,
             Some(&mut has_include),
+            has_include_operators,
         )?;
         Some(raw != 0)
     }
@@ -2302,8 +2340,11 @@ impl<'a> Preprocessor<'a> {
             return None;
         }
         let text = src.slice(tok.span.lo.0 as usize..tok.span.hi.0 as usize);
-        let sym = self.session.interner.intern(&macros::identifier_spelling(text));
-        let defined = self.macros.is_defined(sym);
+        let spelling = macros::identifier_spelling(text);
+        let sym = self.session.interner.intern(&spelling);
+        let operator_defined = if_eval::HasIncludeOperator::from_name(&spelling)
+            .is_some_and(|op| self.has_include_operators.is_enabled(op));
+        let defined = self.macros.is_defined(sym) || operator_defined;
         Some(if is_ndef { !defined } else { defined })
     }
 
@@ -2324,6 +2365,7 @@ impl<'a> Preprocessor<'a> {
     ) -> Option<i128> {
         let sm_arc = Arc::clone(&self.session.source_map);
         let gnu_va_args_elision = self.session.opts.gnu_va_args_elision;
+        let has_include_operators = self.has_include_operators;
         Self::eval_conditional_fields(
             &sm_arc,
             &mut self.session.interner,
@@ -2335,6 +2377,7 @@ impl<'a> Preprocessor<'a> {
             gnu_va_args_elision,
             condition,
             has_include,
+            has_include_operators,
         )
     }
 
@@ -2350,10 +2393,12 @@ impl<'a> Preprocessor<'a> {
         gnu_va_args_elision: bool,
         condition: &[PpToken],
         has_include: Option<&'probe mut if_eval::HasIncludeProbe<'probe>>,
+        has_include_operators: if_eval::HasIncludeOperators,
     ) -> Option<i128> {
         let options = if_eval::EvalOptions {
             gnu_va_args_elision,
             has_include,
+            has_include_operators,
             counter: Some(counter),
         };
         match if_eval::eval_if_with_sources(
@@ -4635,6 +4680,185 @@ dead1
             "`__has_include` probes must not record include dependencies"
         );
         assert!(cap.diagnostics().is_empty(), "unexpected diagnostics: {:?}", cap.diagnostics());
+    }
+
+    #[test]
+    fn has_include_feature_guards_and_probes_take_expected_branches() {
+        let src = concat!(
+            "#if defined(__has_include)\n",
+            "defined_include\n",
+            "#else\n",
+            "#error defined_include_missing\n",
+            "#endif\n",
+            "#ifdef __has_include\n",
+            "ifdef_include\n",
+            "#else\n",
+            "#error ifdef_include_missing\n",
+            "#endif\n",
+            "#ifndef __has_include_next\n",
+            "#error ifndef_next_failed\n",
+            "#endif\n",
+            "#if defined __has_include_next\n",
+            "defined_next\n",
+            "#else\n",
+            "#error defined_next_missing\n",
+            "#endif\n",
+            "#ifdef __has_include_next\n",
+            "ifdef_next\n",
+            "#else\n",
+            "#error ifdef_next_missing\n",
+            "#endif\n",
+            "#if !defined(__has_include) || !defined __has_include_next\n",
+            "#error combined_guard_failed\n",
+            "#endif\n",
+            "#if __has_include(<stddef.h>)\n",
+            "present\n",
+            "#else\n",
+            "#error present_header_missing\n",
+            "#endif\n",
+            "#if __has_include(<rcc_no_such_header_480.h>)\n",
+            "#error missing_header_reported_present\n",
+            "#else\n",
+            "absent\n",
+            "#endif\n",
+        );
+        let (mut sess, id, cap) = seed(src);
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        assert_eq!(
+            joined_text(&pp, &out),
+            "defined_includeifdef_includedefined_nextifdef_nextpresentabsent"
+        );
+        assert!(cap.diagnostics().is_empty(), "unexpected diagnostics: {:?}", cap.diagnostics());
+    }
+
+    #[test]
+    fn has_include_operator_define_and_undef_state_matches_host() {
+        let src = concat!(
+            "#define __has_include 1\n",
+            "#if defined(__has_include)\n",
+            "defined_after_define\n",
+            "#else\n",
+            "#error defined_after_define_failed\n",
+            "#endif\n",
+            "#ifdef __has_include\n",
+            "ifdef_after_define\n",
+            "#else\n",
+            "#error ifdef_after_define_failed\n",
+            "#endif\n",
+            "#undef __has_include\n",
+            "#if defined(__has_include)\n",
+            "#error still_defined_after_undef\n",
+            "#else\n",
+            "undefined_after_undef\n",
+            "#endif\n",
+            "#ifdef __has_include\n",
+            "#error ifdef_still_defined_after_undef\n",
+            "#else\n",
+            "ifdef_after_undef\n",
+            "#endif\n",
+        );
+        let (mut sess, id, cap) = seed(src);
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        assert_eq!(
+            joined_text(&pp, &out),
+            "defined_after_defineifdef_after_defineundefined_after_undefifdef_after_undef"
+        );
+        assert!(cap.diagnostics().is_empty(), "unexpected diagnostics: {:?}", cap.diagnostics());
+
+        for src in [
+            "#undef __has_include\n#if __has_include(<stddef.h>)\n#error callable_after_undef\n#endif\n",
+            "#define __has_include 1\n#if __has_include(<stddef.h>)\n#error callable_after_define\n#endif\n",
+        ] {
+            let (mut sess, id, cap) = seed(src);
+            let mut pp = Preprocessor::new(&mut sess);
+            let _ = pp.run(id);
+            assert!(
+                !cap.diagnostics().is_empty(),
+                "overridden operator must not remain callable: {src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn has_include_operator_cli_define_and_undef_state_matches_host() {
+        let src = concat!(
+            "#if defined(__has_include)\n",
+            "cli_defined\n",
+            "#else\n",
+            "cli_undefined\n",
+            "#endif\n",
+            "#ifdef __has_include\n",
+            "cli_ifdef\n",
+            "#else\n",
+            "cli_not_ifdef\n",
+            "#endif\n",
+        );
+        let define_opts = Options {
+            cli_defines: vec![("__has_include".to_string(), Some("7".to_string()))],
+            ..Options::default()
+        };
+        let (mut sess, id, cap) = seed_with_opts(define_opts, src);
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        assert_eq!(joined_text(&pp, &out), "cli_definedcli_ifdef");
+        assert!(cap.diagnostics().is_empty(), "unexpected diagnostics: {:?}", cap.diagnostics());
+
+        let undef_opts = Options {
+            cli_undefines: vec!["__has_include".to_string()],
+            ..Options::default()
+        };
+        let (mut sess, id, cap) = seed_with_opts(undef_opts, src);
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        assert_eq!(joined_text(&pp, &out), "cli_undefinedcli_not_ifdef");
+        assert!(cap.diagnostics().is_empty(), "unexpected diagnostics: {:?}", cap.diagnostics());
+    }
+
+    #[test]
+    fn has_include_next_probe_resolves_successor_header_without_dependencies() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        fs::create_dir_all(&first).expect("first include dir");
+        fs::create_dir_all(&second).expect("second include dir");
+        fs::write(second.join("wrap.h"), "int successor;\n").expect("successor header");
+        fs::write(
+            first.join("wrap.h"),
+            concat!(
+                "#if defined(__has_include_next) && defined __has_include_next\n",
+                "next_guard\n",
+                "#else\n",
+                "#error next_guard_missing\n",
+                "#endif\n",
+                "#if __has_include_next(<wrap.h>)\n",
+                "next_present\n",
+                "#else\n",
+                "#error next_present_missed\n",
+                "#endif\n",
+                "#if __has_include_next(<rcc_no_such_next_480.h>)\n",
+                "#error next_absent_reported_present\n",
+                "#else\n",
+                "next_absent\n",
+                "#endif\n",
+            ),
+        )
+        .expect("first header");
+        let opts = Options {
+            include_paths: vec![first.clone(), second.clone()],
+            auto_system_include_paths: false,
+            ..Options::default()
+        };
+        let (mut sess, id, cap) = seed_with_opts(opts, "#include <wrap.h>\n");
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        assert_eq!(joined_text(&pp, &out), "next_guardnext_presentnext_absent");
+        assert!(cap.diagnostics().is_empty(), "unexpected diagnostics: {:?}", cap.diagnostics());
+        let deps = pp.session.source_dependencies();
+        assert_eq!(deps.len(), 1, "probes must not record successor header: {deps:?}");
+        assert!(deps[0].path.ends_with("wrap.h"));
+        assert_ne!(deps[0].path, second.join("wrap.h"));
     }
 
     #[test]

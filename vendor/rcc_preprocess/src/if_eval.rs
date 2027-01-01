@@ -36,21 +36,90 @@ use crate::expand::expand_line;
 use crate::line_map::LineMap;
 use crate::macros::MacroTable;
 
-/// Callback used by `__has_include` while evaluating `#if` / `#elif`.
+/// Recognized built-in include-test operators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HasIncludeOperator {
+    /// `__has_include`
+    Include,
+    /// `__has_include_next`
+    IncludeNext,
+}
+
+impl HasIncludeOperator {
+    /// Recognize an operator spelling.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "__has_include" => Some(Self::Include),
+            "__has_include_next" => Some(Self::IncludeNext),
+            _ => None,
+        }
+    }
+
+    /// Spell the operator for diagnostics.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Include => "__has_include",
+            Self::IncludeNext => "__has_include_next",
+        }
+    }
+}
+
+/// Availability of built-in include-test operators in one preprocessor state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HasIncludeOperators {
+    has_include: bool,
+    has_include_next: bool,
+}
+
+impl HasIncludeOperators {
+    /// Both operators enabled.
+    pub const ALL: Self = Self { has_include: true, has_include_next: true };
+
+    /// Whether `op` is currently available as a built-in operator.
+    pub fn is_enabled(self, op: HasIncludeOperator) -> bool {
+        match op {
+            HasIncludeOperator::Include => self.has_include,
+            HasIncludeOperator::IncludeNext => self.has_include_next,
+        }
+    }
+
+    /// Disable `op`, returning true when it was previously enabled.
+    pub fn disable(&mut self, op: HasIncludeOperator) -> bool {
+        let slot = match op {
+            HasIncludeOperator::Include => &mut self.has_include,
+            HasIncludeOperator::IncludeNext => &mut self.has_include_next,
+        };
+        std::mem::take(slot)
+    }
+}
+
+impl Default for HasIncludeOperators {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// Callback used by `__has_include` / `__has_include_next` while evaluating
+/// `#if` / `#elif`.
 ///
 /// The evaluator owns no include-search state; callers provide this
 /// side-effect-free probe so the expression parser stays independent
 /// from filesystem policy.
-pub type HasIncludeProbe<'a> = dyn FnMut(&str, bool, Span) -> bool + 'a;
+pub type HasIncludeProbe<'a> =
+    dyn FnMut(&str, bool, HasIncludeOperator, Span) -> bool + 'a;
 
 /// Optional extension hooks for `#if` / `#elif` evaluation.
 pub struct EvalOptions<'probe, 'counter> {
     /// Enable GNU comma elision for variadic macro expansion while
     /// expanding the controlling expression.
     pub gnu_va_args_elision: bool,
-    /// Probe for `__has_include`. `None` makes the operator evaluate to
-    /// `0`, useful for direct unit tests of the core evaluator.
+    /// Probe for `__has_include` / `__has_include_next`. `None` makes the
+    /// operators evaluate to `0`, useful for direct unit tests of the core
+    /// evaluator.
     pub has_include: Option<&'probe mut HasIncludeProbe<'probe>>,
+    /// Enabled built-in include-test operators; disabled operators fall back
+    /// to ordinary identifier/macro handling.
+    pub has_include_operators: HasIncludeOperators,
     /// Shared expansion state for the `__COUNTER__` predefined macro.
     pub counter: Option<&'counter Cell<u32>>,
 }
@@ -58,7 +127,12 @@ pub struct EvalOptions<'probe, 'counter> {
 impl EvalOptions<'_, '_> {
     /// Strict C99 evaluation with no extension probes.
     pub fn strict() -> Self {
-        Self { gnu_va_args_elision: false, has_include: None, counter: None }
+        Self {
+            gnu_va_args_elision: false,
+            has_include: None,
+            has_include_operators: HasIncludeOperators::ALL,
+            counter: None,
+        }
     }
 }
 
@@ -153,14 +227,23 @@ pub(crate) fn eval_if_with_sources(
     // when no specific token is to blame (e.g. empty condition).
     let whole_span = whole_expression_span(tokens);
 
-    let EvalOptions { gnu_va_args_elision, has_include, counter } = options;
+    let EvalOptions {
+        gnu_va_args_elision, has_include, has_include_operators, counter,
+    } = options;
 
     // Step 1: fold pre-expansion-only operators before expansion.
-    let pre_expansion = resolve_defined(tokens, source_map, macros, interner, source_cache)?;
-    let pre_expansion = match has_include {
-        Some(probe) => resolve_has_include(&pre_expansion, source_map, source_cache, Some(probe))?,
-        None => resolve_has_include(&pre_expansion, source_map, source_cache, None)?,
-    };
+    let pre_expansion = resolve_defined(
+        tokens, source_map, macros, interner, source_cache, has_include_operators,
+    )?;
+    let pre_expansion = resolve_has_include(
+        &pre_expansion,
+        source_map,
+        source_cache,
+        has_include_operators,
+        macros,
+        interner,
+        has_include,
+    )?;
 
     // Step 2: run the ordinary macro-expansion pipeline.
     let expanded = expand_line(
@@ -224,6 +307,7 @@ fn resolve_defined(
     macros: &MacroTable,
     interner: &mut Interner,
     zero_one: &mut IfEvalSourceCache,
+    operators: HasIncludeOperators,
 ) -> Result<Vec<PpToken>, Diagnostic> {
     let mut out: Vec<PpToken> = Vec::with_capacity(tokens.len());
     let mut i = 0;
@@ -247,12 +331,13 @@ fn resolve_defined(
                 PpTokenKind::Ident => (*next, i + 2),
                 _ => return Err(malformed_defined(next.span)),
             };
-            let sym = {
+            let (sym, operator) = {
                 let sm = source_map.read().unwrap();
                 let txt = crate::macros::identifier_spelling(token_span_text(&sm, name_tok.span));
-                interner.intern(&txt)
+                (interner.intern(&txt), HasIncludeOperator::from_name(&txt))
             };
-            let is_def = macros.is_defined(sym);
+            let is_def = macros.is_defined(sym)
+                || operator.is_some_and(|op| operators.is_enabled(op));
             out.push(zero_one.synth(source_map, is_def));
             i = end_idx;
         } else {
@@ -272,27 +357,42 @@ fn resolve_has_include(
     tokens: &[PpToken],
     source_map: &Arc<RwLock<SourceMap>>,
     zero_one: &mut IfEvalSourceCache,
+    operators: HasIncludeOperators,
+    macros: &MacroTable,
+    interner: &mut Interner,
     mut probe: Option<&mut HasIncludeProbe<'_>>,
 ) -> Result<Vec<PpToken>, Diagnostic> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut i = 0;
     while i < tokens.len() {
         let tok = tokens[i];
-        if tok.kind == PpTokenKind::Ident && token_text_is(source_map, tok, "__has_include") {
-            let (query, end_idx) = parse_has_include_operand(tokens, i, source_map)?;
-            let found = probe
-                .as_deref_mut()
-                .map(|p| p(&query.name, query.system, tok.span.to(query.end_span)))
-                .unwrap_or(false);
-            let mut replacement = zero_one.synth(source_map, found);
-            replacement.leading_ws = tok.leading_ws;
-            replacement.at_line_start = tok.at_line_start;
-            out.push(replacement);
-            i = end_idx;
+        let operator = if tok.kind == PpTokenKind::Ident {
+            let spelling = {
+                let sm = source_map.read().unwrap();
+                crate::macros::identifier_spelling(token_span_text(&sm, tok.span)).into_owned()
+            };
+            HasIncludeOperator::from_name(&spelling)
         } else {
-            out.push(tok);
-            i += 1;
+            None
+        };
+        if let Some(op) = operator {
+            let macro_symbol = interner.intern(op.name());
+            if operators.is_enabled(op) && !macros.is_defined(macro_symbol) {
+                let (query, end_idx) = parse_has_include_operand(tokens, i, source_map, op)?;
+                let found = probe
+                    .as_deref_mut()
+                    .map(|p| p(&query.name, query.system, op, tok.span.to(query.end_span)))
+                    .unwrap_or(false);
+                let mut replacement = zero_one.synth(source_map, found);
+                replacement.leading_ws = tok.leading_ws;
+                replacement.at_line_start = tok.at_line_start;
+                out.push(replacement);
+                i = end_idx;
+                continue;
+            }
         }
+        out.push(tok);
+        i += 1;
     }
     Ok(out)
 }
@@ -307,23 +407,29 @@ fn parse_has_include_operand(
     tokens: &[PpToken],
     start: usize,
     source_map: &Arc<RwLock<SourceMap>>,
+    operator: HasIncludeOperator,
 ) -> Result<(HasIncludeOperand, usize), Diagnostic> {
-    let open = tokens.get(start + 1).ok_or_else(|| malformed_has_include(tokens[start].span))?;
+    let open = tokens.get(start + 1)
+        .ok_or_else(|| malformed_has_include(tokens[start].span, operator))?;
     if open.kind != PpTokenKind::Punct(Punct::LParen) {
-        return Err(malformed_has_include(open.span));
+        return Err(malformed_has_include(open.span, operator));
     }
-    let first = tokens.get(start + 2).ok_or_else(|| malformed_has_include(open.span))?;
+    let first = tokens.get(start + 2)
+        .ok_or_else(|| malformed_has_include(open.span, operator))?;
     match first.kind {
         PpTokenKind::HeaderName | PpTokenKind::StringLit { .. } => {
-            let close = tokens.get(start + 3).ok_or_else(|| malformed_has_include(first.span))?;
+            let close = tokens.get(start + 3)
+                .ok_or_else(|| malformed_has_include(first.span, operator))?;
             if close.kind != PpTokenKind::Punct(Punct::RParen) {
-                return Err(malformed_has_include(close.span));
+                return Err(malformed_has_include(close.span, operator));
             }
             let raw = {
                 let sm = source_map.read().unwrap();
                 token_span_text(&sm, first.span).to_owned()
             };
-            let (name, system) = header_name_from_single_token(&raw, first.kind, first.span)?;
+            let (name, system) = header_name_from_single_token(
+                &raw, first.kind, first.span, operator,
+            )?;
             Ok((HasIncludeOperand { name, system, end_span: close.span }, start + 4))
         }
         PpTokenKind::Punct(Punct::Lt) => {
@@ -331,14 +437,15 @@ fn parse_has_include_operand(
             let mut idx = start + 3;
             let end_span;
             loop {
-                let tok = tokens.get(idx).ok_or_else(|| malformed_has_include(first.span))?;
+                let tok = tokens.get(idx)
+                    .ok_or_else(|| malformed_has_include(first.span, operator))?;
                 match tok.kind {
                     PpTokenKind::Punct(Punct::Gt) => {
                         end_span = tok.span;
                         break;
                     }
                     PpTokenKind::Punct(Punct::RParen) => {
-                        return Err(malformed_has_include(tok.span))
+                        return Err(malformed_has_include(tok.span, operator))
                     }
                     _ => {
                         let sm = source_map.read().unwrap();
@@ -347,16 +454,17 @@ fn parse_has_include_operand(
                 }
                 idx += 1;
             }
-            let close = tokens.get(idx + 1).ok_or_else(|| malformed_has_include(end_span))?;
+            let close = tokens.get(idx + 1)
+                .ok_or_else(|| malformed_has_include(end_span, operator))?;
             if close.kind != PpTokenKind::Punct(Punct::RParen) {
-                return Err(malformed_has_include(close.span));
+                return Err(malformed_has_include(close.span, operator));
             }
             if name.is_empty() {
-                return Err(malformed_has_include(first.span.to(end_span)));
+                return Err(malformed_has_include(first.span.to(end_span), operator));
             }
             Ok((HasIncludeOperand { name, system: true, end_span: close.span }, idx + 2))
         }
-        _ => Err(malformed_has_include(first.span)),
+        _ => Err(malformed_has_include(first.span, operator)),
     }
 }
 
@@ -364,6 +472,7 @@ fn header_name_from_single_token(
     raw: &str,
     kind: PpTokenKind,
     span: Span,
+    operator: HasIncludeOperator,
 ) -> Result<(String, bool), Diagnostic> {
     match kind {
         PpTokenKind::HeaderName if raw.starts_with('<') && raw.ends_with('>') => {
@@ -374,17 +483,17 @@ fn header_name_from_single_token(
         }
         PpTokenKind::StringLit { .. } => {
             let Some(open) = raw.find('"') else {
-                return Err(malformed_has_include(span));
+                return Err(malformed_has_include(span, operator));
             };
             let Some(close) = raw.rfind('"') else {
-                return Err(malformed_has_include(span));
+                return Err(malformed_has_include(span, operator));
             };
             if open == close {
-                return Err(malformed_has_include(span));
+                return Err(malformed_has_include(span, operator));
             }
             Ok((raw[open + 1..close].to_string(), false))
         }
-        _ => Err(malformed_has_include(span)),
+        _ => Err(malformed_has_include(span, operator)),
     }
 }
 
@@ -1131,19 +1240,19 @@ fn malformed_defined(span: Span) -> Diagnostic {
     }
 }
 
-fn malformed_has_include(span: Span) -> Diagnostic {
+fn malformed_has_include(span: Span, operator: HasIncludeOperator) -> Diagnostic {
+    let name = operator.name();
     Diagnostic {
         level: Level::Error,
         code: Some(E0028),
-        message: "malformed `__has_include` operator".into(),
+        message: format!("malformed `{name}` operator"),
         labels: vec![Label {
             span,
-            message: "expected `__has_include(<header>)` or `__has_include(\"header\")`".into(),
+            message: format!("expected `{name}(<header>)` or `{name}(\"header\")`"),
             primary: true,
         }],
         notes: vec![
-            "`__has_include` is supported as a preprocessor conditional extension in C99 mode"
-                .into(),
+            format!("`{name}` is supported as a preprocessor conditional extension in C99 mode"),
         ],
         help: vec![],
     }
@@ -1351,6 +1460,124 @@ mod tests {
             is_predefined: false,
         });
         assert_ne!(run_eval(&mut sess, &cond, &macros).unwrap(), 0);
+    }
+
+    #[test]
+    fn defined_has_include_operators_do_not_invoke_probe() {
+        let (mut sess, cond, macros, _cap) = seed_if(
+            "#if defined(__has_include) && defined __has_include_next && defined(__has_include)\n",
+        );
+        let mut calls = 0usize;
+        let mut probe = |_: &str, _: bool, _: HasIncludeOperator, _: Span| {
+            calls += 1;
+            true
+        };
+        let options = EvalOptions {
+            gnu_va_args_elision: false,
+            has_include: Some(&mut probe),
+            has_include_operators: HasIncludeOperators::ALL,
+            counter: None,
+        };
+        let sm_arc = Arc::clone(&sess.source_map);
+        let line_map = LineMap::new();
+        let value = eval_if(
+            &cond,
+            &sm_arc,
+            &mut sess.interner,
+            &mut sess.handler,
+            &macros,
+            &line_map,
+            options,
+        )
+        .expect("eval");
+        assert_ne!(value, 0);
+        assert_eq!(calls, 0, "feature availability checks must not probe headers");
+    }
+
+    #[test]
+    fn has_include_probes_identify_operator_and_preserve_span() {
+        let (mut sess, cond, macros, _cap) =
+            seed_if("#if __has_include(<a.h>) && __has_include_next(\"b.h\")\n");
+        let mut seen = Vec::new();
+        let mut probe = |name: &str, system: bool, operator: HasIncludeOperator, span: Span| {
+            seen.push((name.to_string(), system, operator, span));
+            true
+        };
+        let options = EvalOptions {
+            gnu_va_args_elision: false,
+            has_include: Some(&mut probe),
+            has_include_operators: HasIncludeOperators::ALL,
+            counter: None,
+        };
+        let sm_arc = Arc::clone(&sess.source_map);
+        let line_map = LineMap::new();
+        let value = eval_if(
+            &cond,
+            &sm_arc,
+            &mut sess.interner,
+            &mut sess.handler,
+            &macros,
+            &line_map,
+            options,
+        )
+        .expect("eval");
+        assert_ne!(value, 0);
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, "a.h");
+        assert!(seen[0].1);
+        assert_eq!(seen[0].2, HasIncludeOperator::Include);
+        assert_eq!(seen[1].0, "b.h");
+        assert!(!seen[1].1);
+        assert_eq!(seen[1].2, HasIncludeOperator::IncludeNext);
+        let sm = sess.source_map.read().unwrap();
+        let span_text = |span: Span| {
+            let file = sm.file(span.file);
+            file.src[span.lo.0 as usize..span.hi.0 as usize].to_string()
+        };
+        assert_eq!(span_text(seen[0].3), "__has_include(<a.h>)");
+        assert_eq!(span_text(seen[1].3), "__has_include_next(\"b.h\")");
+    }
+
+    #[test]
+    fn disabled_has_include_operator_is_not_defined() {
+        let (mut sess, cond, macros, _cap) = seed_if("#if defined(__has_include)\n");
+        let mut operators = HasIncludeOperators::ALL;
+        assert!(operators.disable(HasIncludeOperator::Include));
+        let options = EvalOptions {
+            gnu_va_args_elision: false,
+            has_include: None,
+            has_include_operators: operators,
+            counter: None,
+        };
+        let sm_arc = Arc::clone(&sess.source_map);
+        let line_map = LineMap::new();
+        let value = eval_if(
+            &cond,
+            &sm_arc,
+            &mut sess.interner,
+            &mut sess.handler,
+            &macros,
+            &line_map,
+            options,
+        )
+        .expect("eval");
+        assert_eq!(value, 0);
+    }
+
+    #[test]
+    fn malformed_has_include_next_diagnostic_preserves_operator_span_and_name() {
+        let (mut sess, cond, macros, _cap) = seed_if("#if __has_include_next\n");
+        let err = run_eval(&mut sess, &cond, &macros).expect_err("malformed operator");
+        assert_eq!(err.code, Some(E0028));
+        assert!(err.message.contains("__has_include_next"), "{:?}", err.message);
+        let label = &err.labels[0];
+        assert!(label.message.contains("__has_include_next(<header>)"), "{:?}", label.message);
+        let sm = sess.source_map.read().unwrap();
+        let file = sm.file(label.span.file);
+        assert_eq!(
+            &file.src[label.span.lo.0 as usize..label.span.hi.0 as usize],
+            "__has_include_next"
+        );
     }
 
     // ── Unsigned wrap-around ──────────────────────────────────────
