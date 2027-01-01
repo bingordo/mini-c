@@ -38,11 +38,12 @@ pub fn checked_step(lhs: i32, ins: Instruction) -> Option<i32> {
         Op::BitAnd if lhs >= 0 && ins.rhs >= 0 => Some(lhs & ins.rhs),
         Op::BitOr if lhs >= 0 && ins.rhs >= 0 => Some(lhs | ins.rhs),
         Op::BitXor if lhs >= 0 && ins.rhs >= 0 => Some(lhs ^ ins.rhs),
-        // C's signed left-shift is only defined if the result is representable;
-        // the generator subsequently limits every result to [-32767, 32767].
-        Op::Shl if lhs >= 0 && (0..=4).contains(&ins.rhs) =>
-            lhs.checked_shl(ins.rhs as u32),
-        Op::Shr if lhs >= 0 && (0..=4).contains(&ins.rhs) =>
+        // C's signed left-shift is only defined for a nonnegative left operand,
+        // a count below the width, and a representable result. Check the
+        // mathematical result in a wider type before converting back to i32.
+        Op::Shl if lhs >= 0 && (0..i32::BITS as i32).contains(&ins.rhs) =>
+            i32::try_from(i64::from(lhs) << ins.rhs as u32).ok(),
+        Op::Shr if lhs >= 0 && (0..i32::BITS as i32).contains(&ins.rhs) =>
             lhs.checked_shr(ins.rhs as u32),
         _ => None,
     }
@@ -334,10 +335,22 @@ mod tests {
         assert_eq!(checked_step(10, instruction(Op::BitXor, 6)), Some(12));
         assert_eq!(checked_step(10, instruction(Op::Shl, 2)), Some(40));
         assert_eq!(checked_step(40, instruction(Op::Shr, 2)), Some(10));
+        assert_eq!(checked_step(40, instruction(Op::Shr, 5)), Some(1));
+        assert_eq!(checked_step(1, instruction(Op::Shl, 30)), Some(1 << 30));
+        assert_eq!(checked_step(0, instruction(Op::Shl, 31)), Some(0));
+        assert_eq!(checked_step((1 << 30) - 1, instruction(Op::Shl, 1)), Some(0x7ffffffe));
+        // Mathematical result exceeds i32 even where Rust's wrapping shift
+        // would produce zero or another in-range bit pattern.
+        assert_eq!(checked_step(1 << 30, instruction(Op::Shl, 2)), None);
+        assert_eq!(checked_step(1 << 30, instruction(Op::Shl, 1)), None);
+        assert_eq!(checked_step(i32::MAX, instruction(Op::Shl, 1)), None);
         assert_eq!(checked_step(-1, instruction(Op::Shl, 2)), None);
         assert_eq!(checked_step(-1, instruction(Op::Shr, 2)), None);
+        assert_eq!(checked_step(1, instruction(Op::Shl, -1)), None);
         assert_eq!(checked_step(1, instruction(Op::Shl, 32)), None);
+        assert_eq!(checked_step(0, instruction(Op::Shl, 32)), None);
         assert_eq!(checked_step(1, instruction(Op::Shr, -1)), None);
+        assert_eq!(checked_step(1, instruction(Op::Shr, 32)), None);
     }
 
     #[test]
