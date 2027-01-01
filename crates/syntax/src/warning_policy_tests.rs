@@ -113,6 +113,107 @@ fn float_conversion_is_implied_by_conversion_but_overridable() {
 }
 
 #[test]
+fn c_umbrella_defaults_and_leaf_overrides_match_gcc() {
+    let policy = |flags: &[&str]| {
+        let mut policy = WarningPolicy::default();
+        for flag in flags { policy.apply_flag(flag).unwrap(); }
+        policy
+    };
+    let defaults = policy(&[]);
+    assert!(!defaults.enabled("sign-compare"));
+    assert!(!defaults.enabled("unused-parameter"));
+    assert!(!defaults.enabled("sign-conversion"));
+    assert!(!defaults.enabled("float-conversion"));
+    let wall = policy(&["-Wall"]);
+    assert!(wall.enabled("unused-variable"));
+    assert!(wall.enabled("unused-but-set-variable"));
+    assert!(!wall.enabled("sign-compare"));
+    assert!(!wall.enabled("unused-parameter"));
+    let extra = policy(&["-Wextra"]);
+    assert!(extra.enabled("sign-compare"));
+    assert!(!extra.enabled("unused-parameter"));
+    let both = policy(&["-Wall", "-Wextra"]);
+    assert!(both.enabled("sign-compare"));
+    assert!(both.enabled("unused-parameter"));
+    let explicit_unused = policy(&["-Wextra", "-Wunused"]);
+    assert!(explicit_unused.enabled("unused-parameter"));
+    assert!(!policy(&["-Wextra", "-Wno-unused"]).enabled("unused-parameter"));
+    assert!(!policy(&["-Wno-unused", "-Wall", "-Wextra"]).enabled("unused-parameter"));
+    assert!(!policy(&["-Wall", "-Wextra", "-Wno-unused"]).enabled("unused-parameter"));
+    assert!(policy(&["-Wsign-compare"]).enabled("sign-compare"));
+    assert!(!policy(&["-Wextra", "-Wno-sign-compare"]).enabled("sign-compare"));
+    assert!(!policy(&["-Wno-sign-compare", "-Wextra"]).enabled("sign-compare"));
+    assert!(policy(&["-Wno-extra", "-Wextra"]).enabled("sign-compare"));
+    assert!(policy(&["-Wsign-compare", "-Wno-extra"]).enabled("sign-compare"));
+    assert!(policy(&["-Wno-extra", "-Wsign-compare"]).enabled("sign-compare"));
+    assert!(policy(&["-Wunused-parameter"]).enabled("unused-parameter"));
+    assert!(!policy(&["-Wall", "-Wextra", "-Wno-unused-parameter"]).enabled("unused-parameter"));
+    assert!(!policy(&["-Wno-unused-parameter", "-Wall", "-Wextra"]).enabled("unused-parameter"));
+    let conversion = policy(&["-Wconversion"]);
+    assert!(conversion.enabled("conversion"));
+    assert!(conversion.enabled("float-conversion"));
+    assert!(conversion.enabled("sign-conversion"));
+    assert!(!policy(&["-Wconversion", "-Wno-sign-conversion"]).enabled("sign-conversion"));
+    assert!(!policy(&["-Wno-sign-conversion", "-Wconversion"]).enabled("sign-conversion"));
+    let leaf = policy(&["-Wno-conversion", "-Wsign-conversion"]);
+    assert!(leaf.enabled("sign-conversion"));
+    assert!(!leaf.enabled("conversion"));
+    assert!(!leaf.enabled("float-conversion"));
+    assert!(policy(&["-Wsign-conversion", "-Wno-conversion"]).enabled("sign-conversion"));
+    assert!(!policy(&["-Wconversion", "-Wno-float-conversion"]).enabled("float-conversion"));
+    assert!(policy(&["-Wconversion", "-Wno-float-conversion"]).enabled("sign-conversion"));
+    assert!(policy(&["-Wextra", "-Wno-extra", "-Wextra"]).enabled("sign-compare"));
+    assert!(!policy(&["-Wextra", "-Wno-extra"]).enabled("sign-compare"));
+}
+
+#[test]
+fn c_umbrella_severity_promotion_matches_gcc() {
+    let report = |group| ReportedDiagnostic::warning(
+        Diagnostic::semantic(Span { lo: 0, hi: 1 }, "example"), group);
+    let policy = |flags: &[&str]| {
+        let mut policy = WarningPolicy::default();
+        for flag in flags { policy.apply_flag(flag).unwrap(); }
+        policy
+    };
+    assert_eq!(policy(&["-Wall", "-Werror"]).resolve(&report("sign-compare")), None);
+    assert_eq!(policy(&["-Wall", "-Werror"]).resolve(&report("unused-parameter")), None);
+    assert_eq!(policy(&["-Wextra", "-Werror"]).resolve(&report("sign-compare")),
+        Some(DiagnosticSeverity::Error));
+    assert_eq!(policy(&["-Wextra", "-Werror"]).resolve(&report("unused-parameter")), None);
+    assert_eq!(policy(&["-Wall", "-Wextra", "-Werror"]).resolve(&report("unused-parameter")),
+        Some(DiagnosticSeverity::Error));
+    assert_eq!(policy(&["-Werror=unused-parameter"]).resolve(&report("unused-parameter")),
+        Some(DiagnosticSeverity::Error));
+    assert_eq!(policy(&["-Wextra", "-Werror=unused-parameter"])
+        .resolve(&report("sign-compare")), Some(DiagnosticSeverity::Warning));
+    let conversion_error = policy(&["-Werror=conversion"]);
+    for group in ["conversion", "float-conversion", "sign-conversion"] {
+        assert_eq!(conversion_error.resolve(&report(group)), Some(DiagnosticSeverity::Error),
+            "{group}");
+    }
+    assert_eq!(policy(&["-Wconversion", "-Werror=conversion", "-Wno-error=sign-conversion"])
+        .resolve(&report("sign-conversion")), Some(DiagnosticSeverity::Warning));
+    assert_eq!(policy(&["-Wconversion", "-Werror=conversion", "-Wno-error=sign-conversion"])
+        .resolve(&report("float-conversion")), Some(DiagnosticSeverity::Error));
+    assert_eq!(policy(&["-Wconversion", "-Wno-error=sign-conversion", "-Werror=conversion"])
+        .resolve(&report("sign-conversion")), Some(DiagnosticSeverity::Error));
+    assert_eq!(policy(&["-Werror=conversion", "-Wno-error=conversion"])
+        .resolve(&report("sign-conversion")), Some(DiagnosticSeverity::Error));
+    assert_eq!(policy(&["-Werror=conversion", "-Wno-error=conversion"])
+        .resolve(&report("conversion")), Some(DiagnosticSeverity::Warning));
+    assert_eq!(policy(&["-Wconversion", "-Werror", "-Wno-error=sign-conversion"])
+        .resolve(&report("sign-conversion")), Some(DiagnosticSeverity::Warning));
+    assert_eq!(policy(&["-Wconversion", "-Werror", "-Wno-error=sign-conversion"])
+        .resolve(&report("float-conversion")), Some(DiagnosticSeverity::Error));
+    assert_eq!(policy(&["-Werror=unused", "-Wextra"])
+        .resolve(&report("unused-parameter")), Some(DiagnosticSeverity::Error));
+    assert_eq!(policy(&["-Werror=unused", "-Wextra"])
+        .resolve(&report("unused-variable")), Some(DiagnosticSeverity::Error));
+    assert_eq!(policy(&["-Werror=unused", "-Wextra"])
+        .resolve(&report("sign-compare")), Some(DiagnosticSeverity::Warning));
+}
+
+#[test]
 fn global_warning_suppression_overrides_groups_and_promotion() {
     for flags in [
         ["-w", "-Wall", "-Werror=shadow"],

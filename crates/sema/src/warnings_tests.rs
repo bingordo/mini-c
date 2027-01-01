@@ -23,6 +23,13 @@ fn warning_names(source: &str, flags: &[&str]) -> Vec<(String, &'static str)> {
         .collect()
 }
 
+fn warning_groups(source: &str, flags: &[&str]) -> Vec<&'static str> {
+    let mut groups: Vec<_> = warnings(source, flags).into_iter()
+        .filter_map(|w| w.warning_group).collect();
+    groups.sort();
+    groups
+}
+
 #[test]
 fn unused_variable_respects_local_references() {
     let warnings = warning_names(
@@ -32,11 +39,17 @@ fn unused_variable_respects_local_references() {
 }
 
 #[test]
-fn unused_parameter_requires_wextra() {
+fn unused_parameter_requires_wextra_and_unused_umbrella() {
     let source = "int f(int used, int unused) { return used; }";
     assert!(warning_names(source, &["-Wall"]).is_empty());
-    let warnings = warning_names(source, &["-Wextra"]);
-    assert_eq!(warnings, vec![("unused parameter 'unused'".into(), "unused-parameter")]);
+    assert!(warning_names(source, &["-Wextra"]).is_empty(),
+        "GCC C requires the unused umbrella together with -Wextra");
+    let expected = vec![("unused parameter 'unused'".into(), "unused-parameter")];
+    assert_eq!(warning_names(source, &["-Wall", "-Wextra"]), expected);
+    assert_eq!(warning_names(source, &["-Wextra", "-Wunused"]), expected);
+    assert_eq!(warning_names(source, &["-Wunused-parameter"]), expected);
+    assert!(warning_names(source, &["-Wextra", "-Wno-unused"]).is_empty());
+    assert!(warning_names(source, &["-Wall", "-Wextra", "-Wno-unused-parameter"]).is_empty());
 }
 
 #[test]
@@ -220,14 +233,18 @@ fn fitting_constant_does_not_trigger_conversion_warning() {
 fn out_of_range_constant_triggers_conversion_warning() {
     let warnings = narrowing_warnings_with_target(
         "int f(void) { unsigned char a = 300; return a; }", Target::default());
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings.iter().any(|warning| warning.warning_group == Some("conversion")),
+        "{warnings:?}");
 }
 
 #[test]
-fn same_width_signedness_conversion_is_not_in_narrowing_group() {
-    let warnings = narrowing_warnings_with_target(
+fn same_width_signedness_conversion_is_only_sign_conversion() {
+    let reports = narrowing_warnings_with_target(
         "int f(unsigned int x) { int y = x; return y; }", Target::default());
-    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].warning_group, Some("sign-conversion"));
+    assert!(warnings("int f(unsigned int x) { int y = x; return y; }",
+        &["-Wconversion", "-Wno-sign-conversion"]).is_empty());
 }
 
 #[test]
@@ -393,12 +410,14 @@ fn sign_compare_warnings(source: &str, target: Target, flags: &[&str]) -> Vec<Re
 }
 
 #[test]
-fn mixed_sign_comparison_warns_under_wall() {
-    let reports = sign_compare_warnings(
-        "int f(int a, unsigned int b) { return a < b; }",
-        Target::default(), &["-Wall"]);
-    assert_eq!(reports.len(), 1, "{reports:?}");
-    assert_eq!(reports[0].warning_group, Some("sign-compare"));
+fn mixed_sign_comparison_follows_wextra_not_wall_in_c_mode() {
+    let source = "int f(int a, unsigned int b) { return a < b; }";
+    assert!(sign_compare_warnings(source, Target::default(), &["-Wall"]).is_empty());
+    for flags in [&["-Wextra"][..], &["-Wall", "-Wextra"][..], &["-Wsign-compare"][..]] {
+        let reports = sign_compare_warnings(source, Target::default(), flags);
+        assert_eq!(reports.len(), 1, "{flags:?}: {reports:?}");
+        assert_eq!(reports[0].warning_group, Some("sign-compare"));
+    }
 }
 
 #[test]
@@ -420,15 +439,16 @@ fn negative_constant_comparison_warns() {
 #[test]
 fn widening_to_signed_common_type_needs_no_sign_compare() {
     let source = "int f(unsigned int x, long y) { return x < y; }";
-    assert!(sign_compare_warnings(source, Target::default(), &["-Wall"]).is_empty());
-    assert_eq!(sign_compare_warnings(source, Target::wasm32(), &["-Wall"]).len(), 1);
+    assert!(sign_compare_warnings(source, Target::default(), &["-Wextra"]).is_empty());
+    assert_eq!(sign_compare_warnings(source, Target::wasm32(), &["-Wextra"]).len(), 1);
 }
 
 #[test]
-fn sign_compare_can_be_disabled_independently_of_wall() {
+fn sign_compare_can_be_disabled_independently_of_extra() {
+    let source = "int f(int x, unsigned int y) { return x == y; }";
+    assert_eq!(sign_compare_warnings(source, Target::default(), &["-Wextra"]).len(), 1);
     let reports = sign_compare_warnings(
-        "int f(int x, unsigned int y) { return x == y; }",
-        Target::default(), &["-Wall", "-Wno-sign-compare"]);
+        source, Target::default(), &["-Wextra", "-Wno-sign-compare"]);
     assert!(reports.is_empty(), "{reports:?}");
 }
 
@@ -438,6 +458,56 @@ fn sign_compare_is_not_implicitly_a_sign_conversion_warning() {
         "int f(int x, unsigned int y) { return x < y; }",
         Target::default(), &["-Wsign-conversion"]);
     assert!(reports.is_empty(), "{reports:?}");
+}
+
+#[test]
+fn c_sign_compare_and_unused_parameter_umbrella_matrix_matches_gcc() {
+    let source = "int f(int a, unsigned int b, int unused) { return a < b; }";
+    assert!(warning_groups(source, &[]).is_empty());
+    assert!(warning_groups(source, &["-Wall"]).is_empty());
+    assert_eq!(warning_groups(source, &["-Wextra"]), ["sign-compare"]);
+    assert_eq!(warning_groups(source, &["-Wall", "-Wextra"]),
+        ["sign-compare", "unused-parameter"]);
+    assert_eq!(warning_groups(source, &["-Wall", "-Wextra", "-Wno-sign-compare"]),
+        ["unused-parameter"]);
+    assert_eq!(warning_groups(source, &["-Wall", "-Wextra", "-Wno-unused-parameter"]),
+        ["sign-compare"]);
+    assert_eq!(warning_groups(source, &["-Wextra", "-Wunused-parameter"]),
+        ["sign-compare", "unused-parameter"]);
+    assert_eq!(warning_groups(source, &["-Wextra", "-Wno-sign-compare", "-Wno-unused-parameter"]),
+        Vec::<&str>::new());
+    assert_eq!(warning_groups(source, &["-Wall", "-Wextra", "-Wno-unused"]),
+        ["sign-compare"]);
+    assert_eq!(warning_groups(source, &["-Wextra", "-Wunused"]),
+        ["sign-compare", "unused-parameter"]);
+    assert_eq!(warning_groups(source, &["-Wextra", "-Wno-unused-parameter"]),
+        ["sign-compare"]);
+}
+
+#[test]
+fn c_conversion_umbrella_enables_and_disables_leaf_subwarnings() {
+    let signed = "unsigned int g(int a) { return a; }";
+    assert!(warning_groups(signed, &["-Wall"]).is_empty());
+    assert_eq!(warning_groups(signed, &["-Wconversion"]), ["sign-conversion"]);
+    assert_eq!(warning_groups(signed, &["-Wsign-conversion"]), ["sign-conversion"]);
+    assert!(warning_groups(signed, &["-Wconversion", "-Wno-sign-conversion"]).is_empty());
+    assert!(warning_groups(signed, &["-Wno-sign-conversion", "-Wconversion"]).is_empty());
+    assert_eq!(warning_groups(signed, &["-Wno-conversion", "-Wsign-conversion"]),
+        ["sign-conversion"]);
+    assert_eq!(warning_groups(signed, &["-Wsign-conversion", "-Wno-conversion"]),
+        ["sign-conversion"]);
+    assert_eq!(warning_groups(signed, &["-Wconversion", "-Wno-float-conversion"]),
+        ["sign-conversion"]);
+
+    let floating = "float h(double x) { return x; }";
+    assert!(warning_groups(floating, &["-Wall"]).is_empty());
+    assert_eq!(warning_groups(floating, &["-Wconversion"]), ["float-conversion"]);
+    assert_eq!(warning_groups(floating, &["-Wfloat-conversion"]), ["float-conversion"]);
+    assert!(warning_groups(floating, &["-Wconversion", "-Wno-float-conversion"]).is_empty());
+    assert_eq!(warning_groups(floating, &["-Wno-conversion", "-Wfloat-conversion"]),
+        ["float-conversion"]);
+    assert_eq!(warning_groups(floating, &["-Wconversion", "-Wno-sign-conversion"]),
+        ["float-conversion"]);
 }
 
 #[test]

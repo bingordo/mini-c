@@ -471,6 +471,83 @@ int f(int p __attribute__((unused)),
     }
 
     #[test]
+    fn c_warning_umbrella_matrix_matches_gcc_leaf_and_severity_rules() {
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-warning-umbrella-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let compare = dir.join("compare.c");
+        let conversion = dir.join("conversion.c");
+        std::fs::write(&compare,
+            "int f(int a, unsigned int b, int unused) { return a < b; }\n").unwrap();
+        std::fs::write(&conversion,
+            "unsigned int g(int a) { return a; }\nfloat h(double x) { return x; }\n").unwrap();
+        let run = |path: &std::path::Path, flags: &[&str]| {
+            let mut policy = WarningPolicy::default();
+            for flag in flags { policy.apply_flag(flag).unwrap(); }
+            check_with_policy(path.to_str().unwrap(), None, &policy)
+        };
+
+        assert!(run(&compare, &["-Wall", "-Werror"]).is_ok());
+        assert!(run(&compare, &["-Wextra", "-Werror"]).is_err());
+        assert!(run(&compare, &["-Wextra", "-Wno-sign-compare", "-Werror"]).is_ok());
+        assert!(run(&compare, &["-Wall", "-Wextra", "-Werror"]).is_err());
+        assert!(run(&compare,
+            &["-Wall", "-Wextra", "-Wno-sign-compare", "-Werror"]).is_err());
+        assert!(run(&compare,
+            &["-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror"]).is_err());
+        assert!(run(&compare,
+            &["-Wall", "-Wextra", "-Wno-sign-compare", "-Wno-unused-parameter", "-Werror"]).is_ok());
+        assert!(run(&compare, &["-Wsign-compare", "-Werror"]).is_err());
+        assert!(run(&compare, &["-Wunused-parameter", "-Werror"]).is_err());
+        assert!(run(&compare, &["-Werror=unused-parameter"]).is_err());
+        assert!(run(&compare,
+            &["-Wall", "-Wextra", "-Wno-unused", "-Wno-sign-compare", "-Werror"]).is_ok());
+        assert!(run(&compare, &["-Wall", "-Wextra", "-Wno-unused", "-Werror"]).is_err());
+        assert!(run(&compare, &["-Wextra", "-Wunused", "-Werror"]).is_err());
+
+        assert!(run(&conversion, &["-Wconversion", "-Werror"]).is_err());
+        assert!(run(&conversion,
+            &["-Wconversion", "-Wno-sign-conversion", "-Wno-float-conversion", "-Werror"]).is_ok());
+        assert!(run(&conversion,
+            &["-Wconversion", "-Wno-sign-conversion", "-Werror"]).is_err());
+        assert!(run(&conversion,
+            &["-Wconversion", "-Wno-float-conversion", "-Werror"]).is_err());
+        assert!(run(&conversion, &["-Werror=conversion"]).is_err());
+        let signed_only = dir.join("signed.c");
+        std::fs::write(&signed_only, "unsigned int g(int a) { return a; }\n").unwrap();
+        assert!(run(&signed_only, &["-Wno-conversion", "-Wsign-conversion", "-Werror"]).is_err());
+        assert!(run(&signed_only, &["-Wsign-conversion", "-Wno-conversion", "-Werror"]).is_err());
+        assert!(run(&signed_only, &["-Wconversion", "-Wno-sign-conversion", "-Werror"]).is_ok());
+        let floating = dir.join("floating.c");
+        std::fs::write(&floating, "float h(double x) { return x; }\n").unwrap();
+        assert!(run(&floating, &["-Wconversion", "-Wno-float-conversion", "-Werror"]).is_ok());
+        assert!(run(&floating, &["-Werror=conversion"]).is_err());
+        assert!(run(&floating, &["-Werror=conversion", "-Wno-error=float-conversion"]).is_ok());
+
+        let pragma = dir.join("pragma.c");
+        std::fs::write(&pragma,
+            "#pragma GCC diagnostic ignored \"-Wsign-compare\"\n\
+             int f(int a, unsigned int b) { return a < b; }\n").unwrap();
+        assert!(run(&pragma,
+            &["-Wextra", "-Werror"]).is_ok());
+        std::fs::write(&pragma,
+            "#pragma GCC diagnostic error \"-Wsign-compare\"\n\
+             int f(int a, unsigned int b) { return a < b; }\n").unwrap();
+        assert!(run(&pragma, &[]).is_err());
+        std::fs::write(&pragma,
+            "#pragma GCC diagnostic ignored \"-Wsign-conversion\"\n\
+             unsigned int g(int a) { return a; }\n").unwrap();
+        assert!(run(&pragma, &["-Wconversion", "-Wno-float-conversion", "-Werror"]).is_ok());
+        std::fs::write(&pragma,
+            "#pragma GCC diagnostic ignored \"-Wconversion\"\n\
+             unsigned int g(int a) { return a; }\n").unwrap();
+        assert!(run(&pragma, &["-Wconversion", "-Werror"]).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn warning_options_are_parsed_without_leaking_to_cpp() {
         let opts = parse_options([
             "check", "-Wall", "-Wextra", "-Werror",

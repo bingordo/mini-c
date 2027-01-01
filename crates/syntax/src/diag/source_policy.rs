@@ -93,14 +93,19 @@ impl SourceWarningPolicy {
 
     /// Apply a named source option consistently for internal and external CPP.
     /// Unknown groups are ignored here; reporting unsupported options belongs
-    /// to the diagnostic-directive adapter. Conversion includes float-conversion.
+    /// to the diagnostic-directive adapter. Positive conversion directives
+    /// enable/promote both conversion leaf subwarnings like GCC; an ignored
+    /// umbrella leaves its already-enabled leaf subwarnings untouched.
     pub fn set_option(&mut self, offset: usize, name: &str, setting: SourceWarningSetting)
         -> Result<(), &'static str>
     {
         let Some(group) = name.strip_prefix("-W") else { return Ok(()); };
         if !WarningPolicy::known_group(group) { return Ok(()); }
         self.set(offset, group, setting)?;
-        if group == "conversion" { self.set(offset, "float-conversion", setting)?; }
+        if group == "conversion" && setting != SourceWarningSetting::Ignored {
+            self.set(offset, "float-conversion", setting)?;
+            self.set(offset, "sign-conversion", setting)?;
+        }
         Ok(())
     }
 

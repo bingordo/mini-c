@@ -134,3 +134,101 @@ int fifth;
     }
     assert!(policy.producer_policy(&base).enabled("float-conversion"));
 }
+
+#[test]
+fn c_umbrella_leaf_pragmas_override_cli_enablement_and_severity() {
+    let text = concat!(
+        "#pragma GCC diagnostic ignored \"-Wsign-compare\"\n",
+        "int sc_ignored;\n",
+        "#pragma GCC diagnostic warning \"-Wsign-compare\"\n",
+        "int sc_warning;\n",
+        "#pragma GCC diagnostic error \"-Wsign-compare\"\n",
+        "int sc_error;\n",
+    );
+    let policy = SourceWarningPolicy::from_preprocessed(text);
+    let mut base = WarningPolicy::default();
+    base.apply_flag("-Wextra").unwrap();
+    for (name, severity) in [
+        ("sc_ignored", None), ("sc_warning", Some(DiagnosticSeverity::Warning)),
+        ("sc_error", Some(DiagnosticSeverity::Error)),
+    ] {
+        assert_eq!(policy.resolve(&base, &warning(text.find(name).unwrap(), "sign-compare")),
+            severity, "{name}");
+    }
+
+    let text = concat!(
+        "#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n",
+        "int up_ignored;\n",
+        "#pragma GCC diagnostic warning \"-Wunused-parameter\"\n",
+        "int up_warning;\n",
+        "#pragma GCC diagnostic error \"-Wunused-parameter\"\n",
+        "int up_error;\n",
+    );
+    let policy = SourceWarningPolicy::from_preprocessed(text);
+    let mut base = WarningPolicy::default();
+    base.apply_flag("-Wall").unwrap();
+    base.apply_flag("-Wextra").unwrap();
+    for (name, severity) in [
+        ("up_ignored", None), ("up_warning", Some(DiagnosticSeverity::Warning)),
+        ("up_error", Some(DiagnosticSeverity::Error)),
+    ] {
+        assert_eq!(policy.resolve(&base, &warning(text.find(name).unwrap(), "unused-parameter")),
+            severity, "{name}");
+    }
+
+    let text = concat!(
+        "#pragma GCC diagnostic ignored \"-Wsign-conversion\"\n",
+        "int sign_ignored;\n",
+        "#pragma GCC diagnostic warning \"-Wsign-conversion\"\n",
+        "int sign_warning;\n",
+        "#pragma GCC diagnostic error \"-Wsign-conversion\"\n",
+        "int sign_error;\n",
+    );
+    let policy = SourceWarningPolicy::from_preprocessed(text);
+    let mut base = WarningPolicy::default();
+    base.apply_flag("-Wconversion").unwrap();
+    for (name, severity) in [
+        ("sign_ignored", None), ("sign_warning", Some(DiagnosticSeverity::Warning)),
+        ("sign_error", Some(DiagnosticSeverity::Error)),
+    ] {
+        assert_eq!(policy.resolve(&base, &warning(text.find(name).unwrap(), "sign-conversion")),
+            severity, "{name}");
+    }
+}
+
+#[test]
+fn conversion_pragma_only_propagates_positive_settings_to_leaf_warnings() {
+    let text = concat!(
+        "#pragma GCC diagnostic error \"-Wconversion\"\n",
+        "int first;\n",
+        "#pragma GCC diagnostic ignored \"-Wconversion\"\n",
+        "int second;\n",
+        "#pragma GCC diagnostic warning \"-Wconversion\"\n",
+        "int third;\n",
+    );
+    let policy = SourceWarningPolicy::from_preprocessed(text);
+    let base = WarningPolicy::default();
+    for group in ["conversion", "float-conversion", "sign-conversion"] {
+        let first = warning(text.find("first").unwrap(), group);
+        let second = warning(text.find("second").unwrap(), group);
+        let third = warning(text.find("third").unwrap(), group);
+        assert_eq!(policy.resolve(&base, &first), Some(DiagnosticSeverity::Error),
+            "{group} first");
+        assert_eq!(policy.resolve(&base, &second),
+            (group != "conversion").then_some(DiagnosticSeverity::Error),
+            "{group} second");
+        assert_eq!(policy.resolve(&base, &third), Some(DiagnosticSeverity::Warning),
+            "{group} third");
+    }
+
+    let text = "#pragma GCC diagnostic ignored \"-Wconversion\"\nint only;\n";
+    let policy = SourceWarningPolicy::from_preprocessed(text);
+    let mut base = WarningPolicy::default();
+    base.apply_flag("-Wconversion").unwrap();
+    let offset = text.find("only").unwrap();
+    assert_eq!(policy.resolve(&base, &warning(offset, "conversion")), None);
+    assert_eq!(policy.resolve(&base, &warning(offset, "float-conversion")),
+        Some(DiagnosticSeverity::Warning));
+    assert_eq!(policy.resolve(&base, &warning(offset, "sign-conversion")),
+        Some(DiagnosticSeverity::Warning));
+}
