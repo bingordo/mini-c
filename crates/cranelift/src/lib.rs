@@ -1184,7 +1184,7 @@ impl Compiler {
             let mut lower = Lower {
                 module: &mut self.module, functions: &self.functions,
                 vararg_thunks: &mut self.vararg_thunks,
-                data: &self.data,
+                data: &mut self.data,
                 strings: &mut self.strings,
                 scopes: vec![HashMap::new()], loops: Vec::new(), breaks: Vec::new(),
                 switch_labels: Vec::new(), labels, referenced_labels,
@@ -1488,18 +1488,29 @@ pub fn compile_source(source: &str) -> Result<Vec<u8>> {
     compile_source_diagnostic(source).map_err(|e| e.to_string())
 }
 
-#[derive(Clone, Copy)]
-struct Local {
+#[derive(Clone)]
+struct ExternalObject {
+    ty: CType,
+    linkage: Linkage,
+    writable: bool,
+    thread_local: bool,
+}
+
+#[derive(Clone)]
+enum Local {
     /// Stack slot identity, not an SSA stack_addr value tied to a particular
     /// predecessor. Materialize an address at its *use*, after any goto edge.
-    slot: ir::StackSlot,
+    Slot(ir::StackSlot),
+    /// Block-scope extern binding: no automatic storage, resolve to the
+    /// linked object's module-level data identity at each use.
+    External(ExternalObject),
 }
 
 struct Lower<'a> {
     module: &'a mut ObjectModule,
     functions: &'a HashMap<String, KnownFunction>,
     vararg_thunks: &'a mut Vec<SysvVarargThunk>,
-    data: &'a BTreeMap<String, KnownData>,
+    data: &'a mut BTreeMap<String, KnownData>,
     strings: &'a mut HashMap<Vec<u8>, DataId>,
     scopes: Vec<HashMap<String, Local>>,
     loops: Vec<(ir::Block, ir::Block)>, // (break target, continue target)
@@ -1544,8 +1555,52 @@ impl Lower<'_> {
         let slot = b.create_sized_stack_slot(ir::StackSlotData::new(
             ir::StackSlotKind::ExplicitSlot, size, Self::stack_alignment(ty)?,
         ));
-        self.scopes.last_mut().expect("scope exists").insert(name.to_owned(), Local { slot });
+        self.scopes.last_mut().expect("scope exists").insert(name.to_owned(), Local::Slot(slot));
         Ok(())
+    }
+
+    /// Bind a block-scope extern name in the current lexical scope without
+    /// reserving automatic storage. The linked data object is declared lazily
+    /// on first use so unused declarations emit no reference; a static local
+    /// initializer that already names this object still needs its DataId.
+    fn bind_external(&mut self, name: &str, ty: &CType, linkage: Linkage, thread_local: bool) -> Result<()> {
+        let external = ExternalObject {
+            ty: ty.clone(), linkage,
+            writable: !ty.is_const_object(), thread_local,
+        };
+        let referenced_by_static_data = self.data.values().any(|data| {
+            data.address_of.as_ref().is_some_and(|(symbol, _)| symbol == name)
+                || data.aggregate_relocations.iter().any(|(_, target)| {
+                    matches!(target, RelocationTarget::Object(symbol, _) if symbol == name)
+                })
+        });
+        if referenced_by_static_data {
+            self.external_data_id(name, &external)?;
+        }
+        self.scopes.last_mut().expect("scope exists").insert(name.to_owned(), Local::External(external));
+        Ok(())
+    }
+
+    /// Resolve a block-scope extern binding to its module-level data identity,
+    /// declaring a fresh import only when no file-scope declaration exists.
+    fn external_data_id(&mut self, name: &str, external: &ExternalObject) -> Result<(DataId, bool)> {
+        if let Some(data) = self.data.get(name) {
+            return Ok((data.id, data.thread_local));
+        }
+        if external.linkage == Linkage::Internal {
+            return Err(format!("missing internal definition for '{name}'"));
+        }
+        let id = self.module.declare_data(
+            name, ClLinkage::Import, external.writable, external.thread_local,
+        ).map_err(|e| format!("declaring external object '{name}': {e}"))?;
+        let thread_local = external.thread_local;
+        self.data.insert(name.to_owned(), KnownData {
+            id, ty: external.ty.clone(), linkage: external.linkage,
+            writable: external.writable, thread_local, initialized: None,
+            address_of: None, string_address: None,
+            aggregate_relocations: Vec::new(), tentative: false,
+        });
+        Ok((id, thread_local))
     }
 
     fn bind(&mut self, b: &mut FunctionBuilder<'_>, name: &str, ty: &CType, value: Option<Value>) -> Result<()> {
@@ -1951,14 +2006,24 @@ impl Lower<'_> {
     }
 
     fn object_address(&mut self, b: &mut FunctionBuilder<'_>, name: &str) -> Result<Value> {
-        if let Some(local) = self.scopes.iter().rev().find_map(|scope| scope.get(name)) {
-            return Ok(b.ins().stack_addr(types::I64, local.slot, 0));
-        }
-        let data = self.data.get(name).ok_or_else(|| format!("unresolved variable '{name}'"))?;
-        let gv = self.module.declare_data_in_func(data.id, b.func);
+        let external = if let Some(local) = self.scopes.iter().rev().find_map(|scope| scope.get(name)) {
+            match local {
+                Local::Slot(slot) =>
+                    return Ok(b.ins().stack_addr(types::I64, *slot, 0)),
+                Local::External(external) => Some(external.clone()),
+            }
+        } else { None };
+        let (data_id, thread_local) = if let Some(data) = self.data.get(name) {
+            (data.id, data.thread_local)
+        } else if let Some(external) = external {
+            self.external_data_id(name, &external)?
+        } else {
+            return Err(format!("unresolved variable '{name}'"));
+        };
+        let gv = self.module.declare_data_in_func(data_id, b.func);
         // ELF general-dynamic TLS computes this thread's address at the
         // access site; a normal symbol_value would address the wrong object.
-        Ok(if data.thread_local { b.ins().tls_value(types::I64, gv) }
+        Ok(if thread_local { b.ins().tls_value(types::I64, gv) }
             else { b.ins().symbol_value(types::I64, gv) })
     }
 
@@ -3190,14 +3255,16 @@ impl Lower<'_> {
                 .any(|name| self.referenced_labels.contains(*name));
             if !live && !referenced {
                 match tail {
-                    CheckedStmt::Decl(CheckedDecl { name, ty, storage, runtime_bounds, .. }) => {
-                        if !matches!(*storage, StorageClass::Default | StorageClass::Register | StorageClass::Static) {
+                    CheckedStmt::Decl(CheckedDecl { name, ty, storage, runtime_bounds, linkage, .. }) => {
+                        if !matches!(*storage, StorageClass::Default | StorageClass::Register | StorageClass::Static | StorageClass::Extern) {
                             return Err(format!("M2.5 does not emit storage-class local '{name}'"));
                         }
                         for (id, bound) in runtime_bounds {
                             self.bind_storage(b, &mini_c_sema::vla_bound_name(*id), &bound.ty)?;
                         }
-                        if *storage != StorageClass::Static {
+                        if *storage == StorageClass::Extern {
+                            self.bind_external(name, ty, *linkage, storage.is_thread_local())?;
+                        } else if *storage != StorageClass::Static {
                             self.bind_storage(b, name, ty)?;
                         }
                     }
@@ -3282,8 +3349,8 @@ impl Lower<'_> {
                 b.switch_to_block(target);
                 self.statement(b, body)
             },
-            CheckedStmt::Decl(CheckedDecl { name, ty, storage, initializer, runtime_bounds, .. }) => {
-                if !matches!(*storage, StorageClass::Default | StorageClass::Register | StorageClass::Static) {
+            CheckedStmt::Decl(CheckedDecl { name, ty, storage, initializer, runtime_bounds, linkage, .. }) => {
+                if !matches!(*storage, StorageClass::Default | StorageClass::Register | StorageClass::Static | StorageClass::Extern) {
                     return Err(format!("M2.5 does not emit storage-class local '{name}'"));
                 }
                 if ty.is_variable_array() {
@@ -3296,6 +3363,10 @@ impl Lower<'_> {
                 // Static storage was initialized in the object file, not
                 // at the declaration's runtime control-flow position.
                 if *storage == StorageClass::Static { return Ok(true); }
+                if *storage == StorageClass::Extern {
+                    self.bind_external(name, ty, *linkage, storage.is_thread_local())?;
+                    return Ok(true);
+                }
                 if let Some(initializer) = initializer {
                     self.bind_storage(b, name, ty)?;
                     let address = self.object_address(b, name)?;

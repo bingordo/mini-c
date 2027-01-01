@@ -1143,6 +1143,58 @@ fn static_and_extern_linkage() {
 }
 
 #[test]
+fn block_scope_extern_objects_bind_composite_types_and_validate_redeclarations() {
+    let items = check(r#"
+        int prior[3];
+        int f(void) {
+            extern int prior[];
+            extern int pending[];
+            extern int pending[2];
+            extern int pending[];
+            int outer = 5;
+            { extern int outer; return outer; }
+            return (int)sizeof prior + (int)sizeof pending;
+        }
+        int pending[2];
+    "#).expect("compatible block-scope extern object declarations should pass sema");
+    let CheckedItem::Function(f) = &items[1] else { panic!("function expected") };
+    let CheckedStmt::Block(stmts) = &f.body else { panic!("block expected") };
+    let extern_ty = |index: usize| {
+        let CheckedStmt::Decl(decl) = &stmts[index] else {
+            panic!("extern declaration expected at {index}");
+        };
+        assert_eq!(decl.linkage, Linkage::External);
+        &decl.ty
+    };
+    assert!(matches!(extern_ty(0), CType::Array(_, Some(3))),
+        "visible complete file array completes block extern: {:?}", extern_ty(0));
+    assert!(matches!(extern_ty(1), CType::Array(_, None)));
+    assert!(matches!(extern_ty(2), CType::Array(_, Some(2))));
+    assert!(matches!(extern_ty(3), CType::Array(_, Some(2))),
+        "later incomplete declaration keeps the composite bound: {:?}", extern_ty(3));
+    let CheckedStmt::Block(inner) = &stmts[5] else { panic!("inner block expected") };
+    let CheckedStmt::Decl(outer) = &inner[0] else { panic!("shadowed extern expected") };
+    assert_eq!(outer.linkage, Linkage::External);
+
+    let repeated_scalar = check("int f(void) { extern int x; extern int x; return x; }")
+        .expect("repeated compatible scalar extern declarations should pass sema");
+    let CheckedItem::Function(f) = &repeated_scalar[0] else { panic!("function expected") };
+    let CheckedStmt::Block(stmts) = &f.body else { panic!("block expected") };
+    assert!(matches!(&stmts[0], CheckedStmt::Decl(_)));
+    assert!(matches!(&stmts[1], CheckedStmt::Decl(_)));
+
+    reject("int f(void) { extern int x; extern long x; return x; }", "conflicting declaration");
+    reject("int f(void) { extern int arr[]; extern int arr[3]; extern int arr[2]; return 0; }",
+        "conflicting declaration");
+    reject("int f(void) { int x; extern int x; return x; }", "duplicate declaration");
+    reject("int f(void) { extern int x; int x; return x; }", "duplicate declaration");
+    reject("int f(void) { static int x; extern int x; return x; }", "duplicate declaration");
+    reject("int f(void) { extern int x = 1; return x; }", "cannot have an initializer");
+    reject("int f(void) { extern int g; extern int g(void); return 0; }", "conflicting declaration");
+    reject("int f(void) { extern int x; } static int x;", "conflicting linkage");
+}
+
+#[test]
 fn unnamed_prototype_parameters_and_function_typedefs() {
     check("int zero(void); int f(int, void *); int f(int x, void *p) { return x + (p == 0); }").unwrap();
     check("typedef int Callback(int); Callback called; int called(int x) { return x; }").unwrap();
