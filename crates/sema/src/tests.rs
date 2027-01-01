@@ -1519,6 +1519,66 @@ fn global_array_redeclarations_preserve_completed_bounds() {
 
 
 #[test]
+fn comma_declarations_share_one_inline_aggregate_identity() {
+    fn struct_identity(ty: &CType) -> Option<u64> {
+        match ty.unqualified() {
+            CType::Pointer(inner) | CType::Array(inner, _) => struct_identity(inner),
+            CType::Struct { identity, .. } | CType::Union { identity, .. } =>
+                Some(*identity),
+            _ => None,
+        }
+    }
+    let items = check(concat!(
+        "struct S { int n; } *p, b, arr[2];",
+        "struct { int n; } x, y;",
+    )).unwrap();
+    let [CheckedItem::Declaration(p), CheckedItem::Declaration(b),
+         CheckedItem::Declaration(arr), CheckedItem::Declaration(x),
+         CheckedItem::Declaration(y)] = items.as_slice() else {
+        panic!("expected five declarations");
+    };
+    assert_eq!(struct_identity(&p.ty), struct_identity(&b.ty));
+    assert_eq!(struct_identity(&arr.ty), struct_identity(&b.ty));
+    assert_eq!(struct_identity(&x.ty), struct_identity(&y.ty));
+    assert_ne!(struct_identity(&b.ty), struct_identity(&x.ty));
+
+    for source in [
+        r#"struct S { int n; } *p, b, arr[2]; void f(void) { p = &b; p = arr; arr[0] = b; b = arr[0]; }"#,
+        r#"struct S { int n; } a, b, *p = &a; void f(void) { struct S *q = &b; a = b; p = q; }"#,
+        r#"struct { int n; } *p, b, arr[2]; void f(void) { p = &b; p = arr; arr[0] = b; b = arr[0]; }"#,
+        r#"struct { int n; } a, *p = &a; void f(void) { p->n = 1; a = *p; }"#,
+        r#"union U { int n; long l; } a, b; void f(void) { a = b; }"#,
+        r#"enum E { E0, E1 } x, y; enum { A0, A1 } u, v; void f(void) { x = y; u = v; }"#,
+        r#"enum E { A } x, y; enum E z = A; void f(void) { x = y; z = A; }"#,
+        r#"typedef struct { int n; } T, *TP; void f(void) { T a = {1}; TP p = &a; p->n = 2; a = *p; }"#,
+        r#"struct Fwd; struct Fwd { int n; } a, b; void f(void) { a = b; }"#,
+        r#"struct Named { int n; } na, nb; int f(void) { struct Named { long n; } local = {1}, *p = &local; local = *p; return (int)local.n; }"#,
+        r#"int f(void) { struct L { int n; } a = {1}, *p = &a, arr[2]; struct { int n; } x = {2}, y = {3}; arr[0] = a; *p = arr[0]; x = y; return a.n + x.n; }"#,
+        r#"int f(void) { struct L { int n; } a = {1}, b = a, *p = &b; struct { int n; } x = {2}, y = x; return a.n + b.n + p->n + x.n + y.n; }"#,
+        r#"struct Outer { struct Inner { int n; } a, b; struct { int n; } *p, q[2]; }; struct Outer o; void f(void) { o.a = o.b; o.p = &o.q[0]; o.q[0] = o.q[1]; o.p->n = o.a.n; }"#,
+        r#"struct { int n; } a, b; struct { int n; } c, d; void f(void) { a = b; c = d; }"#,
+        r#"int f(a, b) struct S { int n; } a, b; { a = b; return a.n; }"#,
+        r#"int f(a, b) struct S { int n; } b, a; { a = b; return a.n; }"#,
+    ] {
+        check(source).unwrap_or_else(|error| panic!("valid comma declaration rejected: {error:?}\n{source}"));
+    }
+    for (source, message) in [
+        ("struct S { int n; } a; struct S { int n; } b;",
+         "redefinition of aggregate tag 'S'"),
+        ("int f(void) { struct S { int n; } a, b; struct S { int n; } c, d; return 0; }",
+         "redefinition of aggregate tag 'S'"),
+        ("struct { int n; } a, b; struct { int n; } c, d; void f(void) { a = c; }",
+         "incompatible assignment"),
+        ("struct { int n; } *p, b; struct { int n; } *q, c; void f(void) { p = q; }",
+         "incompatible assignment"),
+        ("enum E { A } x, y; enum E { B } z;",
+         "redefinition of aggregate tag 'E'"),
+    ] {
+        reject(source, message);
+    }
+}
+
+#[test]
 fn inline_struct_member_types_and_layout() {
     let items = check("struct Pair { char first; int middle; long last; } value;").unwrap();
     let CheckedItem::Declaration(value) = &items[0] else { panic!("struct global expected") };
@@ -2513,6 +2573,21 @@ fn check_item_recovering_rolls_back_and_commits_tags_and_definitions() {
     let enum_id = checker.tags.borrow()[0]["E"].identity;
     assert!(checker.tags.borrow()[0]["E"].complete.is_some());
     assert!(checker.tag_definitions.borrow().contains_key(&enum_id));
+}
+
+#[test]
+fn failed_comma_declaration_group_rolls_back_resolved_base() {
+    let mut parser = Parser::new("struct S { int n; } a = missing, b;");
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let first = parser.next_item().unwrap().unwrap();
+    assert!(checker.check_item_recovering(first).is_err());
+    assert!(checker.declaration_groups.borrow().is_empty());
+    assert!(!checker.tags.borrow()[0].contains_key("S"));
+
+    let second = parser.next_item().unwrap().unwrap();
+    checker.check_item_recovering(second).unwrap();
+    assert!(checker.tags.borrow()[0]["S"].complete.is_some());
+    assert_eq!(checker.declaration_groups.borrow().len(), 1);
 }
 
 #[test]

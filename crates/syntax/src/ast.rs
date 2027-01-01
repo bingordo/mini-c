@@ -177,6 +177,10 @@ pub enum Type {
     MemberAligned(Box<Type>, MemberAlignment),
     /// Minimum alignment on a struct/union type definition, not an object.
     AggregateAligned(Box<Type>, Vec<MemberAlignment>),
+    /// Common declaration specifier shared by a comma-separated declarator
+    /// group. The identity lets semantic analysis resolve an inline aggregate
+    /// or enum definition once while each declarator keeps its own shape.
+    DeclarationGroup { group: u64, ty: Box<Type> },
     /// Complete structure definition, initially inlined into its declarator.
     /// Separate tag-only declarations and references are a follow-up.
     /// `close` is the closing brace span used for layout-completion boundary rules.
