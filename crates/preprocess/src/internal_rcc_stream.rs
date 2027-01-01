@@ -476,6 +476,30 @@ mod tests {
     }
 
     #[test]
+    fn streamed_mutual_guards_and_finite_self_include() {
+        let dir = directory();
+        let root = dir.join("main.c");
+        // The prefix crosses several lexical windows before the cycle.
+        let padding = "/* padding */\n".repeat(10_000);
+        std::fs::write(dir.join("a.h"), format!(
+            "#ifndef A\n#define A 3\n{padding}#include \"b.h\"\nint a=A;\n#endif\n"
+        )).unwrap();
+        std::fs::write(dir.join("b.h"),
+            "#ifndef B\n#define B 4\n#include \"a.h\"\nint b=B;\n#endif\n").unwrap();
+        std::fs::write(dir.join("self.h"),
+            "#ifndef PASS\n#define PASS 1\n#include \"self.h\"\nint outer=PASS;\n#else\nint inner=PASS;\n#endif\n").unwrap();
+        std::fs::write(&root,
+            "#include \"a.h\"\n#include \"self.h\"\nint values=A+B;\n").unwrap();
+        let tokens = start(&root, &[OsString::from("-E"), OsString::from("-nostdinc")])
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(tokens.iter().map(|t| t.spelling.as_ref()).collect::<Vec<_>>(),
+            ["int", "b", "=", "4", ";", "int", "a", "=", "3", ";",
+             "int", "inner", "=", "1", ";", "int", "outer", "=", "1", ";",
+             "int", "values", "=", "3", "+", "4", ";"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn dollar_identifiers_remain_single_preprocessing_tokens() {
         let dir = directory();
         let root = dir.join("dollar.c");

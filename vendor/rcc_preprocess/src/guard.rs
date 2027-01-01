@@ -18,7 +18,7 @@
 //!   (replacement list is allowed but irrelevant).
 //! - The last non-blank logical line is `#endif`.
 //!
-//! Any stray token before `#ifndef`, between `#endif` and EOF, or a
+//! Any alternate outer branch, stray token before `#ifndef`, between `#endif` and EOF, or a
 //! mismatched guard name defeats the optimisation — the header is
 //! then processed normally on every inclusion.
 //!
@@ -49,6 +49,8 @@ pub(crate) struct GuardProbe {
     guard_text: Option<String>,
     define_matches: bool,
     final_endif: bool,
+    depth: usize,
+    invalid: bool,
 }
 
 impl GuardProbe {
@@ -72,13 +74,36 @@ impl GuardProbe {
                     && token_text(&line[2], src) == guard;
             }
         }
-        self.final_endif = line.len() == 2
-            && is_hash(&line[0])
-            && ident_is(&line[1], src, "endif");
+        if self.final_endif {
+            // The original outer guard closed before this nonblank line.
+            self.invalid = true;
+        }
+        self.final_endif = false;
+        if self.guard_text.is_none() || line.len() < 2 || !is_hash(&line[0]) {
+            return;
+        }
+        if line[1].kind != PpTokenKind::Ident { return; }
+        let directive = crate::macros::identifier_spelling(src.slice(
+            line[1].span.lo.0 as usize..line[1].span.hi.0 as usize,
+        ));
+        match directive.as_ref() {
+            "if" | "ifdef" | "ifndef" => self.depth += 1,
+            "endif" => {
+                if self.depth == 0 {
+                    self.invalid = true;
+                } else {
+                    self.depth -= 1;
+                    self.final_endif = self.depth == 0 && line.len() == 2;
+                    if self.depth == 0 && !self.final_endif { self.invalid = true; }
+                }
+            }
+            "else" | "elif" if self.depth == 1 => self.invalid = true,
+            _ => {}
+        }
     }
 
     pub(crate) fn finish(&self, interner: &mut Interner) -> Option<Symbol> {
-        (self.nonblank >= 3 && self.define_matches && self.final_endif)
+        (self.nonblank >= 3 && self.define_matches && self.final_endif && !self.invalid)
             .then(|| interner.intern(self.guard_text.as_deref().expect("verified guard name")))
     }
 }
@@ -219,6 +244,18 @@ mod tests {
         let toks = tokens_of(src);
         let mut interner = Interner::new();
         assert!(detect_guard(&toks, src, &mut interner).is_none());
+    }
+
+    #[test]
+    fn alternate_outer_branches_and_premature_close_are_not_guards() {
+        for src in [
+            "#ifndef G\n#define G 1\n#else\nint alternate;\n#endif\n",
+            "#ifndef G\n#define G\n#elif 1\nint alternate;\n#endif\n",
+            "#ifndef G\n#define G\n#endif\n#if 1\nint outside;\n#endif\n",
+        ] {
+            let mut interner = Interner::new();
+            assert!(detect_guard(&tokens_of(src), src, &mut interner).is_none(), "{src}");
+        }
     }
 
     #[test]

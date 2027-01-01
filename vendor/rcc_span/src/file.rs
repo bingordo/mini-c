@@ -140,32 +140,70 @@ impl SourceFile {
     /// regions share one allocation; the line-start index preserves
     /// original physical coordinates. Called only at a source boundary.
     pub(crate) fn compact(&mut self, spans: &[(usize, usize)]) {
-        if self.is_compacted() || self.is_streaming() { return; }
-        let mut ranges: Vec<(usize, usize)> = spans.iter().map(|&(lo, hi)| {
-            assert!(self.src.get(lo..hi).is_some(), "invalid live source span");
+        if self.is_compacted() { return; }
+        let streaming = self.is_streaming();
+        let mut ranges: Vec<(usize, usize)> = spans.iter().filter_map(|&(lo, hi)| {
+            // Empty synthetic definition spans need no backing text. All
+            // nonempty live spans must still be present.
+            let Some((base, text)) = self.fragment(lo..hi) else {
+                assert_eq!(lo, hi, "invalid live source span");
+                return None;
+            };
+            assert!(text.get(lo - base..hi - base).is_some(), "invalid live source span");
             let line = self.line_starts.partition_point(|&p| p as usize <= lo) - 1;
             let end_line = self.line_starts.partition_point(|&p| p as usize <= hi);
-            let end = self.line_starts.get(end_line).map_or(self.src.len(), |&p| p as usize);
-            (self.line_starts[line] as usize, end)
+            let fragment_end = base + text.len();
+            let end = self.line_starts.get(end_line).map_or(fragment_end, |&p| p as usize)
+                .min(fragment_end);
+            Some(((self.line_starts[line] as usize).max(base), end))
         }).collect();
         ranges.sort_unstable();
         let mut merged: Vec<(usize, usize)> = Vec::new();
         for (lo, hi) in ranges {
             if let Some(last) = merged.last_mut() {
-                if lo <= last.1 {
+                // Adjacent streamed windows are independent backing
+                // allocations, even if their offsets are contiguous.
+                if lo < last.1 || (!streaming && lo == last.1) {
                     last.1 = last.1.max(hi);
                     continue;
                 }
             }
             merged.push((lo, hi));
         }
-        // If all lines remain live there is nothing to reclaim; retain the
-        // old buffer without allocating a duplicate.
-        if merged.as_slice() == [(0, self.src.len())] { return; }
+        // If all lines remain live in a contiguous file, there is nothing
+        // to reclaim; retain the old buffer without allocating a duplicate.
+        if !streaming && merged.as_slice() == [(0, self.src.len())] { return; }
         self.fragments = Some(merged.into_iter().map(|(lo, hi)| {
-            (lo, Arc::from(&self.src[lo..hi]))
+            (lo, Arc::from(self.source_slice(lo..hi).expect("live source excerpt")))
         }).collect());
         self.src = Arc::from("");
+        // A completed stream cannot be reopened under the same FileId:
+        // surviving macro spans refer to this immutable sparse snapshot.
+        self.stream_end = None;
+        self.stream_windows.clear();
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_stream_keeps_excerpts_in_adjacent_windows() {
+        let mut file = SourceFile::new_stream(FileId(0), PathBuf::from("header.h"));
+        let a: Arc<str> = Arc::from("ignore\n#define A 1\n");
+        let b: Arc<str> = Arc::from("#define B 2\nignore\n");
+        let a_len = a.len();
+        let weak_a = Arc::downgrade(&a);
+        let weak_b = Arc::downgrade(&b);
+        file.append_window(0, a).unwrap();
+        file.append_window(a_len, b).unwrap();
+        file.compact(&[(17, 18), (a_len + 10, a_len + 11)]);
+        assert!(file.is_compacted());
+        assert_eq!(file.source_slice(17..18), Some("1"));
+        assert_eq!(file.source_slice(a_len + 10..a_len + 11), Some("2"));
+        assert!(weak_a.upgrade().is_none());
+        assert!(weak_b.upgrade().is_none());
+        assert_eq!(file.line_starts, [0, 7, 19, 31, 38]);
+    }
+}
