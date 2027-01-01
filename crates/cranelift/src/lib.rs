@@ -11,6 +11,7 @@ use cranelift_module::DataDescription;
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use object::{RelocationEncoding, RelocationFlags, RelocationKind, SymbolScope};
 use object::write::{Relocation, StandardSection};
+use mini_c_sema::builtins::BitManipKind;
 use mini_c_sema::{
     implicit_function_name_symbol, Category, CType, CheckedDecl, CheckedExpr,
     CheckedExprKind, CheckedFunction, CheckedItem, CheckedStmt, Checker,
@@ -22,6 +23,41 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 mod sysv_aggregate;
 
 type Result<T> = std::result::Result<T, String>;
+
+fn bitmanip_width_mask(bits:u8)->u64 {
+    if bits==64 {u64::MAX} else {(1u64<<bits)-1}
+}
+
+/// Reference scalar PEXT/PDEP semantics shared with constant folding.
+fn pext_scalar(bits:u8, source:u64, control:u64)->u64 {
+    let limit=bitmanip_width_mask(bits);
+    let source=source&limit;
+    let mut control=control&limit;
+    let mut out=0u64;
+    let mut out_bit=1u64;
+    while control!=0 {
+        let lowest=control.isolate_lowest_one();
+        if source & lowest != 0 { out |= out_bit; }
+        out_bit <<= 1;
+        control &= control - 1;
+    }
+    out & limit
+}
+
+fn pdep_scalar(bits:u8, source:u64, control:u64)->u64 {
+    let limit=bitmanip_width_mask(bits);
+    let source=source&limit;
+    let mut control=control&limit;
+    let mut out=0u64;
+    let mut source_bit=1u64;
+    while control!=0 {
+        let lowest=control.isolate_lowest_one();
+        if source & source_bit != 0 { out |= lowest; }
+        source_bit <<= 1;
+        control &= control - 1;
+    }
+    out & limit
+}
 
 fn scalar_type(ty: &CType) -> Result<ir::Type> {
     // Object qualifiers affect modifiability, not physical ABI storage.
@@ -2542,6 +2578,95 @@ impl Lower<'_> {
         Ok(b.use_var(var))
     }
 
+    /// Lower PEXT/PDEP for a compile-time constant control mask. Identity
+    /// and zero masks avoid work; sparse masks use an unrolled set-bit walk;
+    /// denser masks use the bounded CFG loop to keep IR size constant.
+    fn lower_constant_mask_bitmanip(
+        b: &mut FunctionBuilder<'_>, kind: BitManipKind, bits: u8,
+        source: Value, control: u64,
+    ) -> Result<Value> {
+        let ty=match bits {32=>types::I32,64=>types::I64,
+            _=>return Err("unsupported bit manipulation width".into())};
+        let limit=bitmanip_width_mask(bits);
+        let control=control&limit;
+        if control==0 { return Ok(b.ins().iconst(ty,0)); }
+        if control==limit { return Ok(source); }
+        if control.count_ones()>8 {
+            let control_value=b.ins().iconst(ty,control as i64);
+            return Self::lower_variable_mask_bitmanip(
+                b, kind, ty, source, control_value);
+        }
+        let zero=b.ins().iconst(ty,0);
+        let mut out=zero;
+        let mut cursor=1u64;
+        let mut remaining=control;
+        while remaining!=0 {
+            let lowest=remaining.isolate_lowest_one();
+            let (probe_bit,dest_bit)=match kind {
+                BitManipKind::Pext => (lowest,cursor),
+                BitManipKind::Pdep => (cursor,lowest),
+                _=>return Err("bit manipulation kind mismatch".into()),
+            };
+            let probe=b.ins().iconst(ty,probe_bit as i64);
+            let selected=b.ins().band(source,probe);
+            let set=b.ins().icmp(IntCC::NotEqual,selected,zero);
+            let dest=b.ins().iconst(ty,dest_bit as i64);
+            let contribution=b.ins().select(set,dest,zero);
+            out=b.ins().bor(out,contribution);
+            cursor <<= 1;
+            remaining &= remaining - 1;
+        }
+        Ok(out)
+    }
+
+    /// Lower PEXT/PDEP for an arbitrary runtime control mask with one
+    /// set-bit loop. Every source/control operand is evaluated once; the
+    /// emitted CLIF size is independent of the target bit width.
+    fn lower_variable_mask_bitmanip(
+        b: &mut FunctionBuilder<'_>, kind: BitManipKind, ty: ir::Type,
+        source: Value, control: Value,
+    ) -> Result<Value> {
+        let zero=b.ins().iconst(ty,0);
+        let one=b.ins().iconst(ty,1);
+        let out_var=b.declare_var(ty);
+        let cursor_var=b.declare_var(ty);
+        let control_var=b.declare_var(ty);
+        b.def_var(out_var,zero);
+        b.def_var(cursor_var,one);
+        b.def_var(control_var,control);
+        let header=b.create_block();
+        let step=b.create_block();
+        let done=b.create_block();
+        b.ins().jump(header,&[]);
+        b.switch_to_block(header);
+        let remaining=b.use_var(control_var);
+        let more=b.ins().icmp(IntCC::NotEqual,remaining,zero);
+        b.ins().brif(more,step,&[],done,&[]);
+        b.switch_to_block(step);
+        let neg=b.ins().ineg(remaining);
+        let lowest=b.ins().band(remaining,neg);
+        let cursor=b.use_var(cursor_var);
+        let (probe_bit,dest_bit)=match kind {
+            BitManipKind::Pext => (lowest,cursor),
+            BitManipKind::Pdep => (cursor,lowest),
+            _=>return Err("bit manipulation kind mismatch".into()),
+        };
+        let selected=b.ins().band(source,probe_bit);
+        let set=b.ins().icmp(IntCC::NotEqual,selected,zero);
+        let contribution=b.ins().select(set,dest_bit,zero);
+        let out=b.use_var(out_var);
+        let next_out=b.ins().bor(out,contribution);
+        let next_cursor=b.ins().ishl(cursor,one);
+        let decremented=b.ins().isub(remaining,one);
+        let next_control=b.ins().band(remaining,decremented);
+        b.def_var(out_var,next_out);
+        b.def_var(cursor_var,next_cursor);
+        b.def_var(control_var,next_control);
+        b.ins().jump(header,&[]);
+        b.switch_to_block(done);
+        Ok(b.use_var(out_var))
+    }
+
     fn expression(&mut self, b: &mut FunctionBuilder<'_>, expr: &CheckedExpr) -> Result<Value> {
         match &expr.kind {
             CheckedExprKind::Initializer(_) | CheckedExprKind::SparseInitializer(_)
@@ -2623,6 +2748,53 @@ impl Lower<'_> {
                 if operands.len()!=expected {
                     return Err("invalid checked bit manipulation arity".into());
                 }
+                if matches!(*kind,B::Pext|B::Pdep) {
+                    let width_mask=bitmanip_width_mask(*bits);
+                    let constant_operand=|operand:&CheckedExpr| -> Option<u64> {
+                        if !operand.ty.is_integer() || scalar_type(&operand.ty).ok()?!=ty {
+                            return None;
+                        }
+                        let value=mini_c_sema::const_eval::evaluate(
+                            operand,Target::default()).ok()?;
+                        Some((value as u64)&width_mask)
+                    };
+                    let source_constant=constant_operand(&operands[0]);
+                    let control_constant=constant_operand(&operands[1]);
+                    if let (Some(source),Some(control))=(source_constant,control_constant) {
+                        let result=if *kind==B::Pext {
+                            pext_scalar(*bits,source,control)
+                        } else {
+                            pdep_scalar(*bits,source,control)
+                        };
+                        return Ok(b.ins().iconst(ty,result as i64));
+                    }
+                    if let Some(control)=control_constant {
+                        let source=self.integer_value(b,&operands[0])?;
+                        if b.func.dfg.value_type(source)!=ty {
+                            return Err("bit manipulation operand width changed after checking".into());
+                        }
+                        return Self::lower_constant_mask_bitmanip(
+                            b,*kind,*bits,source,control);
+                    }
+                    if source_constant==Some(0) {
+                        // The control operand still has to execute once.
+                        let control=self.integer_value(b,&operands[1])?;
+                        if b.func.dfg.value_type(control)!=ty {
+                            return Err("bit manipulation operand width changed after checking".into());
+                        }
+                        return Ok(b.ins().iconst(ty,0));
+                    }
+                    let source=self.integer_value(b,&operands[0])?;
+                    if b.func.dfg.value_type(source)!=ty {
+                        return Err("bit manipulation operand width changed after checking".into());
+                    }
+                    let control=self.integer_value(b,&operands[1])?;
+                    if b.func.dfg.value_type(control)!=ty {
+                        return Err("bit manipulation operand width changed after checking".into());
+                    }
+                    return Self::lower_variable_mask_bitmanip(
+                        b,*kind,ty,source,control);
+                }
                 let mut values=Vec::with_capacity(operands.len());
                 for operand in operands {
                     let value=self.integer_value(b,operand)?;
@@ -2632,7 +2804,6 @@ impl Lower<'_> {
                     values.push(value);
                 }
                 let zero=b.ins().iconst(ty,0);
-                let one=b.ins().iconst(ty,1);
                 let extract_range=|b:&mut FunctionBuilder<'_>,source,start,width| {
                     let limit=b.ins().iconst(ty,i64::from(*bits));
                     let in_range=b.ins().icmp(IntCC::UnsignedLessThan,start,limit);
@@ -2651,40 +2822,7 @@ impl Lower<'_> {
                 Ok(match kind {
                     B::Bextr=>extract_range(b,values[0],values[1],values[2]),
                     B::Bzhi=>extract_range(b,values[0],zero,values[1]),
-                    B::Pext=>{
-                        let source=values[0];let control=values[1];
-                        let mut out=zero;let mut out_bit=one;
-                        for index in 0..*bits {
-                            let bit=b.ins().iconst(ty,(1u64<<index) as i64);
-                            let control_bit=b.ins().band(control,bit);
-                            let selected=b.ins().icmp(IntCC::NotEqual,control_bit,zero);
-                            let source_bit=b.ins().band(source,bit);
-                            let set=b.ins().icmp(IntCC::NotEqual,source_bit,zero);
-                            let contribution=b.ins().select(set,out_bit,zero);
-                            let contribution=b.ins().select(selected,contribution,zero);
-                            out=b.ins().bor(out,contribution);
-                            let advance=b.ins().select(selected,one,zero);
-                            out_bit=b.ins().ishl(out_bit,advance);
-                        }
-                        out
-                    }
-                    B::Pdep=>{
-                        let source=values[0];let control=values[1];
-                        let mut out=zero;let mut source_bit=one;
-                        for index in 0..*bits {
-                            let bit=b.ins().iconst(ty,(1u64<<index) as i64);
-                            let control_bit=b.ins().band(control,bit);
-                            let selected=b.ins().icmp(IntCC::NotEqual,control_bit,zero);
-                            let source_selected=b.ins().band(source,source_bit);
-                            let set=b.ins().icmp(IntCC::NotEqual,source_selected,zero);
-                            let contribution=b.ins().select(set,bit,zero);
-                            let contribution=b.ins().select(selected,contribution,zero);
-                            out=b.ins().bor(out,contribution);
-                            let advance=b.ins().select(selected,one,zero);
-                            source_bit=b.ins().ishl(source_bit,advance);
-                        }
-                        out
-                    }
+                    B::Pext|B::Pdep=>unreachable!("PEXT/PDEP lowered above"),
                 })
             },
             CheckedExprKind::BuiltinIsInfSign(_) =>
@@ -3711,6 +3849,93 @@ mod tests {
                 || operation.strip_prefix(opcode)
                     .is_some_and(|suffix| suffix.starts_with('.'))
         }).count()
+    }
+
+    #[test]
+    fn pext_pdep_dynamic_lowering_is_bounded_and_constant_paths_fold() {
+        fn instruction_count(clif: &str) -> usize {
+            clif.lines().filter(|line| {
+                let line = line.split(';').next().unwrap_or("").trim();
+                !line.is_empty() && !line.ends_with(':') && line != "{" && line != "}"
+                    && !line.starts_with("function ")
+            }).count()
+        }
+        for (name, source) in [
+            ("pext64_dynamic", "unsigned long f(unsigned long x, unsigned long m) { return __builtin_pext64(x, m); }"),
+            ("pdep64_dynamic", "unsigned long f(unsigned long x, unsigned long m) { return __builtin_pdep64(x, m); }"),
+            ("pext32_dynamic", "unsigned f(unsigned x, unsigned m) { return __builtin_pext32(x, m); }"),
+            ("pdep32_dynamic", "unsigned f(unsigned x, unsigned m) { return __builtin_pdep32(x, m); }"),
+        ] {
+            let clif = clif_for_first_function(source);
+            let total = instruction_count(&clif);
+            assert!(total <= 64, "{name} emitted {total} instructions:\n{clif}");
+            assert!(clif_opcode_count(&clif, "select") <= 2,
+                "{name} unrolled select expansion:\n{clif}");
+            assert!(clif_opcode_count(&clif, "icmp") <= 4,
+                "{name} unrolled mask walks:\n{clif}");
+            assert!(clif_opcode_count(&clif, "brif") >= 1
+                && clif_opcode_count(&clif, "jump") >= 2,
+                "{name} should lower to a bounded CFG loop:\n{clif}");
+        }
+        for (name, source) in [
+            ("pext64_const_args", "unsigned long f(void) { return __builtin_pext64(0x123456789abcdef0UL, 0xf0f00ff033cc55aaUL); }"),
+            ("pdep64_const_args", "unsigned long f(void) { return __builtin_pdep64(0x123456789abcdef0UL, 0xf0f00ff033cc55aaUL); }"),
+            ("pext32_const_args", "unsigned f(void) { return __builtin_pext32(0x89abcdefU, 0xf0f033ccU); }"),
+            ("pdep32_const_args", "unsigned f(void) { return __builtin_pdep32(0x89abcdefU, 0xf0f033ccU); }"),
+        ] {
+            let clif = clif_for_first_function(source);
+            let total = instruction_count(&clif);
+            assert!(total <= 4, "{name} did not constant fold ({total}):\n{clif}");
+            assert_eq!(clif_opcode_count(&clif, "select"), 0, "{clif}");
+            assert_eq!(clif_opcode_count(&clif, "brif"), 0, "{clif}");
+            assert_eq!(clif_opcode_count(&clif, "jump"), 0, "{clif}");
+        }
+        for (name, source) in [
+            ("pext64_mask0", "unsigned long f(unsigned long x) { return __builtin_pext64(x, 0UL); }"),
+            ("pdep64_mask0", "unsigned long f(unsigned long x) { return __builtin_pdep64(x, 0UL); }"),
+            ("pext64_maskall", "unsigned long f(unsigned long x) { return __builtin_pext64(x, ~0UL); }"),
+            ("pdep64_maskall", "unsigned long f(unsigned long x) { return __builtin_pdep64(x, ~0UL); }"),
+            ("pext32_mask0", "unsigned f(unsigned x) { return __builtin_pext32(x, 0U); }"),
+            ("pdep32_maskall", "unsigned f(unsigned x) { return __builtin_pdep32(x, ~0U); }"),
+            ("pext64_zero_src", "unsigned long f(unsigned long m) { return __builtin_pext64(0UL, m); }"),
+            ("pdep32_zero_src", "unsigned f(unsigned m) { return __builtin_pdep32(0U, m); }"),
+        ] {
+            let clif = clif_for_first_function(source);
+            let total = instruction_count(&clif);
+            assert!(total <= 8, "{name} identity/zero case emitted {total}:\n{clif}");
+            assert_eq!(clif_opcode_count(&clif, "select"), 0, "{clif}");
+            assert_eq!(clif_opcode_count(&clif, "brif"), 0, "{clif}");
+        }
+        for (name, source, looped) in [
+            ("pext64_sparse", "unsigned long f(unsigned long x) { return __builtin_pext64(x, 0x80000000000000f5UL); }", false),
+            ("pdep64_sparse", "unsigned long f(unsigned long x) { return __builtin_pdep64(x, 0x80000000000000f5UL); }", false),
+            ("pext32_sparse", "unsigned f(unsigned x) { return __builtin_pext32(x, 0x800000f5U); }", false),
+            ("pext64_dense", "unsigned long f(unsigned long x) { return __builtin_pext64(x, 0xf0f00ff033cc55aaUL); }", true),
+            ("pdep64_dense", "unsigned long f(unsigned long x) { return __builtin_pdep64(x, 0xf0f00ff033cc55aaUL); }", true),
+            ("pdep32_dense", "unsigned f(unsigned x) { return __builtin_pdep32(x, 0xf0f033ccU); }", true),
+        ] {
+            let clif = clif_for_first_function(source);
+            let total = instruction_count(&clif);
+            assert!(total <= 64, "{name} emitted {total} instructions:\n{clif}");
+            let selects = clif_opcode_count(&clif, "select");
+            if looped {
+                assert!(selects <= 2, "{name} unrolled dense mask selects:\n{clif}");
+                assert!(clif_opcode_count(&clif, "brif") >= 1,
+                    "{name} should use the bounded loop:\n{clif}");
+            } else {
+                assert!((1..=8).contains(&selects),
+                    "{name} sparse mask select count {selects}:\n{clif}");
+                assert_eq!(clif_opcode_count(&clif, "brif"), 0,
+                    "{name} should unroll only set bits:\n{clif}");
+            }
+        }
+        let benchmark = r#"
+            unsigned long pext64(unsigned long x, unsigned long m) { return __builtin_pext64(x, m); }
+            unsigned long pdep64(unsigned long x, unsigned long m) { return __builtin_pdep64(x, m); }
+        "#;
+        let object = compile_source(benchmark).unwrap();
+        assert!(object.len() < 4096,
+            "bounded PEXT/PDEP lowering should keep the object compact: {} bytes", object.len());
     }
 
     #[test]
