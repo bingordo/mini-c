@@ -3099,6 +3099,27 @@ fn gnu_function_hints_preserve_checked_signatures() {
 }
 
 #[test]
+fn gnu_empty_attribute_slots_preserve_checked_signatures_and_noreturn() {
+    let items = check(concat!(
+        "int noop(void) __attribute__(());",
+        "int hinted(void) __attribute__((, pure,));",
+        "int checked(int x) __attribute__((, __nonnull__(1),));",
+        "extern void fatal(void) __attribute__((, __noreturn__, ,));",
+        "int use(void) { return noop() + hinted() + checked(1); }"
+    )).expect("empty GNU attribute slots");
+    let CheckedItem::Declaration(noop) = &items[0] else { panic!("noop declaration"); };
+    assert_eq!(noop.name, "noop");
+    let CheckedItem::Declaration(hinted) = &items[1] else { panic!("hinted declaration"); };
+    assert_eq!(hinted.name, "hinted");
+    let CheckedItem::Declaration(fatal) = &items[3] else { panic!("fatal declaration"); };
+    assert!(fatal.symbol_attributes.noreturn);
+    reject("extern void bad(void) __attribute__((, unknown_extension,));",
+        "unsupported GNU attribute");
+    reject("extern int bad(int) __attribute__((, __nonnull__(0),));",
+        "nonnull attribute requires positive integer parameter positions");
+}
+
+#[test]
 fn function_redeclarations_ignore_only_top_level_parameter_const() {
     // C17 6.7.6.3p15: qualifiers on the parameter object itself do
     // not distinguish function types across declarations.

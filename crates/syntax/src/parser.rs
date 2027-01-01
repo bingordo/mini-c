@@ -1062,7 +1062,6 @@ impl<'a> Parser<'a> {
         self.require_gnu(start,"__attribute__")?;
         self.expect("(")?;
         self.expect("(")?;
-        let mut count = 0usize;
         loop {
             let token = self.peek()?.ok_or_else(|| Diagnostic::coded(
                 self.eof_span(), DiagnosticCode::SyntaxInvalidDeclaration,
@@ -1072,13 +1071,18 @@ impl<'a> Parser<'a> {
                 self.take()?;
                 break;
             }
+            // Empty attribute slots, including __attribute__(()) and
+            // macro-expanded gaps, are GNU no-ops.
+            if token.text.as_ref() == "," {
+                self.take()?;
+                continue;
+            }
             if !matches!(token.kind, TokenKind::Identifier | TokenKind::TypedefName) {
                 return Err(Diagnostic::coded(token.span,
                     DiagnosticCode::SyntaxInvalidDeclaration,
                     "expected GNU attribute identifier"));
             }
             self.take()?;
-            count += 1;
             let name = gnu_attribute_spelling(token.text.as_ref());
             match name {
                 "weak" | "compiler_comdat" | "visibility" => {
@@ -1415,10 +1419,6 @@ impl<'a> Parser<'a> {
                     DiagnosticCode::SyntaxInvalidDeclaration,
                     "expected ',' or ')' in GNU attribute list"));
             }
-        }
-        if count == 0 {
-            return Err(Diagnostic::coded(start, DiagnosticCode::SyntaxInvalidDeclaration,
-                "empty GNU attribute list is unsupported"));
         }
         self.expect(")")?;
         Ok(())
