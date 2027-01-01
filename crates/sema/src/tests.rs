@@ -3497,6 +3497,55 @@ fn s21_register_storage_is_automatic_and_nonaddressable() {
 }
 
 #[test]
+fn s21_register_floating_scalars_share_scalar_eligibility() {
+    let items = check(concat!(
+        "double f(register double x) { register double y = x + 1.0; ",
+        "for (register double i = 0.0; i < 1.0; i += 0.5) y += i; return y; } ",
+        "float g(register float x) { register float y = x + 1.0f; return y; } ",
+        "long double h(register long double x) { ",
+        "register long double y = x + 1.0L; return y; } ",
+        "double inferred(register double x) { ",
+        "register __auto_type y = x + 1.0; return y; }"
+    )).expect("register floating scalars admitted for parameters and locals");
+    for index in 0..4usize {
+        let CheckedItem::Function(function) = &items[index] else {
+            panic!("expected function at item {index}");
+        };
+        assert_eq!(function.params[0].storage, StorageClass::Register, "item {index}");
+        let CheckedStmt::Block(statements) = &function.body else {
+            panic!("expected body at item {index}");
+        };
+        let CheckedStmt::Decl(local) = &statements[0] else {
+            panic!("expected register local at item {index}");
+        };
+        assert_eq!(local.storage, StorageClass::Register, "item {index}");
+        assert_eq!(local.ty, function.params[0].ty, "item {index}");
+    }
+    for (source, expected) in [
+        ("double f(register double x) { return *&x; }",
+         "cannot take address of register"),
+        ("double f(void) { register double x = 1.0; return *&x; }",
+         "cannot take address of register"),
+        ("float f(void) { register float x = 1.0f; float *p = &x; return *p; }",
+         "cannot take address of register"),
+        ("long double f(void) { register long double x = 1.0L; long double *p = &x; return *p; }",
+         "cannot take address of register"),
+        ("long double f(void) { register long double a[2]; return 0.0L; }",
+         "register local currently requires"),
+        ("double f(void) { register double a[2]; return 0.0; }",
+         "register local currently requires"),
+        ("struct S { int x; }; int f(void) { register struct S s; return s.x; }",
+         "register local currently requires"),
+        ("struct S { int x; }; double f(register struct S s) { return 0.0; }",
+         "register parameter requires a scalar type"),
+        ("struct S { int x; }; double f(void) { register __auto_type p = (struct S){1}; return 0.0; }",
+         "register local currently requires"),
+    ] {
+        reject(source, expected);
+    }
+}
+
+#[test]
 fn s21_gcc_ctz_builtin_preserves_type_and_single_operand() {
     let items = check("int f(int x) { return __builtin_ctz(x); }").unwrap();
     let CheckedItem::Function(fun) = &items[0] else { panic!("function"); };
