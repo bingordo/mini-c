@@ -342,6 +342,41 @@ fn enum_tagged_parameter_and_return_uses_scalar_abi() {
 }
 
 #[test]
+fn data_objects_emit_deterministic_elf_bytes_with_multiple_sections() {
+    use object::{Object, ObjectSection};
+    let source = r#"
+        int a1 = 1;
+        int a2 = 2;
+        int a3 = 3;
+        int a4 = 4;
+        int z1;
+        int z2;
+        int z3;
+        int z4;
+        const char *s1 = "alpha";
+        const char *s2 = "beta";
+        const char *s3 = "gamma";
+        _Thread_local int t1 = 5;
+        _Thread_local int t2;
+        int main(void) {
+            return a1 + a2 + a3 + a4 + z1 + z2 + z3 + z4
+                + s1[0] + s2[0] + s3[0] + t1 + t2;
+        }
+    "#;
+    let baseline = compile_source(source).expect("compile deterministic fixture");
+    assert_eq!(&baseline[..4], b"\x7fELF");
+    let elf = object::File::parse(baseline.as_slice()).expect("valid ELF");
+    let sections: Vec<_> = elf.sections().filter_map(|section| section.name().ok()).collect();
+    for required in [".data", ".bss", ".rodata", ".tdata", ".tbss"] {
+        assert!(sections.contains(&required), "missing {required}: {sections:?}");
+    }
+    for run in 1..32 {
+        let rebuilt = compile_source(source).expect("recompile deterministic fixture");
+        assert_eq!(rebuilt, baseline, "ELF bytes differ on rebuild {run}");
+    }
+}
+
+#[test]
 fn qualified_void_pointer_zero_casts_are_rejected_before_native_elf() {
     for source in [
         "void (*p)(void) = (const void *)0;",

@@ -17,7 +17,7 @@ use mini_c_sema::{
     IntRank, Linkage, Target,
 };
 use mini_c_syntax::{ast::{BinOp, FloatRank, UnOp, StorageClass}, parser::Parser, stream::ItemSource};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod sysv_aggregate;
 
@@ -603,7 +603,8 @@ pub struct Compiler {
     external_defining_declarations: std::collections::HashSet<String>,
     inline_candidates: Vec<CheckedFunction>,
     vararg_thunks: Vec<SysvVarargThunk>,
-    data: HashMap<String, KnownData>,
+    /// Ordered by source symbol name so final ELF data layout is reproducible.
+    data: BTreeMap<String, KnownData>,
     strings: HashMap<Vec<u8>, DataId>,
     memcpy: Option<FuncId>,
     memset: Option<FuncId>,
@@ -629,7 +630,7 @@ impl Compiler {
             external_defining_declarations: std::collections::HashSet::new(),
             inline_candidates: Vec::new(),
             vararg_thunks: Vec::new(),
-            data: HashMap::new(), strings: HashMap::new(),
+            data: BTreeMap::new(), strings: HashMap::new(),
             memcpy: None, memset: None,
         })
     }
@@ -1471,7 +1472,7 @@ struct Lower<'a> {
     module: &'a mut ObjectModule,
     functions: &'a HashMap<String, KnownFunction>,
     vararg_thunks: &'a mut Vec<SysvVarargThunk>,
-    data: &'a HashMap<String, KnownData>,
+    data: &'a BTreeMap<String, KnownData>,
     strings: &'a mut HashMap<Vec<u8>, DataId>,
     scopes: Vec<HashMap<String, Local>>,
     loops: Vec<(ir::Block, ir::Block)>, // (break target, continue target)
