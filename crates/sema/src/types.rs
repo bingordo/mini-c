@@ -133,15 +133,35 @@ impl CType {
             _ => false,
         }
     }
+    /// Detect atomic-qualified storage or accesses by value. Opaque pointer
+    /// transport (a pointer whose pointee is atomic) is not traversed.
+    pub fn contains_atomic_by_value(&self) -> bool {
+        match self {
+            Self::Atomic(_) => true,
+            Self::Qualified(inner) | Self::Volatile(inner) |
+            Self::Array(inner, _) | Self::VariableArray(inner, _) =>
+                inner.contains_atomic_by_value(),
+            Self::Pointer(_) => false,
+            Self::UnprototypedFunction { result } => result.contains_atomic_by_value(),
+            Self::Function { result, params } | Self::VariadicFunction { result, params } =>
+                result.contains_atomic_by_value() || params.iter().any(Self::contains_atomic_by_value),
+            Self::Struct { members, .. } | Self::Union { members, .. } =>
+                members.iter().any(|field| field.ty.contains_atomic_by_value()),
+            _ => false,
+        }
+    }
     /// Atomic aggregate declarations may be checked before executable
-    /// aggregate atomic lowering is available. Detect their use recursively.
+    /// aggregate atomic lowering is available. Detect by-value storage or
+    /// access recursively; pointer transport is opaque and does not require
+    /// atomic representation for the pointer object itself.
     pub fn contains_atomic_aggregate(&self) -> bool {
         match self {
             Self::Atomic(inner) => matches!(inner.unqualified(),
                 Self::Struct { .. } | Self::Union { .. }) || inner.contains_atomic_aggregate(),
             Self::Qualified(inner) | Self::Volatile(inner) |
-            Self::Pointer(inner) | Self::Array(inner, _) | Self::VariableArray(inner, _) =>
+            Self::Array(inner, _) | Self::VariableArray(inner, _) =>
                 inner.contains_atomic_aggregate(),
+            Self::Pointer(_) => false,
             Self::UnprototypedFunction { result } => result.contains_atomic_aggregate(),
             Self::Function { result, params } | Self::VariadicFunction { result, params } =>
                 result.contains_atomic_aggregate() || params.iter().any(Self::contains_atomic_aggregate),

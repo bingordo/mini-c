@@ -5514,9 +5514,54 @@ fn atomic_single_byte_aggregate_declarations_are_layout_checked() {
         "typedef _Atomic struct { _Bool value; } Flag; Flag object;",
         "typedef _Atomic struct { _Bool value; } Flag; int f(void){Flag object;return 0;}",
         "typedef _Atomic struct { _Bool value; } Flag; int f(Flag *p){return p->value;}",
-        "typedef _Atomic struct { _Bool value; } Flag; extern _Bool test(volatile Flag *); int f(void){return test(0);}",
     ] {
         assert!(check(source).is_err(), "unsupported atomic aggregate admitted: {source}");
+    }
+    check("typedef _Atomic struct { _Bool value; } Flag; extern _Bool test(volatile Flag *); int f(void){return test(0);}")
+        .expect("pointer transport to an atomic aggregate parameter is not an atomic access");
+}
+
+#[test]
+fn atomic_aggregate_pointer_transport_is_separate_from_by_value_access() {
+    let prefix = "typedef struct { unsigned char n; } S; typedef _Atomic(S) AS;";
+    for body in [
+        "AS *p;",
+        "AS *p; int equal(AS *q){return p == q;}",
+        "void store(AS *dst, AS *src){dst = src;}",
+        "AS *pass(AS *p){return p;}",
+        "void local(void){AS *p=0; AS *q=p; int same=q==p; (void)same;}",
+        "AS *refs[2]; int f(void){return refs[0] == refs[1];}",
+        "struct Holder { AS *p; }; struct Holder h;",
+        "extern int probe(AS *); int call(AS *p){return probe(p);}",
+        "extern _Bool test(volatile AS *); int call(void){return test(0);}",
+        "int f(AS *p){return p != 0;}",
+    ] {
+        let source = format!("{prefix}{body}");
+        check(&source).unwrap_or_else(|err| panic!("pointer transport rejected: {source}: {err:?}"));
+    }
+    let items = check(&format!("{prefix}AS *p;")).unwrap();
+    let CheckedItem::Declaration(p) = items.iter().find(|item|
+        matches!(item, CheckedItem::Declaration(d) if d.name == "p")
+    ).expect("pointer declaration") else { unreachable!() };
+    assert!(!p.ty.contains_atomic_aggregate());
+    let rejected = [
+        ("AS object;", "atomic aggregate storage or executable use requires backend support"),
+        ("void f(void){AS object;}", "atomic aggregate storage or executable use requires backend support"),
+        ("void f(void){AS values[2];}", "atomic aggregate storage or executable use requires backend support"),
+        ("struct W { AS value; }; struct W object;", "atomic aggregate storage or executable use requires backend support"),
+        ("void f(AS value){}", "atomic aggregate storage or executable use requires backend support"),
+        ("AS f(void){AS local; return local;}", "atomic aggregate storage or executable use requires backend support"),
+        ("void f(AS *p){*p;}", "atomic aggregate storage or executable use requires backend support"),
+        ("void f(AS *p){*p = *p;}", "atomic aggregate storage or executable use requires backend support"),
+        ("void f(AS *p){AS value = *p;}", "atomic aggregate storage or executable use requires backend support"),
+        ("int f(AS *p){return p->n;}", "member access of atomic aggregate is unsupported"),
+        ("void f(AS *p){__atomic_load_n(p, 5);}", "requires an integer object or data pointer object"),
+        ("void f(AS *p){__atomic_c11_is_lock_free(p);}", "requires an integer object or data pointer object"),
+    ];
+    for (body, expected) in rejected {
+        let source = format!("{prefix}{body}");
+        let err = check(&source).expect_err(&format!("atomic aggregate operation admitted: {source}"));
+        assert!(err.message.contains(expected), "{source}: {err:?}");
     }
 }
 
