@@ -32,6 +32,15 @@
 //! override has run yet — so `__FILE__` only changes at an explicit
 //! second form.
 //!
+//! ## Inclusion instances
+//!
+//! Includes are re-entrant: the same cached [`FileId`] can be included
+//! multiple times, and each inclusion starts with its own logical mapping.
+//! `enter_file` pushes a fresh frame for that instance; `leave_file` removes
+//! it and retains the completed mapping for later span/provenance lookups.
+//! While a frame for a file is active, older completed mappings for that file
+//! are shadowed; mappings for enclosing files remain visible.
+//!
 //! ## Virtual files
 //!
 //! The spec allows `#line N "name"` to drop us into a file the
@@ -66,7 +75,17 @@ pub struct LineOverride {
 /// Registry of `#line` overrides per real `FileId`.
 #[derive(Debug, Default)]
 pub struct LineMap {
+    /// Mapping retained for completed files or direct `push` callers.
     entries: FxHashMap<FileId, Vec<LineOverride>>,
+    /// Active inclusion frames, innermost last. Each holds only the overrides
+    /// installed during that inclusion instance.
+    frames: Vec<LineFrame>,
+}
+
+#[derive(Debug)]
+struct LineFrame {
+    file: FileId,
+    entries: Vec<LineOverride>,
 }
 
 impl LineMap {
@@ -75,18 +94,48 @@ impl LineMap {
         Self::default()
     }
 
+    /// Begin a fresh logical mapping for one inclusion instance of `file`.
+    /// Older completed mappings for the same file remain hidden until this
+    /// frame is left; mappings for enclosing files stay visible.
+    pub fn enter_file(&mut self, file: FileId) {
+        self.frames.push(LineFrame { file, entries: Vec::new() });
+    }
+
+    /// Finish the innermost inclusion frame, retaining its mapping as the
+    /// completed mapping used for later span and provenance lookups.
+    pub fn leave_file(&mut self) {
+        if let Some(frame) = self.frames.pop() {
+            if frame.entries.is_empty() {
+                self.entries.remove(&frame.file);
+            } else {
+                self.entries.insert(frame.file, frame.entries);
+            }
+        }
+    }
+
     /// Append a new override to the given file's history. The caller
     /// is responsible for producing overrides in monotonic
     /// `start_physical_line` order — the map does not resort.
     pub fn push(&mut self, file: FileId, ov: LineOverride) {
-        self.entries.entry(file).or_default().push(ov);
+        if let Some(frame) = self.frames.iter_mut().rev().find(|frame| frame.file == file) {
+            frame.entries.push(ov);
+        } else {
+            self.entries.entry(file).or_default().push(ov);
+        }
+    }
+
+    fn entries_for(&self, file: FileId) -> Option<&[LineOverride]> {
+        if let Some(frame) = self.frames.iter().rev().find(|frame| frame.file == file) {
+            return Some(&frame.entries);
+        }
+        self.entries.get(&file).map(Vec::as_slice)
     }
 
     /// Return the active override for `(file, physical_line)`, if any.
     /// "Active" means the greatest-`start_physical_line` entry with
     /// `start_physical_line <= physical_line`.
     pub fn active(&self, file: FileId, physical_line: u32) -> Option<&LineOverride> {
-        let v = self.entries.get(&file)?;
+        let v = self.entries_for(file)?;
         // `partition_point` gives the number of entries with start <=
         // physical_line; subtract one for the index. No match means
         // the very first entry is still in the future.
@@ -176,6 +225,50 @@ mod tests {
         assert_eq!(map.effective_line(&sm, id, BytePos(4)), 101); // line 3
         assert_eq!(map.effective_line(&sm, id, BytePos(6)), 50); // line 4
         assert_eq!(map.effective_line(&sm, id, BytePos(8)), 51); // line 5
+    }
+
+    #[test]
+    fn inclusion_frame_starts_fresh_and_replaces_completed_mapping() {
+        let (sm, id) = sm_with("a\nb\nc\nd\n");
+        let mut map = LineMap::new();
+        map.enter_file(id);
+        map.push(id, LineOverride { start_physical_line: 3, logical_line: 1000, file_id: id });
+        assert_eq!(map.effective_line(&sm, id, BytePos(6)), 1001);
+        map.leave_file();
+        assert_eq!(map.effective_line(&sm, id, BytePos(6)), 1001);
+
+        map.enter_file(id);
+        assert_eq!(map.effective_line(&sm, id, BytePos(6)), 4);
+        map.push(id, LineOverride { start_physical_line: 2, logical_line: 50, file_id: id });
+        assert_eq!(map.effective_line(&sm, id, BytePos(6)), 52);
+        map.leave_file();
+        assert_eq!(map.effective_line(&sm, id, BytePos(6)), 52);
+    }
+
+    #[test]
+    fn nested_frames_keep_parent_and_shadow_repeated_file_instances() {
+        let mut sm = SourceMap::new();
+        let root = sm.add_file(PathBuf::from("root.c"), Arc::from("a\nb\nc\nd\n"));
+        let header = sm.add_file(PathBuf::from("header.h"), Arc::from("a\nb\nc\nd\n"));
+        let mut map = LineMap::new();
+        map.enter_file(root);
+        map.push(root, LineOverride { start_physical_line: 2, logical_line: 100, file_id: root });
+        map.enter_file(header);
+        map.push(header, LineOverride { start_physical_line: 2, logical_line: 500, file_id: header });
+        assert_eq!(map.effective_line(&sm, root, BytePos(6)), 102);
+        assert_eq!(map.effective_line(&sm, header, BytePos(6)), 502);
+
+        map.enter_file(header);
+        assert_eq!(map.effective_line(&sm, header, BytePos(6)), 4);
+        map.leave_file();
+        assert_eq!(map.effective_line(&sm, header, BytePos(6)), 502);
+        assert_eq!(map.effective_line(&sm, root, BytePos(6)), 102);
+
+        map.leave_file();
+        assert_eq!(map.effective_line(&sm, header, BytePos(6)), 502);
+        assert_eq!(map.effective_line(&sm, root, BytePos(6)), 102);
+        map.leave_file();
+        assert_eq!(map.effective_line(&sm, root, BytePos(6)), 102);
     }
 
     #[test]

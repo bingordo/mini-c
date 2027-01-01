@@ -1192,4 +1192,110 @@ int zba;
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn line_state_does_not_leak_between_unguarded_inclusions_in_batch_and_stream() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-rcc-line-state-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("repeat.h"),
+            "#ifdef MAP_LINES\n#line 1000\n#endif\n__LINE__\n").unwrap();
+        std::fs::write(dir.join("lower.h"),
+            "#if !defined(FIRST_VISIT)\n#line 50\n#endif\n\
+             #ifdef MAP_LINES\n#line 1000\n#endif\n__LINE__\n"
+        ).unwrap();
+        let names = dir.join("names.h");
+        std::fs::write(&names,
+            "#ifdef MAP_LINES\n#line 100 \"generated.h\"\n#endif\n#line 200\n__FILE__ __LINE__\n"
+        ).unwrap();
+        std::fs::write(dir.join("inner.h"),
+            "#line 200 \"inner_virtual.h\"\n__LINE__ __FILE__\n").unwrap();
+        std::fs::write(dir.join("outer.h"),
+            "#line 100 \"outer_virtual.h\"\n__LINE__ __FILE__\n#include \"inner.h\"\n__LINE__ __FILE__\n"
+        ).unwrap();
+        let p = names.to_string_lossy();
+        let fixtures = [
+            ("repeat.c",
+             "#define MAP_LINES\n#include \"repeat.h\"\n#undef MAP_LINES\n#include \"repeat.h\"\n".to_owned(),
+             vec!["1001".to_owned(), "4".to_owned()]),
+            ("lower.c",
+             "#define MAP_LINES\n#define FIRST_VISIT\n#include \"lower.h\"\n\
+              #undef MAP_LINES\n#undef FIRST_VISIT\n#include \"lower.h\"\n".to_owned(),
+             vec!["1001".to_owned(), "54".to_owned()]),
+            ("names.c",
+             "#define MAP_LINES\n#include \"names.h\"\n#undef MAP_LINES\n#include \"names.h\"\n".to_owned(),
+             vec!["\"generated.h\"".to_owned(), "200".to_owned(), format!("\"{p}\""), "200".to_owned()]),
+            ("nested.c", "#include \"outer.h\"\n".to_owned(),
+             vec!["100", "\"outer_virtual.h\"", "200", "\"inner_virtual.h\"", "102", "\"outer_virtual.h\""]
+                 .into_iter().map(str::to_owned).collect()),
+        ];
+        let args = vec![
+            OsString::from("-E"), OsString::from("-nostdinc"),
+            OsString::from(format!("-I{}", dir.display())),
+        ];
+        for (label, source, expected) in fixtures {
+            let root = dir.join(label);
+            std::fs::write(&root, source).unwrap();
+            let batch = file(&root, &args).expect("batch preprocessor");
+            let batch_tokens: Vec<String> = mini_c_syntax::lexer::scan(&batch)
+                .expect("scan batch output")
+                .into_iter().map(|token| token.text.to_string()).collect();
+            assert_eq!(batch_tokens, expected, "{label}: {batch}");
+            let stream_tokens: Vec<String> = stream::start(&root, &args)
+                .expect("start stream")
+                .map(|token| token.expect("stream token").spelling.to_string())
+                .collect();
+            assert_eq!(stream_tokens, batch_tokens, "{label} batch/stream parity");
+            match crate::file(&root, &crate::Config {
+                executable: OsString::from("cc"), args: args.clone(),
+            }) {
+                Ok(text) => {
+                    let external_tokens: Vec<String> = mini_c_syntax::lexer::scan(&text)
+                        .expect("scan host cc output")
+                        .into_iter().map(|token| token.text.to_string()).collect();
+                    assert_eq!(external_tokens, batch_tokens, "{label} host cc parity");
+                }
+                Err(crate::Error::Io(error))
+                    if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("host cc -E failed: {error}"),
+            }
+        }
+
+        let diag_header = dir.join("diag.h");
+        std::fs::write(&diag_header,
+            "#ifdef MAP_LINES\n#line 100 \"generated.h\"\n#endif\n#line 200\n\
+             #if defined(MAP_LINES)\nextern int ok_first;\n#else\n#error leaked_file\n#endif\n"
+        ).unwrap();
+        let root = dir.join("diag.c");
+        std::fs::write(&root,
+            "#define MAP_LINES\n#include \"diag.h\"\n#undef MAP_LINES\n#include \"diag.h\"\n"
+        ).unwrap();
+        let expected_location = format!("{}:203", diag_header.display());
+        let batch_error = file(&root, &args).expect_err("batch must diagnose");
+        assert!(batch_error.contains(&expected_location), "{batch_error}");
+        assert!(!batch_error.contains("generated.h"), "{batch_error}");
+        let stream_error = stream::start(&root, &args)
+            .expect("start stream")
+            .filter_map(Result::err)
+            .next()
+            .expect("stream error");
+        assert!(stream_error.contains(&expected_location), "{stream_error}");
+        assert!(!stream_error.contains("generated.h"), "{stream_error}");
+        match crate::file(&root, &crate::Config {
+            executable: OsString::from("cc"), args,
+        }) {
+            Ok(text) => panic!("host cc unexpectedly accepted leaked #error: {text}"),
+            Err(crate::Error::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(crate::Error::Failed { stderr, .. }) => {
+                assert!(stderr.contains(&expected_location), "{stderr}");
+                assert!(!stderr.contains("generated.h"), "{stderr}");
+            }
+            Err(error) => panic!("unexpected host cc error: {error}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

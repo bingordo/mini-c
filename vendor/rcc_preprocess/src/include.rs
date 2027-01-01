@@ -1469,6 +1469,81 @@ mod tests {
     }
 
     #[test]
+    fn unguarded_header_line_directive_does_not_leak_to_later_include() {
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            "repeat.h",
+            "#ifdef MAP_LINES\n#line 1000\n#endif\n__LINE__\n",
+        );
+        let (text, diagnostics) = run_source(
+            tmp.path(),
+            "main.c",
+            "#define MAP_LINES\n#include \"repeat.h\"\n#undef MAP_LINES\n#include \"repeat.h\"\n",
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(text, "1001 4", "{text}");
+    }
+
+    #[test]
+    fn unguarded_header_filename_history_does_not_leak_to_later_include() {
+        let tmp = TempDir::new().unwrap();
+        let header = write_file(
+            tmp.path(),
+            "names.h",
+            "#ifdef MAP_LINES\n#line 100 \"generated.h\"\n#endif\n#line 200\n__FILE__ __LINE__\n",
+        );
+        let p = header.to_string_lossy();
+        let (text, diagnostics) = run_source(
+            tmp.path(),
+            "main.c",
+            "#define MAP_LINES\n#include \"names.h\"\n#undef MAP_LINES\n#include \"names.h\"\n",
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(text, format!("\"generated.h\" 200 \"{p}\" 200"), "{text}");
+    }
+
+    #[test]
+    fn repeated_header_lower_override_replaces_prior_inclusion_mapping() {
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            "repeat.h",
+            "#if !defined(FIRST_VISIT)\n#line 50\n#endif\n#ifdef MAP_LINES\n#line 1000\n#endif\n__LINE__\n",
+        );
+        let (text, diagnostics) = run_source(
+            tmp.path(),
+            "main.c",
+            "#define MAP_LINES\n#define FIRST_VISIT\n#include \"repeat.h\"\n\
+             #undef MAP_LINES\n#undef FIRST_VISIT\n#include \"repeat.h\"\n",
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(text, "1001 54", "{text}");
+    }
+
+    #[test]
+    fn nested_include_keeps_parent_and_child_line_mappings() {
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            "inner.h",
+            "#line 200 \"inner_virtual.h\"\n__LINE__ __FILE__\n",
+        );
+        write_file(
+            tmp.path(),
+            "outer.h",
+            "#line 100 \"outer_virtual.h\"\n__LINE__ __FILE__\n#include \"inner.h\"\n__LINE__ __FILE__\n",
+        );
+        let (text, diagnostics) = run_source(tmp.path(), "main.c", "#include \"outer.h\"\n");
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(
+            text,
+            "100 \"outer_virtual.h\" 200 \"inner_virtual.h\" 102 \"outer_virtual.h\"",
+            "{text}"
+        );
+    }
+
+    #[test]
     fn acceptance_missing_system_header_emits_e0021() {
         // A non-existent `<...>` header with no matching include path must fail with
         // E0021, and the label must point at the `#include` span.
