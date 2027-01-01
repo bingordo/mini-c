@@ -1273,7 +1273,7 @@ impl Checker {
             ));
         }
         // GCC diagnoses unused automatic bindings even when volatile or
-        // atomic stores are observable; only linked aliases are exempt.
+        // atomic stores are observable; only linked aliases are exempt here.
         let warning_exempt = linkage != Linkage::None;
         self.locals.last_mut().expect("local scope").insert(name.to_owned(), Symbol {
                 recovery_invalid: false,
@@ -1514,7 +1514,9 @@ impl Checker {
                 Ok(CheckedItem::Tag)
             }
             ExternalItem::Typedef(decl) => {
-                if decl.symbol_attributes != SymbolAttributes::default() { return Err(type_error(decl.span, "symbol attribute requires a non-typedef declaration")); }
+                let mut unsupported = decl.symbol_attributes;
+                unsupported.unused = false;
+                if unsupported != SymbolAttributes::default() { return Err(type_error(decl.span, "symbol attribute requires a non-typedef declaration")); }
                 if decl.implicit_int {
                     self.warn_implicit_int(decl.name_span.unwrap_or(decl.span), &decl.name, false);
                 }
@@ -2333,7 +2335,7 @@ impl Checker {
                     }
                 }
                 params.push(CheckedDecl {
-                    symbol_attributes: SymbolAttributes::default(),
+                    symbol_attributes: param.symbol_attributes,
                     storage: param.storage, runtime_bounds, is_inline: false, name: param.name.clone(), ty,
                     linkage: Linkage::None, asm_label: None, initializer: None, span: param.span,
                 });
@@ -2474,7 +2476,8 @@ impl Checker {
         for param in &func.params {
             if !param.name.is_empty() {
                 self.register_warning_binding(&param.name,
-                    param.name_span.unwrap_or(param.span), true, false);
+                    param.name_span.unwrap_or(param.span), true,
+                    param.symbol_attributes.unused);
             }
         }
         // Only the first violation is needed; a later extern or non-inline
@@ -2670,14 +2673,18 @@ impl Checker {
             format!(".Lmini_c_inferred_{id}")
         } else { decl.name.clone() };
         self.define_local(&decl.name, ty.clone(), SymbolKind::Object, Linkage::None,
-            decl.storage == StorageClass::Register, decl.name_span.unwrap_or(decl.span))?;
+            decl.storage == StorageClass::Register,
+            decl.name_span.unwrap_or(decl.span))?;
+        if decl.symbol_attributes.unused {
+            self.exempt_warning_binding(&decl.name);
+        }
         if backing != decl.name {
             self.locals.last_mut().expect("local scope").get_mut(&decl.name)
                 .expect("defined local").local_name = Some(backing.clone());
         }
         if ty.is_variably_modified() { self.vm_scopes.enter_declaration(); }
         Ok(CheckedStmt::Decl(CheckedDecl {
-            symbol_attributes: Default::default(), storage: decl.storage,
+            symbol_attributes: decl.symbol_attributes, storage: decl.storage,
             runtime_bounds: Box::default(), is_inline: false,
             name: backing, ty, linkage: Linkage::None, asm_label: None,
             initializer: Some(value), span: decl.span,
@@ -2767,7 +2774,7 @@ impl Checker {
                     existing.ty = binding_ty.clone();
                     existing.linkage = linkage;
                     return Ok(CheckedStmt::Decl(CheckedDecl {
-                        symbol_attributes: SymbolAttributes::default(),
+                        symbol_attributes: decl.symbol_attributes,
                         storage: decl.storage, runtime_bounds, is_inline: false, name: decl.name.clone(),
                         ty: binding_ty, linkage, asm_label: None,
                         initializer: None, span: decl.span,
@@ -2778,6 +2785,9 @@ impl Checker {
         self.define_local(&decl.name, binding_ty.clone(), SymbolKind::Object, linkage,
             decl.storage == StorageClass::Register,
             decl.name_span.unwrap_or(decl.span))?;
+        if decl.symbol_attributes.unused {
+            self.exempt_warning_binding(&decl.name);
+        }
         // Static storage duration is independent of C linkage. Assign
         // a private backing identity before checking the initializer
         // so a declaration can refer to its own address.
@@ -2796,7 +2806,7 @@ impl Checker {
             .transpose()?;
         if ty.is_variably_modified() { self.vm_scopes.enter_declaration(); }
         Ok(CheckedStmt::Decl(CheckedDecl {
-            symbol_attributes: Default::default(),
+            symbol_attributes: decl.symbol_attributes,
             storage: decl.storage, runtime_bounds, is_inline: false, name: decl.name.clone(), ty: binding_ty,
             linkage, asm_label: backing,
             initializer, span: decl.span,

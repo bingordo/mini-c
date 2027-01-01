@@ -1,7 +1,7 @@
 //! Whitelisted, semantically conservative GNU declarator annotations.
 //! Unsupported ABI-affecting attributes must never be silently skipped.
 use mini_c_syntax::{
-    ast::Type,
+    ast::{Stmt, Type},
     diag::DiagnosticCode,
     parser::{GnuExtensions, Parser},
     stream::{ExternalItem, ItemSource},
@@ -382,4 +382,67 @@ fn noclone_and_artificial_follow_the_advisory_attribute_rules() {
     ] {
         assert!(Parser::new(source).next_item().is_err(), "{source}");
     }
+}
+
+#[test]
+fn unused_attribute_is_preserved_on_objects_and_parameters() {
+    for source in [
+        "static int x __attribute__((unused));",
+        "static int __attribute__((unused)) x;",
+        "__attribute__((unused)) static int x;",
+        "int x __attribute__((__unused__));",
+        "int f(void) __attribute__((unused));",
+    ] {
+        let Some(ExternalItem::Declaration(decl)) = Parser::new(source).next_item().unwrap() else {
+            panic!("declaration expected for {source}");
+        };
+        assert!(decl.symbol_attributes.unused, "{source}");
+    }
+    let Some(ExternalItem::Typedef(typedef_decl)) =
+        Parser::new("typedef int T __attribute__((unused));").next_item().unwrap()
+    else {
+        panic!("typedef expected");
+    };
+    assert!(typedef_decl.symbol_attributes.unused);
+    let source = r#"
+        int f(int p __attribute__((unused)),
+              int __attribute__((unused)) q,
+              __attribute__((unused)) int r) {
+            int a __attribute__((unused));
+            int __attribute__((unused)) b;
+            __attribute__((unused)) int c;
+            int d __attribute__((unused)), plain;
+            return p + q + r + a + b + c + d + plain;
+        }
+    "#;
+    let Some(ExternalItem::Function(function)) = Parser::new(source).next_item().unwrap() else {
+        panic!("function expected");
+    };
+    assert_eq!(function.params.len(), 3);
+    assert!(function.params.iter().all(|param| param.symbol_attributes.unused));
+    let Stmt::Block(stmts) = function.body else { panic!("block expected") };
+    let declaration_attributes = |index: usize| {
+        let Stmt::Decl(decl) = &stmts[index] else { panic!("declaration expected at {index}") };
+        decl.symbol_attributes.unused
+    };
+    for index in 0..3 {
+        assert!(declaration_attributes(index), "local ignored attribute at {index}");
+    }
+    assert!(declaration_attributes(3), "attributed declarator in comma group");
+    assert!(!declaration_attributes(4), "plain declarator in comma group");
+
+    for source in [
+        "int f(void) { int y __attribute__((pure)); return 1; }",
+        "int f(void) { int __attribute__((pure)) y; return 1; }",
+        "int f(int p __attribute__((pure))) { return p; }",
+        "int f(void) { int y __attribute__((noreturn)); return 1; }",
+        "int f(void) { int y __attribute__((weak)); return 1; }",
+        "int f(void) { int y __attribute__((unused(1))); return 1; }",
+        "int f(void) { int y __attribute__((unknown_extension)); return 1; }",
+    ] {
+        assert!(Parser::new(source).next_item().is_err(), "invalid local attribute: {source}");
+    }
+    assert!(Parser::new("int f(void) { int y __attribute__((unused)); return 1; }")
+        .with_gnu_extensions(GnuExtensions::Disabled)
+        .next_item().is_err(), "strict mode must reject GNU attribute");
 }
