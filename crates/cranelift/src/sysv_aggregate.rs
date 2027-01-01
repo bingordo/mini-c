@@ -6,7 +6,7 @@
 use mini_c_sema::{CType, Target};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EightbyteClass { Integer, Sse }
+pub enum EightbyteClass { NoClass, Integer, Sse }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AggregateAbi {
@@ -25,7 +25,7 @@ pub fn classify_aggregate(ty: &CType) -> Result<AggregateAbi, String> {
     let mut slots = vec![None; size.div_ceil(8) as usize];
     if visit(ty, 0, &mut slots)? { return Ok(AggregateAbi::Memory); }
     Ok(AggregateAbi::Registers(slots.into_iter()
-        .map(|slot| slot.unwrap_or(EightbyteClass::Integer)).collect()))
+        .map(|slot| slot.unwrap_or(EightbyteClass::NoClass)).collect()))
 }
 
 // Returns true if any field forces the complete aggregate to MEMORY.
@@ -80,7 +80,7 @@ fn visit(ty: &CType, offset: u64, slots: &mut [Option<EightbyteClass>]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mini_c_sema::types::{layout_struct, layout_union};
+    use mini_c_sema::types::{layout_struct, layout_struct_with_alignment, layout_union};
 
     #[test]
     fn integer_register_classes() {
@@ -135,5 +135,52 @@ mod tests {
             ("c".into(), CType::Pointer(Box::new(CType::int()))),
         ], t).unwrap();
         assert_eq!(classify_aggregate(&large).unwrap(), AggregateAbi::Memory);
+    }
+
+    #[test]
+    fn tail_padding_eightbytes_remain_no_class() {
+        let t = Target::default();
+        let aligned_one = layout_struct_with_alignment(None, vec![
+            ("x".into(), CType::Pointer(Box::new(CType::int())), None, 16),
+        ], t).unwrap();
+        assert_eq!(aligned_one.align_bytes(t), Some(16));
+        assert_eq!(aligned_one.size_bytes(t), Some(16));
+        assert_eq!(classify_aggregate(&aligned_one).unwrap(),
+            AggregateAbi::Registers(vec![EightbyteClass::Integer, EightbyteClass::NoClass]));
+
+        let aligned_int = layout_struct_with_alignment(None, vec![
+            ("x".into(), CType::int(), None, 16),
+        ], t).unwrap();
+        assert_eq!(aligned_int.size_bytes(t), Some(16));
+        assert_eq!(classify_aggregate(&aligned_int).unwrap(),
+            AggregateAbi::Registers(vec![EightbyteClass::Integer, EightbyteClass::NoClass]));
+
+        let aligned_two = layout_struct_with_alignment(None, vec![
+            ("x".into(), CType::Pointer(Box::new(CType::int())), None, 16),
+            ("y".into(), CType::Pointer(Box::new(CType::int())), None, 1),
+        ], t).unwrap();
+        assert_eq!(aligned_two.size_bytes(t), Some(16));
+        assert_eq!(classify_aggregate(&aligned_two).unwrap(),
+            AggregateAbi::Registers(vec![EightbyteClass::Integer, EightbyteClass::Integer]));
+    }
+
+    #[test]
+    fn occupied_classes_keep_original_eightbyte_offsets() {
+        use mini_c_sema::types::StructMember;
+        let member = StructMember {
+            name: "x".into(),
+            ty: CType::Pointer(Box::new(CType::int())),
+            offset: 8,
+            bit_field: None,
+        };
+        let hole = CType::Struct {
+            identity: 0,
+            tag: None,
+            members: std::sync::Arc::from(vec![member]),
+            size: 16,
+            align: 16,
+        };
+        assert_eq!(classify_aggregate(&hole).unwrap(),
+            AggregateAbi::Registers(vec![EightbyteClass::NoClass, EightbyteClass::Integer]));
     }
 }
