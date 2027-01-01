@@ -665,7 +665,7 @@ impl Compiler {
                 return Ok(id);
             }
         }
-        let composite = if let Some(known) = self.functions.get_mut(name) {
+        let (composite, link_name) = if let Some(known) = self.functions.get_mut(name) {
             if asm_label.is_some_and(|label| label != known.link_name) {
                 return Err(format!("conflicting assembler linkage name for '{name}'"));
             }
@@ -678,9 +678,11 @@ impl Compiler {
             if !definition {
                 return Ok(known.id);
             }
-            composite
+            // Upgrade the already-referenced import under its retained ELF
+            // link label instead of exporting the C source identifier.
+            (composite, known.link_name.clone())
         } else {
-            ty.clone()
+            (ty.clone(), asm_label.unwrap_or(name).to_owned())
         };
         let linkage = match (linkage, definition) {
             (Linkage::Internal, _) => ClLinkage::Local,
@@ -688,11 +690,10 @@ impl Compiler {
             (_, false) => ClLinkage::Import,
         };
         let sig = signature(&self.module, &composite)?;
-        let link_name = asm_label.unwrap_or(name);
-        let id = self.module.declare_function(link_name, linkage, &sig)
+        let id = self.module.declare_function(&link_name, linkage, &sig)
             .map_err(|e| format!("declaring '{name}' as '{link_name}': {e}"))?;
         self.functions.insert(name.to_owned(), KnownFunction {
-            id, ty: composite, link_name: link_name.to_owned(), defined: definition,
+            id, ty: composite, link_name, defined: definition,
         });
         Ok(id)
     }
