@@ -364,6 +364,37 @@
         std::fs::remove_file(&path).unwrap();
         assert!(result.is_ok(), "{result:?}");
     }
+
+    #[test]
+    fn cli_accepts_enum_tag_and_atomic_casts_like_typedefs() {
+        let path = std::env::temp_dir().join(format!(
+            "mini-c-enum-casts-{}.c", std::process::id(),
+        ));
+        std::fs::write(&path, concat!(
+            "enum E { A = 0, B = 1 }; typedef enum E E;\n",
+            "enum E via_tag(int i) { return (enum E)i; }\n",
+            "enum E via_alias(int i) { return (E)i; }\n",
+            "typedef _Atomic int AI;\n",
+            "int atomic_tag(int i) { return (_Atomic(int))i; }\n",
+            "int atomic_alias(int i) { return (AI)i; }\n"
+        )).unwrap();
+        let result = check(path.to_str().unwrap(), None);
+        std::fs::remove_file(&path).unwrap();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn cli_rejects_missing_enum_cast_with_type_name_diagnostic() {
+        let path = std::env::temp_dir().join(format!(
+            "mini-c-enum-cast-invalid-{}.c", std::process::id(),
+        ));
+        std::fs::write(&path,
+            "int f(int i) { return (enum Missing)i; }\n").unwrap();
+        let error = check(path.to_str().unwrap(), None).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(error.contains("unknown aggregate tag"), "{error}");
+        assert!(!error.contains("unsupported cast type-name"), "{error}");
+    }
     #[test]
     fn cli_uses_exact_declaration_name_columns() {
         let path = std::env::temp_dir().join(format!(
