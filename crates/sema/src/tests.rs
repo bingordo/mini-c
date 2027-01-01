@@ -988,6 +988,29 @@ fn c99_function_scope_goto_labels_and_constraints() {
 }
 
 #[test]
+fn c_keywords_are_rejected_as_object_member_and_primary_identifiers() {
+    for source in [
+        "int goto;",
+        "int f(void) { return goto; }",
+        "struct S { int goto; };",
+        "int sizeof;",
+        "struct S { int sizeof; };",
+        "struct S { int x; }; int f(void) { struct S s = {0}; return s.goto; }",
+        "int f(void) { goto goto; }",
+    ] {
+        assert!(check(source).is_err(), "keyword identifier accepted: {source}");
+    }
+    let items = check(concat!(
+        "typedef int T;",
+        "int value;",
+        "struct Entry { int member; };",
+        "int f(int x) { if (x) goto done; return value + sizeof(struct Entry); done: return 0; }",
+        "int g(void) { goto T; { T: return 1; } }"
+    )).expect("ordinary identifiers and labels");
+    assert_eq!(items.len(), 5);
+}
+
+#[test]
 fn return_and_control_flow_legality() {
     check("void run(void) { int x = 2; while (x) { x = x - 1; if (x) continue; break; } return; }").unwrap();
     reject("void f(void) { return 3; }", "void function cannot return a value");

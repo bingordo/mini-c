@@ -1159,6 +1159,48 @@ _Static_assert(sizeof(struct C) == 9 && _Alignof(struct C) == 1, "line comment p
 }
 
 #[test]
+fn keyword_identifiers_reject_while_labels_and_normal_names_check() {
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-keyword-identifiers-{}.c", std::process::id()));
+    let valid = r#"
+typedef int T;
+int value;
+struct Entry { int member; };
+int f(int x) {
+    if (x) goto done;
+    return value + sizeof(struct Entry);
+done:
+    return 0;
+}
+int g(void) { goto T; { T: return 1; } }
+"#;
+    std::fs::write(&path, valid).unwrap();
+    let p = path.to_str().unwrap();
+    assert!(check(p, None).is_ok(), "none: {:?}", check(p, None));
+    assert!(check_with_mode(p, None, &WarningPolicy::default(), GnuExtensions::Disabled).is_ok(),
+        "strict labels, goto and typedef namespace");
+
+    for source in [
+        "int goto;\n",
+        "int f(void) { return goto; }\n",
+        "struct S { int goto; };\n",
+        "int sizeof;\n",
+        "struct S { int sizeof; };\n",
+        "struct S { int x; }; int f(void) { struct S s = {0}; return s.goto; }\n",
+    ] {
+        std::fs::write(&path, source).unwrap();
+        assert!(check(p, None).is_err(), "accepted keyword identifier: {source}");
+    }
+
+    let contextual = "int asm;\nint typeof;\nint f(void) { return asm + typeof; }\n";
+    std::fs::write(&path, contextual).unwrap();
+    assert!(check_with_mode(p, None, &WarningPolicy::default(), GnuExtensions::Disabled).is_ok(),
+        "strict C11 treats asm and typeof as identifiers");
+    assert!(check(p, None).is_err(), "GNU mode reserves asm and typeof");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn static_assert_checks_block_and_file_scope_conditions() {
     let path = std::env::temp_dir().join(format!("mini-c-static-assert-{}.c", std::process::id()));
     let p = path.to_str().unwrap();

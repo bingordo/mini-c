@@ -247,8 +247,41 @@ impl<'a> Parser<'a> {
             "void" | "_Bool" | "char" | "short" | "int" | "long" | "_Float128"
             | "float" | "double" | "signed" | "unsigned" | "const" | "volatile"
             | "restrict" | "__restrict" | "__restrict__" | "_Atomic" | "struct"
-            | "union" | "enum" | "typeof" | "__typeof" | "__typeof__"
-            | "__builtin_va_list")
+            | "union" | "enum" | "__typeof" | "__typeof__" | "__builtin_va_list")
+            || (token.text.as_ref() == "typeof"
+                && (self.gnu_extensions == GnuExtensions::Enabled || self.extension_scope))
+    }
+
+    /// Whether `word` is reserved as a keyword in the active C dialect.
+    /// The lexer leaves keyword spellings as identifier tokens, so every
+    /// identifier grammar position must consult this single classifier.
+    fn is_keyword(&self, word: &str) -> bool {
+        matches!(word,
+            "auto" | "break" | "case" | "char" | "const" | "continue" | "default"
+            | "do" | "double" | "else" | "enum" | "extern" | "float" | "for"
+            | "goto" | "if" | "inline" | "int" | "long" | "register" | "restrict"
+            | "return" | "short" | "signed" | "sizeof" | "static" | "struct"
+            | "switch" | "typedef" | "union" | "unsigned" | "void" | "volatile"
+            | "while" | "_Alignas" | "_Alignof" | "_Atomic" | "_Bool" | "_Complex"
+            | "_Generic" | "_Imaginary" | "_Noreturn" | "_Static_assert"
+            | "_Thread_local" | "_Float128"
+            | "__alignof" | "__alignof__" | "__asm" | "__asm__"
+            | "__attribute" | "__attribute__" | "__auto_type" | "__bf16"
+            | "__builtin_va_list" | "__complex__" | "__const" | "__const__"
+            | "__extension__" | "__float128" | "__imag" | "__imag__"
+            | "__inline" | "__inline__" | "__int128" | "__int128_t"
+            | "__label__" | "__real" | "__real__" | "__restrict"
+            | "__restrict__" | "__signed" | "__signed__" | "__thread"
+            | "__typeof" | "__typeof__" | "__uint128_t" | "__volatile"
+            | "__volatile__")
+            || (self.gnu_extensions == GnuExtensions::Enabled
+                && matches!(word, "asm" | "typeof"))
+    }
+
+    /// Accept ordinary and typedef-name identifiers while rejecting keywords.
+    fn is_identifier(&self, token: &ParserToken<'_>) -> bool {
+        matches!(token.kind, TokenKind::Identifier | TokenKind::TypedefName)
+            && !self.is_keyword(token.text.as_ref())
     }
 
     /// A declaration may also begin with a storage class or GNU auto type.
@@ -280,13 +313,7 @@ impl<'a> Parser<'a> {
         if token.kind != TokenKind::Identifier || self.is_type_start(&token) {
             return Ok(None);
         }
-        if matches!(token.text.as_ref(),
-            "typedef" | "static" | "extern" | "register" | "auto"
-            | "inline" | "__inline" | "__inline__" | "_Noreturn"
-            | "__thread" | "_Thread_local"
-            | "__attribute__" | "__attribute" | "__extension__"
-            | "__auto_type" | "asm" | "__asm" | "__asm__")
-        {
+        if self.is_keyword(token.text.as_ref()) {
             return Ok(None);
         }
         Ok(Some(token.span))
@@ -310,14 +337,18 @@ impl<'a> Parser<'a> {
     }
 
     /// Peek past the cached token without consuming it or changing typedef scopes.
-    /// C labels use their own namespace even when spelled as typedef names.
-    fn followed_by_colon(&mut self) -> Result<bool, Diagnostic> {
+    fn followed_by(&mut self, spelling: &str) -> Result<bool, Diagnostic> {
         self.peek()?;
         if self.second_lookahead.is_none() {
             self.second_lookahead = Some(self.scanner.next_parser_token(Some(&self.scopes))?);
         }
         Ok(self.second_lookahead.as_ref().and_then(Option::as_ref)
-            .is_some_and(|token| token.text.as_ref() == ":"))
+            .is_some_and(|token| token.text.as_ref() == spelling))
+    }
+
+    /// C labels use their own namespace even when spelled as typedef names.
+    fn followed_by_colon(&mut self) -> Result<bool, Diagnostic> {
+        self.followed_by(":")
     }
 
     // A missing token belongs at the actual end of input, not byte zero.
@@ -887,7 +918,7 @@ impl<'a> Parser<'a> {
                         t.span, DiagnosticCode::SyntaxIntegerOverflow, reason))?;
                 self.located(expr, t.span)
             }
-            Some(t) if matches!(t.kind, TokenKind::Identifier | TokenKind::TypedefName) => {
+            Some(t) if self.is_identifier(&t) => {
                 if t.text.as_ref() == "__builtin_va_arg" &&
                     self.peek()?.is_some_and(|next| next.text.as_ref() == "(")
                 {
@@ -954,7 +985,7 @@ impl<'a> Parser<'a> {
                     let arrow = self.take()?.expect("peeked operator").text.as_ref() == "->";
                     let token = self.take()?.ok_or_else(||
                         Diagnostic::new(self.eof_span(), "expected structure member name"))?;
-                    if !matches!(token.kind, TokenKind::Identifier | TokenKind::TypedefName) {
+                    if !self.is_identifier(&token) {
                         return Err(Diagnostic::new(token.span, "expected structure member name"));
                     }
                     let start = expr.location().map_or(token.span.lo, |span| span.lo);
@@ -1469,13 +1500,7 @@ impl<'a> Parser<'a> {
                 self.expect(")")?;
                 inner
             }
-        } else if let Some(token) = self.peek()?.filter(|token| {
-            matches!(token.kind, TokenKind::Identifier | TokenKind::TypedefName)
-                && !matches!(token.text.as_ref(), "int" | "_Bool" | "char" | "short" | "long" | "_Float128" | "typeof" | "__typeof" | "__typeof__" | "float" | "double" | "void"
-                    | "unsigned" | "signed" | "const" | "volatile" | "restrict" | "__restrict" | "__restrict__"
-                    | "typedef" | "static" | "extern" | "register" | "_Noreturn"
-                    | "struct" | "union" | "enum" | "if" | "else" | "while" | "do" | "for" | "switch" | "case" | "default" | "return" | "break" | "continue")
-        }) {
+        } else if let Some(token) = self.peek()?.filter(|token| self.is_identifier(token)) {
             self.take()?;
             Declarator::Name(token.text.to_string(), self.expression_spans.then_some(token.span))
         } else if allow_abstract {
@@ -1503,10 +1528,7 @@ impl<'a> Parser<'a> {
                 self.take()?;
                 let identifiers = allow_old_style && matches!(&direct, Declarator::Name(..))
                     && self.peek()?.is_some_and(|t| t.kind == TokenKind::Identifier
-                        && !matches!(t.text.as_ref(), "void" | "_Bool" | "char" | "short" | "int" | "long"
-                            | "signed" | "unsigned" | "float" | "double" | "_Float128" | "typeof" | "__typeof" | "__typeof__"
-                            | "const" | "volatile" | "restrict" | "__restrict" | "__restrict__"
-                            | "_Atomic" | "struct" | "union" | "enum" | "register" | "__builtin_va_list"));
+                        && !self.is_keyword(t.text.as_ref()));
                 let unprototyped = identifiers || self.peek()?.is_some_and(|t| t.text.as_ref() == ")");
                 let (params, variadic) = if identifiers {
                     (self.parse_identifier_parameters()?, false)
@@ -1580,13 +1602,7 @@ impl<'a> Parser<'a> {
         let mut params: Vec<Decl> = Vec::new();
         loop {
             let token = self.take()?.ok_or_else(|| Diagnostic::new(self.eof_span(), "expected parameter identifier"))?;
-            if token.kind != TokenKind::Identifier || matches!(token.text.as_ref(),
-                "auto" | "break" | "case" | "char" | "const" | "continue" | "default" | "do"
-                | "double" | "else" | "enum" | "extern" | "float" | "for" | "goto" | "if"
-                | "inline" | "int" | "long" | "register" | "restrict" | "return" | "short"
-                | "signed" | "sizeof" | "static" | "struct" | "switch" | "typedef" | "union"
-                | "unsigned" | "void" | "volatile" | "while" | "_Bool" | "_Complex" | "_Imaginary"
-                | "_Atomic" | "_Float128" | "typeof" | "__typeof" | "__typeof__" | "__builtin_va_list" | "__restrict" | "__restrict__") {
+            if token.kind != TokenKind::Identifier || self.is_keyword(token.text.as_ref()) {
                 return Err(Diagnostic::new(token.span, "expected old-style parameter identifier"));
             }
             let name = token.text.to_string();
@@ -1689,7 +1705,7 @@ impl<'a> Parser<'a> {
                         self.take()?;
                         let field = self.take()?.ok_or_else(||
                             Diagnostic::new(self.eof_span(), "expected field designator name"))?;
-                        if !matches!(field.kind, TokenKind::Identifier | TokenKind::TypedefName) {
+                        if !self.is_identifier(&field) {
                             return Err(Diagnostic::new(field.span, "expected field designator name"));
                         }
                         path.push(Designator::Field(field.text.to_string()));
@@ -2066,13 +2082,20 @@ impl<'a> Parser<'a> {
         let token = self.peek()?.ok_or_else(|| Diagnostic::new(self.eof_span(), "expected statement"))?;
         match token.text.as_ref() {
             "{" => Ok(self.parse_block()?.0),
-            "asm" | "__asm" | "__asm__" => { self.require_gnu(token.span,"asm")?; self.parse_basic_asm_stmt() },
+            "asm" | "__asm" | "__asm__"
+                if token.text.as_ref() != "asm"
+                    || self.is_keyword("asm")
+                    || self.extension_scope
+                    || self.followed_by("(")? => {
+                self.require_gnu(token.span,"asm")?;
+                self.parse_basic_asm_stmt()
+            },
             ";" => { self.take()?; Ok(Stmt::Expr(None)) },
             "goto" => {
                 self.take()?;
                 let target = self.take()?.ok_or_else(||
                     Diagnostic::new(self.eof_span(), "goto requires a label identifier"))?;
-                if !matches!(target.kind, TokenKind::Identifier | TokenKind::TypedefName) {
+                if !self.is_identifier(&target) {
                     return Err(Diagnostic::new(target.span, "goto requires a label identifier"));
                 }
                 self.expect(";")?;
@@ -2128,12 +2151,14 @@ impl<'a> Parser<'a> {
             "continue" => { self.take()?; self.expect(";")?; Ok(Stmt::Continue) }
             "_Static_assert" => self.parse_static_assert().map(Stmt::StaticAssert),
             "typedef" => { self.take()?; self.parse_declaration_statement(true) },
-            "static" | "extern" | "register" | "__auto_type" | "typeof" | "__typeof" | "__typeof__" => self.parse_declaration_statement(false),
+            "static" | "extern" | "register" | "__auto_type" | "typeof" | "__typeof" | "__typeof__"
+                if token.text.as_ref() != "typeof"
+                    || self.is_keyword("typeof")
+                    || self.extension_scope => self.parse_declaration_statement(false),
             "struct" | "union" | "enum" => self.parse_single_tag_or_decl(),
             "int" | "_Bool" | "char" | "short" | "long" | "_Float128" | "float" | "double" | "void" | "unsigned" | "signed"
                 | "const" | "volatile" | "restrict" | "__restrict" | "__restrict__" => self.parse_declaration_statement(false),
-            _ if matches!(token.kind, TokenKind::Identifier | TokenKind::TypedefName)
-                && self.followed_by_colon()? => {
+            _ if self.is_identifier(&token) && self.followed_by_colon()? => {
                 let name = self.take()?.expect("peeked label");
                 self.expect(":")?;
                 // ISO C99 permits labels on statements, not declarations.
@@ -2207,7 +2232,10 @@ impl<'a> Parser<'a> {
                     }
                     "struct" | "union" | "enum" => self.parse_single_tag_or_decl()?,
                     "static" | "extern" | "register" | "__auto_type" | "typeof" | "__typeof" | "__typeof__" | "int" | "_Bool" | "char" | "long"
-                        | "void" | "unsigned" | "signed" | "const" | "volatile" | "restrict" | "__restrict" | "__restrict__" =>
+                        | "void" | "unsigned" | "signed" | "const" | "volatile" | "restrict" | "__restrict" | "__restrict__"
+                        if token.text.as_ref() != "typeof"
+                            || self.is_keyword("typeof")
+                            || self.extension_scope =>
                         Stmt::Decl(self.parse_decl(false)?),
                     _ if token.kind == TokenKind::TypedefName =>
                         Stmt::Decl(self.parse_decl(false)?),
@@ -2398,7 +2426,9 @@ impl<'a> Parser<'a> {
             first.span, "type qualifier requires a type specifier"
         ))?;
         let ty = match token.text.as_ref() {
-            "typeof" | "__typeof" | "__typeof__" => {
+            "typeof" | "__typeof" | "__typeof__"
+                if token.text.as_ref() != "typeof"
+                    || token.kind != TokenKind::TypedefName => {
                 self.take()?;
                 self.require_gnu(token.span,"typeof")?;
                 self.expect("(")?;
@@ -2440,8 +2470,7 @@ impl<'a> Parser<'a> {
             }
             "enum" => {
                 self.take()?;
-                let tag = self.peek()?.filter(|t| matches!(t.kind,
-                    TokenKind::Identifier | TokenKind::TypedefName))
+                let tag = self.peek()?.filter(|t| self.is_identifier(t))
                     .map(|t| t.text.to_string());
                 if tag.is_some() { self.take()?; }
                 if !self.peek()?.is_some_and(|t| t.text.as_ref() == "{") {
@@ -2464,7 +2493,7 @@ impl<'a> Parser<'a> {
                 loop {
                     let name = self.take()?.ok_or_else(||
                         Diagnostic::new(self.eof_span(), "unterminated enum definition"))?;
-                    if !matches!(name.kind, TokenKind::Identifier | TokenKind::TypedefName) {
+                    if !self.is_identifier(&name) {
                         return Err(Diagnostic::new(name.span, "expected enumerator name"));
                     }
                     let value = if self.peek()?.is_some_and(|t| t.text.as_ref() == "=") {
@@ -2487,8 +2516,7 @@ impl<'a> Parser<'a> {
                     matches!(t.text.as_ref(), "__attribute__" | "__attribute")) {
                     self.parse_gnu_attributes(None, None, Some(&mut alignments), None, false)?;
                 }
-                let tag = self.peek()?.filter(|t| matches!(t.kind,
-                    TokenKind::Identifier | TokenKind::TypedefName))
+                let tag = self.peek()?.filter(|t| self.is_identifier(t))
                     .map(|t| t.text.to_string());
                 if tag.is_some() { self.take()?; }
                 if !self.peek()?.is_some_and(|t| t.text.as_ref() == "{") {
