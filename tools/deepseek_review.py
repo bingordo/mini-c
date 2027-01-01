@@ -6,6 +6,7 @@ import os
 import re
 import urllib.error
 import urllib.request
+import urllib.parse
 import time
 import signal
 import hashlib
@@ -226,19 +227,111 @@ if (
 ):
     raise SystemExit("Unexpected review trigger identity")
 # Resolve only GitHub-owned run metadata, never artifacts or candidate code.
-associated = run.get("pull_requests", [])
-if len(associated) != 1:
-    raise SystemExit("Review trigger must identify exactly one PR")
-number = associated[0]["number"]
-if type(number) is not int or number < 1:
-    raise SystemExit("Invalid trigger PR number")
-pr = json.loads(request(
-    "GitHub: resolve trigger PR",
-    f"https://api.github.com/repos/{repo}/pulls/{number}",
-    gh_token,
-))
-if pr["head"]["sha"] != run["head_sha"]:
-    raise SystemExit("Review trigger head is obsolete")
+def resolve_trigger_pr(run, repo, target_branch, lookup):
+    associated = run.get("pull_requests", [])
+    if not isinstance(associated, list) or len(associated) > 1:
+        raise SystemExit("Review trigger has ambiguous PR association")
+    if not associated:
+        # GitHub can omit pull_requests even for same-repository triggers.
+        # Use its independently filtered PR API, then re-fetch and verify
+        # the exact live head. Never infer a PR from candidate artifacts.
+        branch = run.get("head_branch")
+        if not isinstance(branch, str) or not branch:
+            raise SystemExit("Review trigger has no head branch")
+        query = urllib.parse.urlencode({
+            "state": "open",
+            "head": repo.split("/", 1)[0] + ":" + branch,
+            "base": target_branch,
+            "per_page": 100,
+        })
+        associated = lookup("/pulls?" + query)
+        if not isinstance(associated, list) or len(associated) != 1:
+            raise SystemExit("Review trigger must identify exactly one open PR")
+    number = associated[0]["number"]
+    if type(number) is not int or number < 1:
+        raise SystemExit("Invalid trigger PR number")
+    pr = lookup(f"/pulls/{number}")
+    if pr["number"] != number or pr["head"]["sha"] != run["head_sha"]:
+        raise SystemExit("Review trigger head is obsolete")
+    if (
+        pr["state"] != "open"
+        or pr["draft"]
+        or (pr["head"].get("repo") or {}).get("full_name") != repo
+        or (pr["base"].get("repo") or {}).get("full_name") != repo
+        or pr["base"]["ref"] != target_branch
+        or pr["head"]["ref"] != run.get("head_branch")
+    ):
+        raise SystemExit("Unexpected trigger PR identity")
+    return pr
+
+
+def test_trigger_resolution():
+    repository = "owner/repo"
+    sha = "a" * 40
+    branch = "feature/a+b"
+    run = {"head_sha": sha, "head_branch": branch}
+    live = {
+        "number": 7, "state": "open", "draft": False,
+        "head": {"sha": sha, "ref": branch, "repo": {"full_name": repository}},
+        "base": {"ref": "main", "repo": {"full_name": repository}},
+    }
+    paths = []
+
+    def lookup(path, candidates=None, pr=live):
+        paths.append(path)
+        if path.startswith("/pulls?"):
+            assert urllib.parse.parse_qs(path.split("?", 1)[1]) == {
+                "state": ["open"], "head": ["owner:" + branch],
+                "base": ["main"], "per_page": ["100"],
+            }
+            return [{"number": 7}] if candidates is None else candidates
+        assert path == "/pulls/7"
+        return pr
+
+    assert resolve_trigger_pr(run, repository, "main", lookup) == live
+    assert len(paths) == 2
+    paths.clear()
+    assert resolve_trigger_pr(
+        {**run, "pull_requests": [{"number": 7}]}, repository, "main", lookup
+    ) == live
+    assert paths == ["/pulls/7"]
+
+    def reject(event, get):
+        try:
+            resolve_trigger_pr(event, repository, "main", get)
+        except SystemExit:
+            return
+        raise AssertionError("Invalid trigger accepted")
+
+    reject({**run, "pull_requests": [{"number": 7}, {"number": 8}]}, lookup)
+    reject({**run, "head_branch": None}, lookup)
+    for candidates in ([], [{"number": 7}, {"number": 8}]):
+        reject(run, lambda path: lookup(path, candidates))
+    for pr in (
+        {**live, "number": 8},
+        {**live, "state": "closed"},
+        {**live, "draft": True},
+        {**live, "head": {**live["head"], "sha": "b" * 40}},
+        {**live, "head": {**live["head"], "ref": "other"}},
+        {**live, "head": {**live["head"], "repo": {"full_name": "fork/repo"}}},
+        {**live, "base": {**live["base"], "ref": "other"}},
+        {**live, "base": {**live["base"], "repo": {"full_name": "fork/repo"}}},
+    ):
+        reject(run, lambda path: lookup(path, pr=pr))
+
+
+test_trigger_resolution()
+target_branch = event["repository"]["default_branch"]
+if target_branch != "main":
+    raise SystemExit("Unexpected default branch")
+pr = resolve_trigger_pr(
+    run, repo, target_branch,
+    lambda path: json.loads(request(
+        "GitHub: resolve trigger PR",
+        f"https://api.github.com/repos/{repo}" + path,
+        gh_token,
+    )),
+)
 repo = os.environ["GITHUB_REPOSITORY"]
 head = pr["head"]["sha"]
 base = pr["base"]["sha"]
