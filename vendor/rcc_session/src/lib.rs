@@ -86,6 +86,9 @@ pub struct Options {
     pub include_paths: Vec<PathBuf>,
     /// `-isystem` and target-default system include paths.
     pub system_include_paths: Vec<PathBuf>,
+    /// Resolve target-default system include roots lazily when include search
+    /// paths are actually consulted. Callers such as `-nostdinc` leave false.
+    pub auto_system_include_paths: bool,
     /// Optional system root used to derive target-default include paths.
     pub sysroot: Option<PathBuf>,
     /// Command-line `-D` macro definitions: `(name, value)`.
@@ -313,6 +316,7 @@ impl Default for Options {
         Self {
             include_paths: Vec::new(),
             system_include_paths: Vec::new(),
+            auto_system_include_paths: false,
             sysroot: None,
             cli_defines: Vec::new(),
             cli_undefines: Vec::new(),

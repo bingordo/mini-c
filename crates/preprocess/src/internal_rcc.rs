@@ -207,11 +207,7 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options
         }
     }
     if !no_stdinc {
-        opts.system_include_paths.extend(
-            rcc_preprocess::include::discover_system_include_paths(
-                &opts.target, opts.sysroot.as_deref(),
-            ),
-        );
+        opts.auto_system_include_paths = true;
     }
     for (name, action) in macro_actions {
         match action {
@@ -722,6 +718,38 @@ int zba;
     }
 
     #[test]
+    fn default_hosted_options_defer_system_include_discovery() {
+        let hosted = options_from_args(&[OsString::from("-E")]).unwrap();
+        assert!(hosted.auto_system_include_paths);
+        assert!(hosted.system_include_paths.is_empty());
+
+        let explicit = options_from_args(&[
+            OsString::from("-E"),
+            OsString::from("-isystem/project/system"),
+            OsString::from("--sysroot=/sdk"),
+        ]).unwrap();
+        assert!(explicit.auto_system_include_paths);
+        assert_eq!(explicit.system_include_paths, vec![PathBuf::from("/project/system")]);
+        assert_eq!(explicit.sysroot, Some(PathBuf::from("/sdk")));
+
+        let nostdinc = options_from_args(&[
+            OsString::from("-E"), OsString::from("-nostdinc"),
+        ]).unwrap();
+        assert!(!nostdinc.auto_system_include_paths);
+        assert!(nostdinc.system_include_paths.is_empty());
+    }
+
+    #[test]
+    fn predefined_dump_does_not_depend_on_implicit_include_discovery() {
+        let hosted = predefined_macro_dump(&[OsString::from("--cpp-target=x86_64")]).unwrap();
+        let no_stdinc = predefined_macro_dump(&[
+            OsString::from("--cpp-target=x86_64"),
+            OsString::from("-nostdinc"),
+        ]).unwrap();
+        assert_eq!(hosted, no_stdinc);
+    }
+
+    #[test]
     fn separated_gcc_cpp_options_match_attached_forms_in_both_adapters() {
         let split = [
             OsString::from("-E"), OsString::from("-nostdinc"),
@@ -806,6 +834,32 @@ int zba;
             OsString::from("header.h")];
         assert!(file(Path::new("/unused/source.c"), &args).unwrap_err()
             .contains("unsupported internal preprocessor option"));
+    }
+
+    #[test]
+    fn explicit_sysroot_headers_resolve_from_lazy_system_roots() {
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-rcc-sysroot-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let include = dir.join("usr").join("include");
+        std::fs::create_dir_all(&include).unwrap();
+        std::fs::write(include.join("sysroot_header.h"), "#define SYSROOT_VALUE 71\n").unwrap();
+        let root = dir.join("root.c");
+        std::fs::write(&root,
+            "#include <sysroot_header.h>\nint value = SYSROOT_VALUE;\n"
+        ).unwrap();
+        let args = [
+            OsString::from("-E"),
+            OsString::from(format!("--sysroot={}", dir.display())),
+        ];
+        let opts = options_from_args(&args).unwrap();
+        assert!(opts.auto_system_include_paths);
+        assert!(opts.system_include_paths.is_empty());
+        let result = file(&root, &args);
+        let _ = std::fs::remove_dir_all(dir);
+        let output = result.unwrap();
+        assert!(output.contains("SYSROOT_VALUE") || output.contains("71"), "{output}");
     }
 
     #[test]

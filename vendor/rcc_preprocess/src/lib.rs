@@ -2253,11 +2253,10 @@ impl<'a> Preprocessor<'a> {
         };
         let gnu_va_args_elision = self.session.opts.gnu_va_args_elision;
         let opts = &self.session.opts;
-        let mut include_paths: Option<Vec<PathBuf>> = None;
         let mut has_include = |name: &str, system: bool, _span: Span| {
-            let include_paths = include_paths
-                .get_or_insert_with(|| include::include_search_paths_for_options(opts));
-            include::resolve_header(name, system, &current_dir, include_paths).is_some()
+            include::resolve_header_for_options(
+                name, system, &current_dir, opts, |path| path.is_file(),
+            ).is_some()
         };
         let raw = Self::eval_conditional_fields(
             &self.session.source_map,
