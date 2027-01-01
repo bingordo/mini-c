@@ -6367,6 +6367,101 @@ fn alignment_type_queries_share_target_layout_and_constant_evaluation() {
 }
 
 #[test]
+fn vla_typedef_and_typename_alignment_queries_are_known_and_unevaluated() {
+    for source in [
+        r#"int f(int n) {
+            typedef int Row[n];
+            _Static_assert(_Alignof(Row) == _Alignof(int), "alignment");
+            int a = _Alignof(int[n++]);
+            return a == 4 && n == 7;
+        }"#,
+        r#"int f(int n) {
+            typedef long LRow[n];
+            typedef char CRow[n];
+            typedef int (*P)[n];
+            typedef int A[n];
+            typedef A B;
+            _Static_assert(_Alignof(LRow) == _Alignof(long), "long");
+            _Static_assert(_Alignof(CRow) == 1, "char");
+            _Static_assert(_Alignof(P) == _Alignof(void *), "pointer");
+            _Static_assert(_Alignof(B) == _Alignof(int), "alias");
+            _Static_assert(_Alignof(int[n]) == _Alignof(int), "raw");
+            return _Alignof(int[n][3]) == 4
+                && _Alignof(int[3][n]) == 4
+                && _Alignof(int (*)[n]) == (int)sizeof(void *)
+                && _Alignof(A[2]) == 4;
+        }"#,
+        r#"int f(int n) {
+            int a = _Alignof(int[n++]);
+            int b = _Alignof(int[++n]);
+            typedef int Row[n];
+            int c = _Alignof(Row);
+            return a == 4 && b == 4 && c == 4 && n == 7;
+        }"#,
+        r#"int side;
+        int bump(void) { side++; return 3; }
+        int f(int n) {
+            return _Alignof(int[bump()]) == 4
+                && _Alignof(int (*)[bump()]) == (int)sizeof(void *)
+                && side == 0;
+        }"#,
+        r#"int n;
+        int a = _Alignof(int[n++]);"#,
+        r#"int f(int n) {
+            return _Alignof(int (*)(int (*)[n])) == (int)sizeof(void *)
+                && _Alignof(int[1/0]) == 4;
+        }"#,
+        r#"struct Aligned { char c; } __attribute__((aligned(8)));
+        int f(int n) {
+            typedef struct Aligned Row[n];
+            _Static_assert(_Alignof(Row) == 8, "over-aligned");
+            return _Alignof(int (*)[n]) == (int)sizeof(void *);
+        }"#,
+    ] {
+        check(source).unwrap_or_else(|error| panic!(
+            "valid VLA alignment query rejected: {error:?}\n{source}"));
+    }
+    let items = check("int f(int n) { return _Alignof(int[n++]); }").unwrap();
+    let CheckedItem::Function(fun) = &items[0] else { panic!("function expected") };
+    let CheckedStmt::Block(stmts) = &fun.body else { panic!("block expected") };
+    let CheckedStmt::Return(Some(expr)) = &stmts[0] else { panic!("return expected") };
+    assert_eq!(const_eval::evaluate(expr, Target::default()), Ok(4),
+        "_Alignof type-name must be a constant literal without evaluating its bound");
+    for (source, message) in [
+        ("int f(void) { return _Alignof(void); }",
+         "alignment requires a complete object type"),
+        ("int f(void) { return _Alignof(int[]); }",
+         "alignment requires a complete object type"),
+        ("typedef int Incomplete[]; int f(void) { return _Alignof(Incomplete); }",
+         "alignment requires a complete object type"),
+        ("struct F; int f(void) { return _Alignof(struct F); }",
+         "alignment requires a complete object type"),
+        ("struct F; int f(void) { return _Alignof(struct F[2]); }",
+         "array element requires a complete object type"),
+        ("int f(int n) { return _Alignof(int[n][]); }",
+         "array element requires a complete object type"),
+        ("int f(int n) { return _Alignof(int[][n]); }",
+         "alignment requires a complete object type"),
+        ("int f(int n) { return _Alignof(int[-1]); }",
+         "negative array bound"),
+        ("int f(int *p) { return _Alignof(int[p]); }",
+         "array bound requires an integer constant expression"),
+        ("int f(int n) { return _Alignof(int[x]); }",
+         "undeclared identifier"),
+        ("int f(int n) { return _Alignof(int (int[n])); }",
+         "alignment requires"),
+        ("int f(int n) { typedef int Row[n]; _Static_assert(sizeof(Row) == 4, \"sizeof\"); return 0; }",
+         "_Static_assert requires an integer constant expression"),
+    ] {
+        reject(source, message);
+    }
+    let strict_zero = "int f(int n) { return _Alignof(int[0]); }";
+    assert!(check_mode(strict_zero, mini_c_syntax::parser::GnuExtensions::Disabled)
+        .unwrap_err().message.contains("zero-length array"));
+    check(strict_zero).expect("GNU zero-length array alignment remains accepted");
+}
+
+#[test]
 fn aggregate_alignment_uses_shared_tag_and_typename_layout() {
     // GNU aggregate alignment is a minimum, independent of attribute position
     // and whether the definition also declares an object or a typedef.

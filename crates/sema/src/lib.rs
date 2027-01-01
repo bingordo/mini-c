@@ -3830,9 +3830,11 @@ impl Checker {
     /// Resolve a type-name and obtain its target alignment for both source
     /// alignment queries and declaration attributes.
     fn alignment_of_type(&mut self, source: &Type, span: Span) -> Result<u64, Diagnostic> {
-        let source = self.resolve_sizeof_type(source, span)?;
+        let source = self.resolve_alignof_type(source, span)?;
         let source = self.try_complete_tag_type(source)?;
-        if !source.is_object() || source.size_bytes(self.target).is_none() {
+        if !source.is_object()
+            || (source.size_bytes(self.target).is_none() && !source.is_variable_array())
+        {
             return Err(type_error(span, "alignment requires a complete object type"));
         }
         source.align_bytes(self.target).ok_or_else(||
@@ -4080,12 +4082,22 @@ impl Checker {
     }
 
     fn resolve_sizeof_type(&mut self, ty: &Type, span: Span) -> Result<CType, Diagnostic> {
+        self.resolve_queried_type(ty, span, false)
+    }
+
+    fn resolve_alignof_type(&mut self, ty: &Type, span: Span) -> Result<CType, Diagnostic> {
+        self.resolve_queried_type(ty, span, true)
+    }
+
+    fn resolve_queried_type(&mut self, ty: &Type, span: Span, allow_vla: bool)
+        -> Result<CType, Diagnostic>
+    {
         Ok(match ty {
             Type::AutoType => return Err(type_error(span,"__auto_type is not a type name")),
             Type::DeclarationGroup { group, ty } => {
                 let cached=self.declaration_groups.borrow().get(group).cloned();
                 if let Some(resolved)=cached { return Ok(resolved); }
-                let resolved=self.resolve_sizeof_type(ty, span)?;
+                let resolved=self.resolve_queried_type(ty, span, allow_vla)?;
                 self.insert_declaration_group(*group, resolved.clone());
                 resolved
             }
@@ -4129,16 +4141,16 @@ impl Checker {
                 symbol.ty.clone()
             }
             Type::Pointer(inner) => CType::Pointer(Box::new(
-                self.resolve_sizeof_type(inner, span)?)),
+                self.resolve_queried_type(inner, span, allow_vla)?)),
             Type::Atomic(inner) => {
-                let base=self.resolve_sizeof_type(inner,span)?;
+                let base=self.resolve_queried_type(inner, span, allow_vla)?;
                 if base.is_const() || base.is_volatile() {
                     return Err(type_error(span, "_Atomic applied to a qualified type"));
                 }
                 self.atomic_object_type(base,span)?
             }
             Type::Qualified(inner, qualifiers) => {
-                let inner = self.resolve_sizeof_type(inner, span)?;
+                let inner = self.resolve_queried_type(inner, span, allow_vla)?;
                 if qualifiers.is_restrict && !matches!(inner.unqualified(), CType::Pointer(pointee)
                     if !matches!(pointee.unqualified(), CType::Function { .. } | CType::VariadicFunction { .. } | CType::UnprototypedFunction { .. })) {
                     return Err(type_error(span, "restrict requires pointer type"));
@@ -4159,13 +4171,13 @@ impl Checker {
             }
             Type::Signed(inner) | Type::Unsigned(inner) => {
                 let unsigned = matches!(ty, Type::Unsigned(_));
-                let CType::Integer { rank, .. } = self.resolve_sizeof_type(inner, span)? else {
+                let CType::Integer { rank, .. } = self.resolve_queried_type(inner, span, allow_vla)? else {
                     return Err(type_error(span, "signed/unsigned requires integer type"));
                 };
                 CType::Integer { rank, unsigned }
             }
             Type::Array(inner, bound) => {
-                let element = self.resolve_sizeof_type(inner, span)?;
+                let element = self.resolve_queried_type(inner, span, allow_vla)?;
                 let element = self.try_complete_tag_type(element)?;
                 if element.has_flexible_array_member() {
                     return Err(type_error(span, "array element cannot contain a flexible array member"));
@@ -4175,21 +4187,29 @@ impl Checker {
                 {
                     return Err(type_error(span, "array element requires a complete object type"));
                 }
-                let count = bound.as_ref().map(|expr| {
-                    let typed = self.check_expr(expr, span)?;
-                    if !typed.ty.is_integer() {
-                        return Err(type_error(span,
-                            "array bound requires an integer constant expression"));
-                    }
-                    let value = const_eval::evaluate(&typed, self.target)
-                        .map_err(|why| type_error(span, format!(
-                            "array bound requires an integer constant expression: {why}")))?;
-                    self.checked_constant_array_bound(value, expr, span)
-                }).transpose()?;
-                if let Some(count) = count {
-                    self.checked_array_extent(&element, count, span)?;
+                let Some(expr) = bound.as_deref() else {
+                    return Ok(CType::Array(Box::new(element), None));
+                };
+                let typed = if allow_vla {
+                    self.check_operator_warning_operand(expr, span, true)?
+                } else {
+                    self.check_expr(expr, span)?
+                }.rvalue();
+                if !typed.ty.is_integer() {
+                    return Err(type_error(span,
+                        "array bound requires an integer constant expression"));
                 }
-                CType::Array(Box::new(element), count)
+                match const_eval::evaluate(&typed, self.target) {
+                    Ok(value) => {
+                        let count = self.checked_constant_array_bound(value, expr, span)?;
+                        self.checked_array_extent(&element, count, span)?;
+                        CType::Array(Box::new(element), Some(count))
+                    }
+                    Err(_) if allow_vla =>
+                        CType::VariableArray(Box::new(element), 0),
+                    Err(why) => return Err(type_error(span, format!(
+                        "array bound requires an integer constant expression: {why}"))),
+                }
             }
             // Function type-names are legal inside cast and sizeof type-names
             // whenever a pointer to the function type is formed, as in
@@ -4197,29 +4217,31 @@ impl Checker {
             // the same result and parameter constraints as the shared
             // declarator resolution, keeping type-name tag lookup read-only.
             Type::UnprototypedFunction { result } => {
-                let result = self.resolve_sizeof_type(result, span)?;
-                if matches!(result.unqualified(), CType::Array(..) | CType::Function { .. }
+                let result = self.resolve_queried_type(result, span, allow_vla)?;
+                if matches!(result.unqualified(),
+                    CType::Array(..) | CType::VariableArray(..) | CType::Function { .. }
                     | CType::VariadicFunction { .. } | CType::UnprototypedFunction { .. }) {
                     return Err(type_error(span, "invalid function result type"));
                 }
                 CType::UnprototypedFunction { result: Box::new(result) }
             }
             Type::Function { result, params } | Type::VariadicFunction { result, params } => {
-                let result = self.resolve_sizeof_type(result, span)?;
+                let result = self.resolve_queried_type(result, span, allow_vla)?;
                 if matches!(result.unqualified(), CType::Function { .. }
                     | CType::VariadicFunction { .. } | CType::UnprototypedFunction { .. }) {
                     return Err(type_error(span, "function cannot return a function"));
                 }
-                if matches!(result.unqualified(), CType::Array(..)) {
+                if matches!(result.unqualified(),
+                    CType::Array(..) | CType::VariableArray(..)) {
                     return Err(type_error(span, "function cannot return an array"));
                 }
                 self.tags.borrow_mut().push(HashMap::new());
                 let converted = (|| -> Result<Vec<CType>, Diagnostic> {
                     let mut converted = Vec::with_capacity(params.len());
                     for param in params {
-                        let resolved = self.resolve_sizeof_type(param, span)?;
+                        let resolved = self.resolve_queried_type(param, span, allow_vla)?;
                         let ty = self.adjust_parameter(resolved);
-                        if ty.is_variably_modified() {
+                        if !allow_vla && ty.is_variably_modified() {
                             return Err(type_error(span,
                                 "variably modified function parameter types require parameter scope resolution"));
                         }
