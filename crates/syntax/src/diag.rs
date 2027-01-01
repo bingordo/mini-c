@@ -155,6 +155,10 @@ impl WarningPolicy {
             "-Wno-all" => self.wall = false,
             "-Wextra" => self.wextra = true,
             "-Wno-extra" => self.wextra = false,
+            // -Wunused is the GCC umbrella required together with -Wextra
+            // for -Wunused-parameter; explicit leaf flags still override it.
+            "-Wunused" => self.overrides.push(("unused".to_owned(), true)),
+            "-Wno-unused" => self.overrides.push(("unused".to_owned(), false)),
             // Clang-style opt-in superset: enable every warning producer this
             // frontend actually implements. This is not full Clang compatibility.
             "-Weverything" => self.overrides.extend(
@@ -163,6 +167,11 @@ impl WarningPolicy {
                 Self::GROUPS.iter().map(|group| ((*group).to_owned(), false))),
             "-Werror" => self.warnings_as_errors = true,
             "-Wno-error" => self.warnings_as_errors = false,
+            "-Werror=unused" => {
+                self.overrides.push(("unused".to_owned(), true));
+                self.error_overrides.push(("unused".to_owned(), true));
+            }
+            "-Wno-error=unused" => self.error_overrides.push(("unused".to_owned(), false)),
             _ if flag.starts_with("-Werror=") => {
                 let group = &flag["-Werror=".len()..];
                 if !Self::known_group(group) {
@@ -219,17 +228,39 @@ impl WarningPolicy {
     /// implementation of each analysis.
     pub fn enabled(&self, group: &str) -> bool {
         if self.suppress_all { return false; }
-        // GCC keeps -Wshadow opt-in. Local-variable and parameter warnings
-        // follow -Wall and -Wextra respectively.
+        // Match GCC C umbrella defaults: -Wshadow stays opt-in; -Wall enables
+        // the unused umbrella; -Wextra adds sign-compare and, with -Wunused,
+        // unused-parameter; -Wconversion enables its leaf subwarnings.
         let default = match group {
-            "unused-variable" | "unused-but-set-variable" | "sign-compare" | "return-type" => self.wall,
-            "unused-parameter" => self.wextra,
-            // GCC enables -Wfloat-conversion as part of -Wconversion.
-            "float-conversion" => self.enabled("conversion"),
+            "unused" => self.wall,
+            "unused-variable" | "unused-but-set-variable" => self.enabled("unused"),
+            "unused-parameter" => self.wextra && self.enabled("unused"),
+            "sign-compare" => self.wextra,
+            "float-conversion" | "sign-conversion" => self.enabled("conversion"),
+            "return-type" => self.wall,
             _ => false,
         };
         self.overrides.iter().rev().find(|(name, _)| name == group)
             .map_or(default, |(_, enabled)| *enabled)
+    }
+
+    /// Severity override for one warning group. A positive umbrella
+    /// -Werror=conversion/-Werror=unused also promotes its child leaves;
+    /// GCC's negative umbrella -Wno-error does not clear child promotion.
+    fn promoted(&self, group: &str) -> bool {
+        let parent = match group {
+            "float-conversion" | "sign-conversion" => Some("conversion"),
+            "unused-variable" | "unused-but-set-variable" | "unused-parameter" => Some("unused"),
+            _ => None,
+        };
+        let mut selected: Option<(usize, bool)> = None;
+        for (index, (name, value)) in self.error_overrides.iter().enumerate() {
+            let applies = name == group || (parent == Some(name.as_str()) && *value);
+            if applies && selected.is_none_or(|(prior, _)| index >= prior) {
+                selected = Some((index, *value));
+            }
+        }
+        selected.map_or(self.warnings_as_errors, |(_, value)| value)
     }
 
     pub fn resolve(&self, report: &ReportedDiagnostic) -> Option<DiagnosticSeverity> {
@@ -237,9 +268,7 @@ impl WarningPolicy {
             DiagnosticSeverity::Warning => {
                 let group = report.warning_group?;
                 if !self.enabled(group) { return None; }
-                let promoted = self.error_overrides.iter().rev()
-                    .find(|(name, _)| name == group)
-                    .map_or(self.warnings_as_errors, |(_, value)| *value);
+                let promoted = self.promoted(group);
                 Some(if promoted {
                     DiagnosticSeverity::Error
                 } else {

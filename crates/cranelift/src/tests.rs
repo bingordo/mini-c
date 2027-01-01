@@ -321,8 +321,8 @@ fn semantic_warning_groups_gate_elf_object_output() {
     ));
     std::fs::create_dir_all(&dir).unwrap();
 
-    // GCC-compatible policy: unused-variable follows -Wall,
-    // unused-parameter follows -Wextra, and shadow is explicitly opt-in.
+    // GCC C-compatible policy: unused-variable follows -Wall, unused-parameter
+    // requires -Wextra together with -Wunused, and shadow is explicitly opt-in.
     /// One C fixture with the expected warning-policy outcomes.
     struct WarningCase {
         name: &'static str,
@@ -349,9 +349,9 @@ fn semantic_warning_groups_gate_elf_object_output() {
         WarningCase {
             name: "unused-parameter",
             contents: "int f(int unused) { return 17; } int main(void) { return f(4)-17; }",
-            allowed: &["-Wall", "-Werror"],
-            promoted: &["-Wextra", "-Werror"],
-            suppressed: &["-Wextra", "-Werror", "-Wno-unused-parameter"],
+            allowed: &["-Wextra", "-Werror"],
+            promoted: &["-Wall", "-Wextra", "-Werror"],
+            suppressed: &["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"],
         },
     ];
 
@@ -701,7 +701,12 @@ fn native_sign_conversion_respects_error_and_suppression() {
 fn native_sign_compare_warning_and_error_promotion() {
     let source = "int f(int x, unsigned int y) { return x < y; }";
     let mut policy = WarningPolicy::default();
+    assert!(format_semantic_warnings("compare.c", source, false, &policy)
+        .unwrap().0.is_empty());
     policy.apply_flag("-Wall").unwrap();
+    assert!(format_semantic_warnings("compare.c", source, false, &policy)
+        .unwrap().0.is_empty());
+    policy.apply_flag("-Wextra").unwrap();
     let (warnings, failed) =
         format_semantic_warnings("compare.c", source, false, &policy).unwrap();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -782,6 +787,32 @@ fn c99_vla_typedef_bound_capture_executes_at_each_declaration() {
     let status = Command::new(&executable).status().unwrap();
     assert!(status.success(), "VLA typedef execution failed: {status}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn conversion_umbrella_promotes_float_and_sign_conversion_leaves() {
+    let cases = [
+        ("int f(double x) { return x; }", "float-conversion"),
+        ("unsigned int f(int x) { return x; }", "sign-conversion"),
+    ];
+    let mut policy = WarningPolicy::default();
+    policy.apply_flag("-Wconversion").unwrap();
+    for (source, group) in cases {
+        let (warnings, failed) =
+            format_semantic_warnings("conversion.c", source, false, &policy).unwrap();
+        assert_eq!(warnings.len(), 1, "{group}: {warnings:?}");
+        assert!(!failed, "{group}");
+        assert!(warnings[0].contains(&format!("[-W{group}]")), "{warnings:?}");
+    }
+    policy.apply_flag("-Werror=conversion").unwrap();
+    for (source, group) in cases {
+        let (errors, failed) =
+            format_semantic_warnings("conversion.c", source, false, &policy).unwrap();
+        assert_eq!(errors.len(), 1, "{group}: {errors:?}");
+        assert!(failed, "{group}");
+        assert!(errors[0].contains(": error:"), "{errors:?}");
+        assert!(errors[0].contains(&format!("[-W{group}]")), "{errors:?}");
+    }
 }
 
 #[test]
