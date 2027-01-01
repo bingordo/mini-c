@@ -784,6 +784,36 @@
     }
 
     #[test]
+    fn cli_rejects_qualified_atomic_typedef_operand() {
+        let path = std::env::temp_dir().join(format!(
+            "mini-c-atomic-qualified-{}.c", std::process::id(),
+        ));
+        for source in [
+            "typedef const int CI;\n_Atomic(CI) bad;\n",
+            "typedef volatile int VI;\n_Atomic(VI) bad;\n",
+            "_Atomic(const int) bad;\n",
+        ] {
+            std::fs::write(&path, source).unwrap();
+            let error = check(path.to_str().unwrap(), None).unwrap_err();
+            assert!(
+                error.contains("_Atomic applied to a qualified type"),
+                "{source}: {error}"
+            );
+        }
+        std::fs::write(&path, concat!(
+            "typedef int I;\n",
+            "typedef _Atomic int AI;\n",
+            "_Atomic(I) ok;\n",
+            "const _Atomic(int) ok_const;\n",
+            "_Atomic(int) const ok_trailing_const;\n",
+            "AI ok_typedef;\n",
+        )).unwrap();
+        let result = check(path.to_str().unwrap(), None);
+        std::fs::remove_file(path).unwrap();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
     fn cli_rejects_missing_enum_cast_with_type_name_diagnostic() {
         let path = std::env::temp_dir().join(format!(
             "mini-c-enum-cast-invalid-{}.c", std::process::id(),

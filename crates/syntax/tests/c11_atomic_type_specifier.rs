@@ -82,6 +82,42 @@ fn atomic_qualifier_is_not_lost_in_declaration_or_pointer_binding() {
 }
 
 
+#[test]
+fn qualified_and_typedef_atomic_operands_remain_in_operand_position() {
+    let const_q = Qualifiers {
+        is_const: true, is_volatile: false, is_restrict: false, is_atomic: false,
+    };
+    let volatile_q = Qualifiers {
+        is_const: false, is_volatile: true, is_restrict: false, is_atomic: false,
+    };
+    assert_eq!(
+        parsed_type("_Atomic(const int) x;"),
+        Type::Atomic(Box::new(Type::Qualified(Box::new(Type::Int), const_q))),
+    );
+    assert_eq!(
+        parsed_type("_Atomic(volatile int) x;"),
+        Type::Atomic(Box::new(Type::Qualified(Box::new(Type::Int), volatile_q))),
+    );
+    assert_eq!(
+        parsed_type("_Atomic(const int *) p;"),
+        Type::Atomic(Box::new(Type::Pointer(Box::new(Type::Qualified(
+            Box::new(Type::Int),
+            const_q,
+        ))))),
+    );
+    let mut parser = Parser::new("typedef const int CI; _Atomic(CI) bad;");
+    assert!(matches!(parser.next_item().unwrap(), Some(ExternalItem::Typedef(_))));
+    let Some(ExternalItem::Declaration(decl)) = parser.next_item().unwrap() else {
+        panic!("expected declaration");
+    };
+    assert_eq!(decl.ty, Type::Atomic(Box::new(Type::Alias("CI".into()))));
+    assert!(parser.next_item().unwrap().is_none());
+    assert_eq!(
+        parsed_type("const _Atomic(int) x;"),
+        Type::Qualified(Box::new(Type::Atomic(Box::new(Type::Int))), const_q),
+    );
+}
+
 /// C11 _Atomic participates in type-name lookahead for sizeof and casts,
 /// not just declaration specifiers. The semantic cast gate remains separate.
 #[test]
