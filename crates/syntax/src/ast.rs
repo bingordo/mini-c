@@ -220,6 +220,9 @@ pub struct StaticAssert {
 pub enum Stmt {
     Block(Vec<Stmt>),
     Decl(Decl),
+    /// Multiple declarators sharing one declaration and the enclosing scope,
+    /// used when a single statement slot must carry them (for-initializer).
+    DeclGroup(Vec<Decl>),
     Typedef(Decl),
     /// A standalone tag declaration or definition without an object declarator.
     Tag(Type),
