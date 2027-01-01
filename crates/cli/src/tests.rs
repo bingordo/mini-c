@@ -287,6 +287,34 @@
     }
 
     #[test]
+    fn cli_infers_incomplete_array_bounds_from_brace_elision() {
+        let path = std::env::temp_dir().join(format!(
+            "mini-c-inferred-bound-{}.c", std::process::id(),
+        ));
+        std::fs::write(&path, concat!(
+            "int matrix[][2] = {1,2,3,4};\n",
+            "_Static_assert(sizeof(matrix) == 4*sizeof(int), \"matrix bound\");\n",
+            "struct P { int x; int y; };\n",
+            "struct P points[] = {1,2,3,4};\n",
+            "_Static_assert(sizeof(points) == 2*sizeof(struct P), \"points bound\");\n",
+            "int mixed[][2] = {{1,2},3,4};\n",
+            "_Static_assert(sizeof(mixed) == 2*sizeof(int[2]), \"mixed bound\");\n",
+            "int designated[][2] = {[1][0]=8,9,10};\n",
+            "_Static_assert(sizeof(designated) == 3*sizeof(int[2]), \"designated bound\");\n",
+            "int local(void) { int a[][2] = {1,2,3,4}; return sizeof(a); }\n"
+        )).unwrap();
+        let result = check(path.to_str().unwrap(), None);
+        assert!(result.is_ok(), "{result:?}");
+        std::fs::write(&path, concat!(
+            "int matrix[][2] = {1,2,3,4};\n",
+            "_Static_assert(sizeof(matrix) == 8*sizeof(int), \"doubled bound\");\n"
+        )).unwrap();
+        let error = check(path.to_str().unwrap(), None).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(error.contains("static assertion failed: \"doubled bound\""), "{error}");
+    }
+
+    #[test]
     fn shadow_warning_is_promoted_to_error_only_when_requested() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let path = std::env::temp_dir().join(format!("mini-c-shadow-{}-{}.c",

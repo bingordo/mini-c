@@ -1510,28 +1510,9 @@ impl Checker {
         }
         if let (CType::Array(element, None), Some(Expr::Initializer(values))) =
             (&ty, initializer.map(Expr::without_location)) {
-            let mut next = 0u64;
-            let mut bound = 0u64;
-            for entry in values {
-                let designated = match entry.without_location() {
-                    Expr::Designated { path, .. } => {
-                        match path.first().ok_or_else(|| type_error(
-                            span, "empty initializer designation"))? {
-                            Designator::Index(index) => {
-                                Some(self.initializer_index(index, span)?)
-                            }
-                            Designator::Field(_) => return Err(type_error(span,
-                                "field designator requires struct or union initializer")),
-                        }
-                    }
-                    _ => None,
-                };
-                let index = designated.unwrap_or(next);
-                next = index.checked_add(1)
-                    .ok_or_else(|| type_error(span, "array designator index overflow"))?;
-                bound = bound.max(next);
-            }
-            return Ok(CType::Array(element.clone(), Some(bound)));
+            let element = element.as_ref().clone();
+            let bound = self.infer_incomplete_array_bound(&element, values, span)?;
+            return Ok(CType::Array(Box::new(element), Some(bound)));
         }
         Ok(ty)
     }
@@ -1569,9 +1550,9 @@ impl Checker {
                             format!("unknown initializer member '{name}'")))?;
                     (i, &members[i].ty)
                 }
-                (Designator::Index(expr), CType::Array(element, Some(count))) => {
+                (Designator::Index(expr), CType::Array(element, bound)) => {
                     let i = self.initializer_index(expr, span)?;
-                    if i >= *count {
+                    if bound.is_some_and(|count| i >= count) {
                         return Err(type_error(span, "array designator index exceeds bound"));
                     }
                     (usize::try_from(i).map_err(|_| type_error(
@@ -1586,6 +1567,194 @@ impl Checker {
             current = next;
         }
         Ok((slots, current.clone()))
+    }
+
+    /// Resolve the selected subobject type for an initializer path.
+    fn initializer_subobject_type(
+        ty: &CType, path: &[usize], span: Span,
+    ) -> Result<CType, Diagnostic> {
+        let mut current = ty;
+        for &slot in path {
+            current = match current.unqualified() {
+                CType::Struct { members, .. } | CType::Union { members, .. } =>
+                    &members.get(slot).ok_or_else(|| type_error(span,
+                        "too many struct or union initializers"))?.ty,
+                CType::Array(element, Some(count)) => {
+                    if u64::try_from(slot).map_or(true, |i| i >= *count) {
+                        return Err(type_error(span, "too many array initializers"));
+                    }
+                    element.as_ref()
+                }
+                CType::Array(element, None) => element.as_ref(),
+                _ => return Err(type_error(span,
+                    "initializer designator requires aggregate subobject")),
+            };
+        }
+        Ok(current.clone())
+    }
+
+    /// Best-effort read-only expression type for deciding whether a brace-elided
+    /// initializer targets an aggregate as a whole or descends to a leaf.
+    fn initializer_peek_expression_type(&self, expr: &Expr) -> Option<CType> {
+        match expr.without_location() {
+            Expr::Name(name) => {
+                let symbol = self.lookup(name)?;
+                (symbol.kind != SymbolKind::Typedef).then(|| symbol.ty.clone())
+            }
+            Expr::Member(base, field, arrow) => {
+                let base_ty = self.initializer_peek_expression_type(base)?;
+                let object_ty = if *arrow {
+                    let CType::Pointer(inner) = base_ty.unqualified() else { return None };
+                    inner.as_ref().clone()
+                } else { base_ty };
+                let complete = self.try_complete_tag_type(object_ty).ok()?;
+                let members = match complete.unqualified() {
+                    CType::Struct { members, .. } | CType::Union { members, .. } => members,
+                    _ => return None,
+                };
+                members.iter().find(|member| member.name.as_str() == field.as_str())
+                    .map(|member| member.ty.clone())
+            }
+            Expr::Index(base, offset) => {
+                for operand in [base.as_ref(), offset.as_ref()] {
+                    let Some(ty) = self.initializer_peek_expression_type(operand) else { continue };
+                    match ty.unqualified() {
+                        CType::Array(element, _) | CType::VariableArray(element, _) =>
+                            return Some(element.as_ref().clone()),
+                        CType::Pointer(element) => return Some(element.as_ref().clone()),
+                        _ => {}
+                    }
+                }
+                None
+            }
+            Expr::Unary(UnOp::Deref, inner) => {
+                let ty = self.initializer_peek_expression_type(inner)?;
+                let CType::Pointer(pointee) = ty.unqualified() else { return None };
+                Some(pointee.as_ref().clone())
+            }
+            Expr::Unary(UnOp::Address, inner) =>
+                self.initializer_peek_expression_type(inner)
+                    .map(|ty| CType::Pointer(Box::new(ty))),
+            Expr::Call(callee, _) => {
+                let callee_ty = self.initializer_peek_expression_type(callee)?;
+                let result_type = match callee_ty.unqualified() {
+                    CType::Function { result, .. } |
+                    CType::VariadicFunction { result, .. } |
+                    CType::UnprototypedFunction { result } => result.as_ref(),
+                    CType::Pointer(inner) => match inner.unqualified() {
+                        CType::Function { result, .. } |
+                        CType::VariadicFunction { result, .. } |
+                        CType::UnprototypedFunction { result } => result.as_ref(),
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                Some(result_type.clone())
+            }
+            Expr::Assign(lhs, _) => self.initializer_peek_expression_type(lhs),
+            Expr::Comma(_, rhs) => self.initializer_peek_expression_type(rhs),
+            Expr::Conditional(_, yes, no) => {
+                let yes_ty = self.initializer_peek_expression_type(yes)?;
+                let no_ty = self.initializer_peek_expression_type(no)?;
+                yes_ty.unqualified().same_type(no_ty.unqualified()).then_some(yes_ty)
+            }
+            Expr::CompoundLiteral(type_name, _) => self.initializer_peek_type_name(type_name),
+            Expr::StatementExpression(statements) => match statements.last()? {
+                Stmt::Expr(Some(expression)) =>
+                    self.initializer_peek_expression_type(expression),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Resolve a compound-literal type-name read-only for bound inference;
+    /// inline definitions stay deferred to the real initializer check.
+    fn initializer_peek_type_name(&self, ty: &Type) -> Option<CType> {
+        match ty {
+            Type::Qualified(inner, _) => self.initializer_peek_type_name(inner),
+            Type::Alias(name) => {
+                let symbol = self.lookup(name)?;
+                (symbol.kind == SymbolKind::Typedef).then(|| symbol.ty.clone())
+            }
+            Type::TagRef(kind, name) => {
+                let identity = self.lookup_tag(*kind, name, Span::default()).ok()??;
+                self.try_complete_tag_type(CType::TagRef {
+                    kind: *kind, name: name.clone(), identity,
+                }).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a non-braced initializer consumes the selected aggregate as a
+    /// whole (a compatible record value or a character-array string literal)
+    /// rather than descending through brace elision to its first leaf.
+    fn initializer_initializes_aggregate_whole(
+        &self, initializer: &Expr, current: &CType,
+    ) -> bool {
+        match current.unqualified() {
+            CType::Struct { .. } | CType::Union { .. } =>
+                self.initializer_peek_expression_type(initializer)
+                    .is_some_and(|candidate| candidate.unqualified()
+                        .same_type(current.unqualified())),
+            CType::Array(element, Some(_)) =>
+                matches!(initializer.without_location(), Expr::StringLiteral(_))
+                    && matches!(element.unqualified(),
+                        CType::Integer { rank: IntRank::Char, .. }),
+            _ => false,
+        }
+    }
+
+    /// Deduce an incomplete outer array's bound from the same leaf cursor
+    /// used by the deep initializer checker. Braces elide through nested
+    /// arrays/structs and nested designations update the current subobject.
+    fn infer_incomplete_array_bound(
+        &mut self, element: &CType, values: &[Expr], span: Span,
+    ) -> Result<u64, Diagnostic> {
+        let outer = CType::Array(Box::new(element.clone()), None);
+        let mut next_path: Option<Vec<usize>> = Some(vec![0]);
+        let mut highest: Option<usize> = None;
+        for value in values {
+            let located = value.location().unwrap_or(span);
+            let (mut path, initializer) = match value.without_location() {
+                Expr::Designated { path, value } => {
+                    let (slots, _) = self.initializer_path(&outer, path, located)?;
+                    (slots, value.as_ref())
+                }
+                _ => {
+                    let path = next_path.clone().ok_or_else(|| type_error(
+                        located, "too many positional initializers after nested designator"))?;
+                    (path, value)
+                }
+            };
+            if path.is_empty() {
+                return Err(type_error(located, "empty initializer designation"));
+            }
+            let mut current = Self::initializer_subobject_type(&outer, &path, located)?;
+            while !matches!(initializer.without_location(), Expr::Initializer(_))
+                && !self.initializer_initializes_aggregate_whole(initializer, &current)
+            {
+                let first = match current.unqualified() {
+                    CType::Struct { members, .. } | CType::Union { members, .. } =>
+                        members.first().map(|member| member.ty.clone()),
+                    CType::Array(element, Some(bound)) if *bound > 0 =>
+                        Some(element.as_ref().clone()),
+                    _ => None,
+                };
+                let Some(first) = first else { break };
+                path.push(0);
+                current = first;
+            }
+            highest = Some(highest.map_or(path[0], |highest| highest.max(path[0])));
+            next_path = Self::initializer_next_subobject(&outer, &path);
+        }
+        match highest {
+            None => Ok(0),
+            Some(index) => u64::try_from(index).ok()
+                .and_then(|index| index.checked_add(1))
+                .ok_or_else(|| type_error(span, "array initializer bound overflow")),
+        }
     }
 
     /// Two paths overlap if they designate the same object, one contains
@@ -1692,6 +1861,7 @@ impl Checker {
                     &members.get(index)?.ty,
                 CType::Array(element, Some(bound))
                     if u64::try_from(index).ok()? < *bound => element.as_ref(),
+                CType::Array(element, None) => element.as_ref(),
                 _ => return None,
             };
         }
@@ -1701,6 +1871,7 @@ impl Checker {
                 CType::Struct { members, .. } => next < members.len(),
                 CType::Array(_, Some(bound)) =>
                     u64::try_from(next).is_ok_and(|index| index < *bound),
+                CType::Array(_, None) => true,
                 // C has one active union member, not a positional list.
                 CType::Union { .. } => false,
                 _ => false,

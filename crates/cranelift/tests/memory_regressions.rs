@@ -362,6 +362,53 @@ fn qualified_void_pointer_zero_casts_are_rejected_before_native_elf() {
 }
 
 #[test]
+fn inferred_incomplete_array_bounds_execute_with_deep_leaf_paths() {
+    let source = r#"
+        int matrix[][2] = {1,2,3,4};
+        _Static_assert(sizeof(matrix) == 4*sizeof(int), "matrix bound");
+        struct P { int x, y; };
+        struct P points[] = {10,20,30,40};
+        _Static_assert(sizeof(points) == 2*sizeof(struct P), "points bound");
+        int mixed[][2] = {{1,2}, 5, 6};
+        int designated[][2] = {[1][0]=7, 8, 9};
+        int main(void) {
+            int local[][2] = {1,2,3,4};
+            if (sizeof matrix != 4*sizeof(int)) return 1;
+            if (matrix[0][0] != 1 || matrix[0][1] != 2
+                || matrix[1][0] != 3 || matrix[1][1] != 4) return 2;
+            if (sizeof points != 2*sizeof(struct P)) return 3;
+            if (points[0].x != 10 || points[0].y != 20
+                || points[1].x != 30 || points[1].y != 40) return 4;
+            if (sizeof mixed != 2*sizeof(int[2])) return 5;
+            if (mixed[0][0] != 1 || mixed[0][1] != 2
+                || mixed[1][0] != 5 || mixed[1][1] != 6) return 6;
+            if (sizeof designated != 3*sizeof(int[2])) return 7;
+            if (designated[1][0] != 7 || designated[1][1] != 8
+                || designated[2][0] != 9) return 8;
+            if (sizeof local != 4*sizeof(int)) return 9;
+            if (local[0][0] != 1 || local[0][1] != 2
+                || local[1][0] != 3 || local[1][1] != 4) return 10;
+            return 0;
+        }
+    "#;
+    let object = compile_source(source).expect("inferred bound program emits ELF");
+    assert_eq!(&object[..4], b"\x7fELF");
+    let dir = std::env::temp_dir().join(format!(
+        "minic-inferred-bound-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("native.o"), object).unwrap();
+    let link = Command::new("cc").current_dir(&dir)
+        .args(["native.o", "-o", "oracle"]).output().unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(dir.join("oracle")).status().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(run.success());
+}
+
+#[test]
 fn enum_tag_and_atomic_casts_match_typedef_codegen_and_gcc() {
     let source = r#"
         enum E { A = 0, B = 1 };
