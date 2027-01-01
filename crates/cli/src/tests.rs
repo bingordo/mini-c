@@ -1480,6 +1480,48 @@ int g(void) { goto T; { T: return 1; } }
 }
 
 #[test]
+fn block_scope_extern_objects_check_composites_shadowing_and_conflicts() {
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-block-scope-extern-{}.c", std::process::id()));
+    let p = path.to_str().unwrap();
+    let valid = r#"
+int file_array[3];
+int read(void) {
+    extern int file_array[];
+    extern int file_array[3];
+    extern int pending[];
+    extern int pending[2];
+    extern int pending[];
+    return (int)sizeof file_array + (int)sizeof pending + pending[0];
+}
+static int hidden = 7;
+int shadowed(void) {
+    int hidden = 1;
+    { extern int hidden; return hidden; }
+}
+int external_only(void) { extern int external; return external; }
+"#;
+    std::fs::write(&path, valid).unwrap();
+    assert!(check(p, None).is_ok(), "valid block externs: {:?}", check(p, None));
+    assert!(check_with_mode(p, None, &WarningPolicy::default(), GnuExtensions::Disabled).is_ok(),
+        "strict C11 block externs: {:?}",
+        check_with_mode(p, None, &WarningPolicy::default(), GnuExtensions::Disabled));
+
+    for (source, message) in [
+        ("int f(void) { extern int x; extern long x; return x; }\n", "conflicting declaration"),
+        ("int f(void) { int x; extern int x; return x; }\n", "duplicate declaration"),
+        ("int f(void) { extern int x; int x; return x; }\n", "duplicate declaration"),
+        ("int f(void) { extern int x = 1; return x; }\n", "cannot have an initializer"),
+        ("int f(void) { extern int x; } static int x;\n", "conflicting linkage"),
+    ] {
+        std::fs::write(&path, source).unwrap();
+        let failure = check(p, None).unwrap_err();
+        assert!(failure.contains(message), "expected '{message}', got: {failure}");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn static_assert_checks_block_and_file_scope_conditions() {
     let path = std::env::temp_dir().join(format!("mini-c-static-assert-{}.c", std::process::id()));
     let p = path.to_str().unwrap();

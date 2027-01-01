@@ -742,3 +742,110 @@ fn initialized_local_initializers_and_self_addresses_run_correctly() {
         run.status, String::from_utf8_lossy(&run.stderr)
     );
 }
+
+fn link_and_run_objects(label: &str, objects: &[&[u8]]) {
+    let dir = std::env::temp_dir().join(format!(
+        "minic-block-extern-{label}-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let mut names = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        let name = format!("part{index}.o");
+        fs::write(dir.join(&name), object).unwrap();
+        names.push(name);
+    }
+    let mut link = Command::new("cc");
+    link.current_dir(&dir).args(&names).args(["-o", "native"]);
+    let output = link.output().unwrap();
+    let link_ok = output.status.success();
+    let link_stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let run = if link_ok {
+        Some(Command::new(dir.join("native")).output().unwrap())
+    } else { None };
+    fs::remove_dir_all(dir).unwrap();
+    assert!(link_ok, "link failed for {label}: {link_stderr}");
+    let run = run.expect("linked binary exists");
+    assert!(
+        run.status.success(),
+        "runtime check failed for {label}: {:?} {}",
+        run.status, String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn block_scope_extern_objects_link_run_and_avoid_local_storage_or_unused_symbols() {
+    use object::{Object, ObjectSymbol};
+    let same_tu = compile_source(r#"
+        int shared = 42;
+        static int hidden = 9;
+        int read_shared(void) { extern int shared; return shared; }
+        int shadowed(void) { int shared = 3; { extern int shared; return shared; } }
+        int read_hidden(void) { extern int hidden; return hidden; }
+        int read_array(void) {
+            extern int values[];
+            extern int values[2];
+            return values[0] + values[1] + (int)sizeof values;
+        }
+        int values[2] = { 1, 2 };
+        int main(void) {
+            if (read_shared() != 42 || shadowed() != 42 || read_hidden() != 9) return 1;
+            if (read_array() != 11) return 2;
+            return 0;
+        }
+    "#).expect("same-TU block-scope extern fixture compiles");
+    link_and_run_objects("same-tu", &[&same_tu]);
+
+    let consumer = compile_source(r#"
+        int read_shared(void) { extern int shared; return shared; }
+        int bump_shared(void) { extern int shared; shared += 5; return shared; }
+        int static_shared(void) {
+            extern int shared;
+            static int *pointer = &shared;
+            return *pointer;
+        }
+    "#).expect("external-consumer block-scope extern fixture compiles");
+    let provider = compile_source(r#"
+        int shared = 37;
+        int read_shared(void);
+        int bump_shared(void);
+        int static_shared(void);
+        int main(void) {
+            if (read_shared() != 37) return 1;
+            if (static_shared() != 37) return 2;
+            if (bump_shared() != 42 || read_shared() != 42) return 3;
+            return 0;
+        }
+    "#).expect("external-provider fixture compiles");
+    let elf = object::File::parse(consumer.as_slice()).expect("valid consumer ELF");
+    assert!(elf.symbols().any(|symbol|
+        symbol.name().ok() == Some("shared") && symbol.is_undefined()),
+        "consumer must reference the linked external data symbol");
+    link_and_run_objects("two-objects", &[&consumer, &provider]);
+
+    let unused = compile_source(r#"
+        int unused_function(void) {
+            goto done;
+            {
+                extern int never_used;
+                extern int other_dead;
+            done:
+                return 0;
+            }
+        }
+        int main(void) { return unused_function(); }
+    "#).expect("unused/dead block-scope extern fixture compiles");
+    let elf = object::File::parse(unused.as_slice()).expect("valid unused ELF");
+    for name in ["never_used", "other_dead"] {
+        assert!(elf.symbols().all(|symbol| symbol.name().ok() != Some(name)),
+            "unused block-scope extern '{name}' leaked into ELF symbols");
+    }
+    link_and_run_objects("unused-dead", &[&unused]);
+
+    // Allocating a stack slot for a block-scope extern would exceed the
+    // backend's 4 GiB automatic-storage guard; referencing the DataId must not.
+    emits_elf(
+        "int huge(void) { extern long huge_values[1000000000]; return (int)huge_values[0]; }"
+    );
+}

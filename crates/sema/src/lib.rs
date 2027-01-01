@@ -2764,10 +2764,25 @@ impl Checker {
                     self.declare_global(&decl.name, ty.clone(), SymbolKind::Object, false, decl.storage,
                         decl.name_span.unwrap_or(decl.span))?;
                 }
-                let linkage = if decl.storage == StorageClass::Extern {
-                    self.global(&decl.name).expect("registered extern").linkage
-                } else { Linkage::None };
-                self.define_local(&decl.name, ty.clone(), SymbolKind::Object, linkage,
+                let (linkage, binding_ty) = if decl.storage == StorageClass::Extern {
+                    let global = self.global(&decl.name).expect("registered extern");
+                    (global.linkage, global.ty.clone())
+                } else { (Linkage::None, ty.clone()) };
+                if decl.storage == StorageClass::Extern {
+                    if let Some(existing) = self.locals.last_mut().expect("local scope").get_mut(&decl.name) {
+                        if existing.kind == SymbolKind::Object && existing.linkage != Linkage::None {
+                            existing.ty = binding_ty.clone();
+                            existing.linkage = linkage;
+                            return Ok(CheckedStmt::Decl(CheckedDecl {
+                                symbol_attributes: SymbolAttributes::default(),
+                                storage: decl.storage, runtime_bounds, is_inline: false, name: decl.name.clone(),
+                                ty: binding_ty, linkage, asm_label: None,
+                                initializer: None, span: decl.span,
+                            }));
+                        }
+                    }
+                }
+                self.define_local(&decl.name, binding_ty.clone(), SymbolKind::Object, linkage,
                     decl.storage == StorageClass::Register,
                     decl.name_span.unwrap_or(decl.span))?;
                 // Static storage duration is independent of C linkage. Assign
@@ -2789,7 +2804,7 @@ impl Checker {
                 if ty.is_variably_modified() { self.vm_scopes.enter_declaration(); }
                 CheckedStmt::Decl(CheckedDecl {
                     symbol_attributes: SymbolAttributes::default(),
-                    storage: decl.storage, runtime_bounds, is_inline: false, name: decl.name.clone(), ty,
+                    storage: decl.storage, runtime_bounds, is_inline: false, name: decl.name.clone(), ty: binding_ty,
                     linkage, asm_label: backing,
                     initializer, span: decl.span,
                 })
