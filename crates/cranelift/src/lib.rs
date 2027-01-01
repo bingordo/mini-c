@@ -123,8 +123,8 @@ fn collect_array_init<'a>(
     ty: &CType, init: &'a CheckedExpr, offset: u64,
     entries: &mut std::collections::BTreeMap<u64, ArrayInitValue<'a>>,
 ) -> Result<()> {
-    if let Some(bytes) = char_array_initializer_bytes(ty, init)? {
-        for (i, byte) in bytes.into_iter().enumerate() {
+    if let Some((prefix, _)) = char_array_initializer_prefix(ty, init)? {
+        for (i, &byte) in prefix.iter().enumerate() {
             let at = offset.checked_add(i as u64).ok_or("array initializer offset overflow")?;
             entries.insert(at, ArrayInitValue::Byte(byte));
         }
@@ -341,14 +341,14 @@ struct KnownData {
     tentative: bool,
 }
 
-/// Intern narrow string data in this object. Sharing identical literals is permitted
-/// by C, and a separate local ELF symbol avoids collisions with C identifiers.
-/// The checked IR keeps a narrow string as a byte array, rather than
-/// decaying it to a pointer. C permits omitting the final NUL only when the
-/// declared array bound exactly fits the nonterminating characters.
-fn char_array_initializer_bytes(
-    ty: &CType, initializer: &CheckedExpr,
-) -> Result<Option<Vec<u8>>> {
+/// Validate a narrow string initializer for a character array and return the
+/// literal prefix to copy along with the declared array size. The checked IR
+/// keeps narrow strings as byte arrays rather than decaying them to pointers.
+/// C permits omitting the final NUL only when the declared array bound exactly
+/// fits the nonterminating characters.
+fn char_array_initializer_prefix<'a>(
+    ty: &CType, initializer: &'a CheckedExpr,
+) -> Result<Option<(&'a [u8], u64)>> {
     let (CType::Array(element, Some(bound)), CheckedExprKind::StringLiteral(source)) =
         (ty, &initializer.kind)
     else { return Ok(None); };
@@ -359,9 +359,21 @@ fn char_array_initializer_bytes(
     if count < source.len().saturating_sub(1) {
         return Err("string initializer exceeds character array bound".into());
     }
-    let mut bytes = vec![0u8; count];
-    let copy = count.min(source.len());
-    bytes[..copy].copy_from_slice(&source[..copy]);
+    Ok(Some((&source[..count.min(source.len())], *bound)))
+}
+
+/// Padded bytes for static data emission, where the ELF payload needs the
+/// complete object representation. Local automatic arrays use the prefix
+/// helper and a separate bounded zero fill instead.
+fn char_array_initializer_bytes(
+    ty: &CType, initializer: &CheckedExpr,
+) -> Result<Option<Vec<u8>>> {
+    let Some((prefix, total)) = char_array_initializer_prefix(ty, initializer)? else {
+        return Ok(None);
+    };
+    let total = usize::try_from(total).map_err(|_| "character array exceeds host size")?;
+    let mut bytes = vec![0u8; total];
+    bytes[..prefix.len()].copy_from_slice(prefix);
     Ok(Some(bytes))
 }
 
@@ -1727,8 +1739,6 @@ impl Lower<'_> {
         Ok(address)
     }
 
-    /// Initialize an automatic character array in native chunks rather than
-    /// issuing one instruction for every byte of a string literal.
     /// Explicit byte-accurate struct copy. Copying the full representation,
     /// including padding, keeps nested aggregates and pointer fields intact.
     /// Source and destination are evaluated once and are independently
@@ -1774,6 +1784,32 @@ impl Lower<'_> {
             let disp = i32::try_from(offset).map_err(|_| "struct zero offset too large")?;
             b.ins().store(ir::MemFlagsData::new(), value, dst, disp);
             offset += width;
+        }
+        Ok(())
+    }
+
+    /// Initialize an automatic character array from a string literal. The
+    /// literal prefix is stored in native chunks; the zero-filled tail uses
+    /// the bounded inline/libc bulk-zero path without a padded temporary.
+    fn initialize_character_array_string(
+        &mut self, b: &mut FunctionBuilder<'_>, address: Value,
+        prefix: &[u8], total: u64,
+    ) -> Result<()> {
+        let prefix_len = u64::try_from(prefix.len())
+            .map_err(|_| "string literal exceeds supported array size")?;
+        if !prefix.is_empty() {
+            Self::store_array_bytes(b, address, prefix)?;
+        }
+        let tail = total - prefix_len;
+        if tail > 0 {
+            let tail_address = if prefix_len == 0 {
+                address
+            } else {
+                b.ins().iadd_imm_s(address,
+                    i64::try_from(prefix_len)
+                        .map_err(|_| "local character-array offset exceeds i64")?)
+            };
+            self.zero_bytes(b, tail_address, tail)?;
         }
         Ok(())
     }
@@ -1887,8 +1923,8 @@ impl Lower<'_> {
         {
             return self.initialize_volatile_array(b, address, ty, initializer);
         }
-        if let Some(bytes) = char_array_initializer_bytes(ty, initializer)? {
-            return Self::store_array_bytes(b, address, &bytes);
+        if let Some((prefix, total)) = char_array_initializer_prefix(ty, initializer)? {
+            return self.initialize_character_array_string(b, address, prefix, total);
         }
         if matches!(&initializer.kind, CheckedExprKind::Initializer(_) |
             CheckedExprKind::SparseInitializer(_) | CheckedExprKind::DeepInitializer(_))
@@ -3612,6 +3648,41 @@ mod tests {
             "int f(int x){ int a; int b=x; return a+b; }",
         );
         assert_eq!(clif_opcode_count(&mixed, "store"), 3, "{mixed}");
+    }
+
+    #[test]
+    fn local_character_array_string_zero_tail_uses_bounded_bulk_fill() {
+        for (size, max_stores) in
+            [(3usize, 2usize), (256, 40), (257, 40), (4096, 4)]
+        {
+            let clif = clif_for_first_function(&format!(
+                "int f(void){{ char buf[{size}]=\"x\"; return buf[0]+buf[{}]; }}",
+                size - 1
+            ));
+            let stores = clif_opcode_count(&clif, "store");
+            assert!(stores <= max_stores, "size {size}: {stores} stores\n{clif}");
+            if size == 4096 {
+                assert_eq!(stores, 1, "{clif}");
+                assert_eq!(clif_opcode_count(&clif, "call"), 1, "{clif}");
+            }
+        }
+        let small = clif_for_first_function(
+            "int f(void){ char buf[3]=\"x\"; return buf[0]+buf[2]; }",
+        );
+        assert_eq!(clif_opcode_count(&small, "store"), 2, "{small}");
+        assert_eq!(clif_opcode_count(&small, "call"), 0, "{small}");
+    }
+
+    #[test]
+    fn volatile_local_character_array_string_keeps_element_stores_bounded() {
+        let clif = clif_for_first_function(
+            "void f(void){ volatile char buf[4096]=\"x\"; (void)buf[4095]; }",
+        );
+        assert!(!clif.contains("memset"), "{clif}");
+        assert_eq!(clif_opcode_count(&clif, "call"), 0, "{clif}");
+        let stores = clif_opcode_count(&clif, "store");
+        assert!(stores <= 4, "{stores} stores\n{clif}");
+        assert!(clif.contains("volatile"), "{clif}");
     }
 
     #[test]

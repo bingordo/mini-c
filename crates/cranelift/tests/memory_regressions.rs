@@ -238,6 +238,68 @@ fn local_character_array_from_string_emits_elf() {
 }
 
 #[test]
+fn local_character_array_string_data_and_volatile_tail_match_expected_bytes() {
+    let source = r#"
+        static int verify_x_fill(const char *bytes, unsigned long count) {
+            if (bytes[0] != 'x') return 1;
+            for (unsigned long i = 1; i < count; ++i) {
+                if (bytes[i] != 0) return 1;
+            }
+            return 0;
+        }
+        int main(void) {
+            char a3[3] = "x";
+            char a256[256] = "x";
+            char a257[257] = "x";
+            char a4096[4096] = "x";
+            char exact_nul[4] = "abc";
+            char exact_no_nul[3] = "abc";
+            char embedded[8] = "a\0b";
+            char empty[4] = "";
+            volatile char volatile4096[4096] = "x";
+            struct S { char a[8]; char b[8]; };
+            struct S s = { .a = "hi", .a[5] = 'x', .b = "ok" };
+            if (sizeof(a3) != 3 || sizeof(a256) != 256 ||
+                sizeof(a257) != 257 || sizeof(a4096) != 4096) return 1;
+            if (verify_x_fill(a3, 3) || verify_x_fill(a256, 256) ||
+                verify_x_fill(a257, 257) || verify_x_fill(a4096, 4096)) return 2;
+            if (exact_nul[0] != 'a' || exact_nul[1] != 'b' ||
+                exact_nul[2] != 'c' || exact_nul[3] != 0) return 3;
+            if (exact_no_nul[0] != 'a' || exact_no_nul[1] != 'b' ||
+                exact_no_nul[2] != 'c') return 4;
+            if (embedded[0] != 'a' || embedded[1] != 0 || embedded[2] != 'b' ||
+                embedded[3] != 0 || embedded[7] != 0) return 5;
+            if (empty[0] != 0 || empty[3] != 0) return 6;
+            if (s.a[0] != 'h' || s.a[1] != 'i' || s.a[2] != 0 ||
+                s.a[3] != 0 || s.a[4] != 0 || s.a[5] != 'x' ||
+                s.a[6] != 0 || s.a[7] != 0) return 7;
+            if (s.b[0] != 'o' || s.b[1] != 'k' || s.b[2] != 0 ||
+                s.b[3] != 0 || s.b[4] != 0 || s.b[5] != 0 ||
+                s.b[6] != 0 || s.b[7] != 0) return 8;
+            if (volatile4096[0] != 'x') return 9;
+            for (unsigned long i = 1; i < 4096; ++i) {
+                if (volatile4096[i] != 0) return 10;
+            }
+            return 0;
+        }
+    "#;
+    let object = compile_source(source).expect("local string arrays emit ELF");
+    let dir = std::env::temp_dir().join(format!(
+        "minic-local-string-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("native.o"), object).unwrap();
+    let link = Command::new("cc").current_dir(&dir)
+        .args(["native.o", "-o", "oracle"]).output().unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(dir.join("oracle")).status().unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(run.success(), "local string initializer executable returned {run}");
+}
+
+#[test]
 fn rejects_oversized_character_array_initializer() {
     let err=compile_source(r#"char text[2]="abc"; int main(void) { return text[0]; }"#)
         .unwrap_err();
