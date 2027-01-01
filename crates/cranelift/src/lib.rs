@@ -643,6 +643,7 @@ pub struct Compiler {
 #[cfg(test)]
 thread_local! {
     static CFG_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ENTRY_FACT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Compiler {
@@ -1218,13 +1219,15 @@ impl Compiler {
             let labels = label_names.into_iter()
                 .map(|name| (name, builder.create_block()))
                 .collect();
+            let mut entry_facts = HashMap::new();
+            plan_entry_facts(&function.body, &referenced_labels, &mut entry_facts);
             let mut lower = Lower {
                 module: &mut self.module, functions: &self.functions,
                 vararg_thunks: &mut self.vararg_thunks,
                 data: &mut self.data,
                 strings: &mut self.strings,
                 scopes: vec![HashMap::new()], loops: Vec::new(), breaks: Vec::new(),
-                switch_labels: Vec::new(), labels, referenced_labels,
+                switch_labels: Vec::new(), labels, referenced_labels, entry_facts,
                 result_ty: match &function.signature {
                     CType::Function { result, .. } => result.as_ref().clone(),
                     _ => return Err("function signature expected".into()),
@@ -1549,6 +1552,84 @@ enum Local {
     External(ExternalObject),
 }
 
+#[derive(Clone, Copy, Default)]
+struct EntryFacts {
+    referenced_label: bool,
+    active_switch_case: bool,
+}
+
+/// Every checked statement node's address is stable for the duration of
+/// lowering this immutable function body. The pointer is only an identity key
+/// and is never dereferenced.
+fn checked_stmt_id(stmt: &CheckedStmt) -> usize {
+    stmt as *const CheckedStmt as usize
+}
+
+/// Compute once per function whether each statement subtree contains an
+/// incoming goto label or a case/default owned by the innermost enclosing
+/// switch. A nested switch owns its own case namespace: it does not propagate
+/// active_switch_case to an outer query, but its children still receive facts
+/// for lowering inside that nested switch.
+fn plan_entry_facts(
+    stmt: &CheckedStmt,
+    referenced_labels: &HashSet<String>,
+    facts: &mut HashMap<usize, EntryFacts>,
+) -> EntryFacts {
+    #[cfg(test)]
+    ENTRY_FACT_VISITS.with(|count| count.set(count.get() + 1));
+    let mut result = EntryFacts::default();
+    match stmt {
+        CheckedStmt::Label { name, body } => {
+            result.referenced_label = referenced_labels.contains(name);
+            let body = plan_entry_facts(body, referenced_labels, facts);
+            result.referenced_label |= body.referenced_label;
+            result.active_switch_case = body.active_switch_case;
+        }
+        CheckedStmt::Block(stmts) => {
+            for stmt in stmts {
+                let child = plan_entry_facts(stmt, referenced_labels, facts);
+                result.referenced_label |= child.referenced_label;
+                result.active_switch_case |= child.active_switch_case;
+            }
+        }
+        CheckedStmt::If { then, otherwise, .. } => {
+            let then = plan_entry_facts(then, referenced_labels, facts);
+            result.referenced_label |= then.referenced_label;
+            result.active_switch_case |= then.active_switch_case;
+            if let Some(otherwise) = otherwise {
+                let otherwise = plan_entry_facts(otherwise, referenced_labels, facts);
+                result.referenced_label |= otherwise.referenced_label;
+                result.active_switch_case |= otherwise.active_switch_case;
+            }
+        }
+        CheckedStmt::While { body, .. } | CheckedStmt::DoWhile { body, .. } => {
+            result = plan_entry_facts(body, referenced_labels, facts);
+        }
+        CheckedStmt::For(for_loop) => {
+            if let Some(init) = &for_loop.init {
+                let init = plan_entry_facts(init, referenced_labels, facts);
+                result.referenced_label |= init.referenced_label;
+                result.active_switch_case |= init.active_switch_case;
+            }
+            let body = plan_entry_facts(&for_loop.body, referenced_labels, facts);
+            result.referenced_label |= body.referenced_label;
+            result.active_switch_case |= body.active_switch_case;
+        }
+        CheckedStmt::Switch { body, .. } => {
+            let body = plan_entry_facts(body, referenced_labels, facts);
+            result.referenced_label = body.referenced_label;
+        }
+        CheckedStmt::Case { body, .. } | CheckedStmt::Default(body) => {
+            let body = plan_entry_facts(body, referenced_labels, facts);
+            result.referenced_label = body.referenced_label;
+            result.active_switch_case = true;
+        }
+        _ => {}
+    }
+    facts.insert(checked_stmt_id(stmt), result);
+    result
+}
+
 struct Lower<'a> {
     module: &'a mut ObjectModule,
     functions: &'a HashMap<String, KnownFunction>,
@@ -1566,6 +1647,8 @@ struct Lower<'a> {
     labels: HashMap<String, ir::Block>,
     /// Only these labels can revive code after an unconditional terminator.
     referenced_labels: HashSet<String>,
+    /// Per-statement subtree facts planned once before lowering.
+    entry_facts: HashMap<usize, EntryFacts>,
     result_ty: CType,
     /// The caller-owned return object for a MEMORY-class aggregate.
     sret_address: Option<Value>,
@@ -3158,14 +3241,6 @@ impl Lower<'_> {
         }
     }
 
-    /// Switch dispatch targets source case nodes, even when a case is nested
-    /// under an if/loop/compound statement. Every node's address is stable for
-    /// the duration of lowering this immutable checked function body. The
-    /// pointer is used only as an identity key and is never dereferenced.
-    fn checked_stmt_id(stmt: &CheckedStmt) -> usize {
-        stmt as *const CheckedStmt as usize
-    }
-
     /// Source labels are CFG entry blocks. Evaluate the controlling expression
     /// exactly once, then dispatch to the matching node (or default/exit).
     /// Ordinary switch-body entry is intentionally disconnected: C dispatch
@@ -3194,7 +3269,7 @@ impl Lower<'_> {
         let mut default = None;
         for (source, value) in source_labels {
             let block = b.create_block();
-            label_blocks.insert(Self::checked_stmt_id(source), block);
+            label_blocks.insert(checked_stmt_id(source), block);
             if let Some(value) = value {
                 cases.push((value, block));
             } else {
@@ -3251,51 +3326,22 @@ impl Lower<'_> {
         }
     }
 
+    fn entry_facts(&self, stmt: &CheckedStmt) -> EntryFacts {
+        self.entry_facts.get(&checked_stmt_id(stmt)).copied().unwrap_or_default()
+    }
+
     /// Is a case/default targeted by the innermost active switch dispatch in
     /// this statement subtree? Ignore case labels owned by a nested switch.
     fn contains_active_switch_case(&self, stmt: &CheckedStmt) -> bool {
-        let Some(mapping) = self.switch_labels.last() else { return false };
-        fn walk(stmt: &CheckedStmt, mapping: &HashMap<usize, ir::Block>) -> bool {
-            match stmt {
-                CheckedStmt::Case { body, .. } | CheckedStmt::Default(body) =>
-                    mapping.contains_key(&Lower::checked_stmt_id(stmt)) || walk(body, mapping),
-                CheckedStmt::Block(stmts) => stmts.iter().any(|stmt| walk(stmt, mapping)),
-                CheckedStmt::Label { body, .. } => walk(body, mapping),
-                CheckedStmt::If { then, otherwise, .. } =>
-                    walk(then, mapping) ||
-                        otherwise.as_ref().is_some_and(|s| walk(s, mapping)),
-                CheckedStmt::While { body, .. } | CheckedStmt::DoWhile { body, .. } =>
-                    walk(body, mapping),
-                CheckedStmt::For(for_loop) =>
-                    for_loop.init.as_ref().is_some_and(|s| walk(s, mapping))
-                    || walk(&for_loop.body, mapping),
-                CheckedStmt::Switch { .. } => false,
-                _ => false,
-            }
-        }
-        walk(stmt, mapping)
+        self.switch_labels.last().is_some_and(|mapping| !mapping.is_empty())
+            && self.entry_facts(stmt).active_switch_case
     }
 
     /// Does this subtree have an ordinary C label targeted by a goto?
     /// A goto can enter a switch without evaluating its control expression;
     /// case/default dispatch remains independent and scoped per switch.
     fn contains_referenced_label(&self, stmt: &CheckedStmt) -> bool {
-        match stmt {
-            CheckedStmt::Label { name, body } =>
-                self.referenced_labels.contains(name) || self.contains_referenced_label(body),
-            CheckedStmt::Block(stmts) => stmts.iter()
-                .any(|stmt| self.contains_referenced_label(stmt)),
-            CheckedStmt::If { then, otherwise, .. } =>
-                self.contains_referenced_label(then)
-                    || otherwise.as_ref().is_some_and(|s| self.contains_referenced_label(s)),
-            CheckedStmt::While { body, .. } | CheckedStmt::DoWhile { body, .. }
-            | CheckedStmt::Switch { body, .. } | CheckedStmt::Case { body, .. }
-            | CheckedStmt::Default(body) => self.contains_referenced_label(body),
-            CheckedStmt::For(for_loop) =>
-                for_loop.init.as_ref().is_some_and(|s| self.contains_referenced_label(s))
-                    || self.contains_referenced_label(&for_loop.body),
-            _ => false,
-        }
+        self.entry_facts(stmt).referenced_label
     }
 
     /// Lower a lexical block even if it has no natural incoming fallthrough:
@@ -3596,7 +3642,7 @@ impl Lower<'_> {
             CheckedStmt::Switch { control, body } => self.switch_statement(b, control, body),
             CheckedStmt::Case { body, .. } | CheckedStmt::Default(body) => {
                 let target = self.switch_labels.last()
-                    .and_then(|scope| scope.get(&Lower::checked_stmt_id(stmt)))
+                    .and_then(|scope| scope.get(&checked_stmt_id(stmt)))
                     .copied()
                     .ok_or("native case/default label has no switch dispatch block")?;
                 b.ins().jump(target, &[]);
@@ -3646,6 +3692,14 @@ mod tests {
 
     fn cfg_rebuilds() -> usize {
         super::CFG_REBUILDS.with(std::cell::Cell::get)
+    }
+
+    fn reset_entry_fact_visits() {
+        super::ENTRY_FACT_VISITS.with(|count| count.set(0));
+    }
+
+    fn entry_fact_visits() -> usize {
+        super::ENTRY_FACT_VISITS.with(std::cell::Cell::get)
     }
 
     fn clif_opcode_count(clif: &str, opcode: &str) -> usize {
@@ -3806,6 +3860,43 @@ mod tests {
             "int f(int x) { switch(x) {case 1: goto done; case 2: done: return 2;} return 0; }",
         ] {
             compile_source(source).unwrap_or_else(|why| panic!("{why}: {source}"));
+        }
+    }
+
+    #[test]
+    fn nested_unreachable_compound_goto_planning_is_linear() {
+        let source = |depth: usize| {
+            let mut nested = String::from("L: return 1;");
+            for _ in 0..depth {
+                nested = format!("{{ {nested} }}");
+            }
+            format!("int f(void) {{ goto L; {nested} }}")
+        };
+        let measure = |depth| {
+            reset_entry_fact_visits();
+            compile_source(&source(depth)).unwrap();
+            entry_fact_visits()
+        };
+        let depth4 = measure(4);
+        let depth8 = measure(8);
+        let depth16 = measure(16);
+        // Entry facts are planned once per statement node: each doubling of
+        // the compound depth adds exactly the new nodes instead of rescanning
+        // all enclosing subtrees (the old repeated walk visits d+(d-1)+...,
+        // e.g. 136 compound nodes at depth 16 and 528 at depth 32).
+        assert_eq!(depth8 - depth4, 4);
+        assert_eq!(depth16 - depth8, 8);
+        assert!(depth16 <= 24, "depth16 visits = {depth16}");
+    }
+
+    #[test]
+    fn nested_switch_entry_facts_preserve_case_ownership() {
+        for source in [
+            "int f(int x, int y) { switch (x) { case 0: switch (y) { case 1: return 3; default: return 5; } case 1: return 7; default: return 9; } }",
+            "int f(int x) { goto L; switch (x) { case 0: switch (x) { default: return 1; } L: return 2; default: return 3; } }",
+            "int f(int x) { goto L; { { L: return x; } } }",
+        ] {
+            compile_source(source).unwrap_or_else(|error| panic!("{source}: {error}"));
         }
     }
 
