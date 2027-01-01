@@ -65,11 +65,12 @@ pub mod stream;
 mod parser_tokens;
 pub use parser_tokens::CppTokens;
 
-/// C99 preprocessing with a source-location-preserving text adapter.
+/// C preprocessing with a source-location-preserving text adapter.
 ///
 /// The caller passes the same OS arguments used by the external frontend:
-/// -E, -I<path>, -D<name>[=<value>] and -U<name>. Unknown flags fail closed.
-/// This function never launches an external C preprocessor or shell.
+/// -E, -std=<standard>, -I<path>, -D<name>[=<value>] and -U<name>. Unknown
+/// flags fail closed. This function never launches an external C preprocessor
+/// or shell.
 fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options, String> {
     let mut opts = rcc_session::Options::default();
     // Hosted-mode include discovery is done by the adapter, not by
@@ -107,6 +108,17 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options
             raw
         };
         if arg == "-E" {
+            continue;
+        }
+        if let Some(standard) = arg.strip_prefix("-std=") {
+            opts.language_standard = match standard {
+                "c99" | "gnu99" => rcc_session::LanguageStandard::C99,
+                "c11" | "gnu11" => rcc_session::LanguageStandard::C11,
+                "c17" | "gnu17" | "c18" | "gnu18" => rcc_session::LanguageStandard::C17,
+                _ => return Err(format!(
+                    "unsupported internal preprocessor option {arg:?}; use --cpp=cc for this switch"
+                )),
+            };
             continue;
         }
         if let Some(arch @ ("x86_64" | "aarch64")) = arg.strip_prefix("--cpp-target=") {
@@ -1053,5 +1065,35 @@ int zba;
         assert_eq!(origin.line, 4);
         let tokens = mini_c_syntax::lexer::scan(&output).unwrap();
         assert!(tokens.iter().any(|tok| tok.text == "17"));
+    }
+
+    #[test]
+    fn language_standard_options_select_matching_predefined_version() {
+        assert_eq!(
+            options_from_args(&[OsString::from("-E")]).unwrap().language_standard,
+            rcc_session::LanguageStandard::C99,
+        );
+        for (flag, expected, version) in [
+            ("-std=c99", rcc_session::LanguageStandard::C99, "199901L"),
+            ("-std=gnu99", rcc_session::LanguageStandard::C99, "199901L"),
+            ("-std=c11", rcc_session::LanguageStandard::C11, "201112L"),
+            ("-std=gnu11", rcc_session::LanguageStandard::C11, "201112L"),
+            ("-std=c17", rcc_session::LanguageStandard::C17, "201710L"),
+            ("-std=gnu17", rcc_session::LanguageStandard::C17, "201710L"),
+            ("-std=c18", rcc_session::LanguageStandard::C17, "201710L"),
+            ("-std=gnu18", rcc_session::LanguageStandard::C17, "201710L"),
+        ] {
+            let opts = options_from_args(&[OsString::from(flag)]).unwrap();
+            assert_eq!(opts.language_standard, expected, "{flag}");
+            let dump = predefined_macro_dump(&[
+                OsString::from("--cpp-target=x86_64"),
+                OsString::from("-nostdinc"),
+                OsString::from(flag),
+            ]).unwrap();
+            let line = format!("#define __STDC_VERSION__ {version}");
+            assert!(dump.lines().any(|entry| entry == line), "{flag}: {dump}");
+        }
+        let error = options_from_args(&[OsString::from("-std=c23")]).unwrap_err();
+        assert!(error.contains("unsupported internal preprocessor option"), "{error}");
     }
 }

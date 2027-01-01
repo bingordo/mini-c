@@ -167,6 +167,100 @@
     }
 
     #[test]
+    fn parse_options_forwards_language_standard_to_all_cpp_modes() {
+        for executable in ["internal", "internal-stream", "cc"] {
+            for (flag, expected) in [
+                (None, "-std=c11"),
+                (Some("-std=c11"), "-std=c11"),
+                (Some("-std=gnu11"), "-std=gnu11"),
+                (Some("-std=c99"), "-std=c99"),
+                (Some("-std=gnu99"), "-std=gnu99"),
+                (Some("-std=c17"), "-std=c17"),
+            ] {
+                let mut args = vec!["check".to_owned(), format!("--cpp={executable}")];
+                if let Some(flag) = flag { args.push(flag.to_owned()); }
+                args.push("source.c".to_owned());
+                let options = parse_options(args).unwrap();
+                let config = options.cpp.unwrap();
+                assert_eq!(config.executable, OsString::from(executable));
+                assert_eq!(config.args.last(), Some(&OsString::from(expected)),
+                    "{executable} {flag:?}");
+                assert_eq!(options.mode, GnuExtensions::from_std_flag(expected).unwrap(),
+                    "{executable} {flag:?}");
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-cpp")]
+    #[test]
+    fn cli_language_standard_predefines_match_internal_stream_and_external_cpp() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-standard-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c11_path = dir.join("c11.c");
+        let c99_path = dir.join("c99.c");
+        std::fs::write(&c11_path, concat!(
+            "#if __STDC_VERSION__ < 201112L\n",
+            "#error requested C11 not active\n",
+            "#endif\n",
+            "int c11_ok = __STDC_VERSION__ == 201112L;\n",
+        )).unwrap();
+        std::fs::write(&c99_path, concat!(
+            "#if __STDC_VERSION__ != 199901L\n",
+            "#error requested C99 not active\n",
+            "#endif\n",
+            "int c99_ok = __STDC_VERSION__ == 199901L;\n",
+        )).unwrap();
+        let mut modes = vec!["internal", "internal-stream"];
+        if std::process::Command::new("cc").arg("--version").output().is_ok() {
+            modes.push("cc");
+        }
+        for cpp in modes {
+            for (path, flag, expected_ok) in [
+                (&c11_path, None, true),
+                (&c11_path, Some("-std=c11"), true),
+                (&c11_path, Some("-std=gnu11"), true),
+                (&c11_path, Some("-std=c99"), false),
+                (&c11_path, Some("-std=gnu99"), false),
+                (&c99_path, None, false),
+                (&c99_path, Some("-std=c11"), false),
+                (&c99_path, Some("-std=gnu11"), false),
+                (&c99_path, Some("-std=c99"), true),
+                (&c99_path, Some("-std=gnu99"), true),
+            ] {
+                let mut args = vec!["check".to_owned(), format!("--cpp={cpp}")];
+                if let Some(flag) = flag { args.push(flag.to_owned()); }
+                args.push(path.to_string_lossy().into_owned());
+                let options = parse_options(args).unwrap();
+                let result = check_with_mode(
+                    path.to_str().unwrap(), options.cpp.as_ref(),
+                    &options.warnings, options.mode,
+                );
+                assert_eq!(result.is_ok(), expected_ok,
+                    "{cpp} {flag:?} {}: {result:?}",
+                    path.file_name().unwrap().to_string_lossy());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "internal-cpp")]
+    #[test]
+    fn cli_dump_predefined_honors_language_standard() {
+        let dump = |flag: &str| preprocess::internal_rcc::predefined_macro_dump(&[
+            OsString::from("--cpp-target=x86_64"),
+            OsString::from("-nostdinc"),
+            OsString::from(flag),
+        ]).unwrap();
+        assert!(dump("-std=c11").lines().any(|line| line == "#define __STDC_VERSION__ 201112L"));
+        assert!(dump("-std=gnu11").lines().any(|line| line == "#define __STDC_VERSION__ 201112L"));
+        assert!(dump("-std=c99").lines().any(|line| line == "#define __STDC_VERSION__ 199901L"));
+    }
+
+    #[test]
     fn shadow_warning_is_promoted_to_error_only_when_requested() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let path = std::env::temp_dir().join(format!("mini-c-shadow-{}-{}.c",

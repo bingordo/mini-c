@@ -60,7 +60,7 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, Stri
     let output = output.ok_or("missing --emit-obj OUTPUT.o")?;
     let mut cpp=cpp.finish()?;
     if let Some(config)=&mut cpp {
-        if config.executable!="internal" {config.args.push(std_flag.into());}
+        config.args.push(std_flag.into());
     }
     Ok(Options {
         output,

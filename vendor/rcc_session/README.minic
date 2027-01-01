@@ -1,3 +1,4 @@
 Vendored from noname0310/rcc at aa7ba4115a986cd533965ae297de6490315c35cb (crates/rcc_session).
 Upstream license: MIT OR Apache-2.0, as declared by its workspace.
-Source and tests are unchanged; manifest dependencies are made explicit so downstream Cargo workspaces use the same local rcc types.
+Source and tests are unchanged apart from the `LanguageStandard::C17` variant below; manifest dependencies are made explicit so downstream Cargo workspaces use the same local rcc types.
+Mini-C adds `LanguageStandard::C17` (`201710L`) alongside upstream C99/C11 so accepted `-std=c17`/`-std=c18` spellings expose the matching predefined version.
