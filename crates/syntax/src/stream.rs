@@ -2,7 +2,7 @@
 //!
 //! This interface deliberately does not retain a translation-unit AST. A parser
 //! can hand off a completed function and immediately reclaim its syntax tree.
-use crate::ast::{Decl, Function, Type};
+use crate::ast::{Decl, Function, StaticAssert, Type};
 
 /// One completed external declaration or function definition.
 #[derive(Debug, Clone, PartialEq)]
@@ -10,6 +10,7 @@ pub enum ExternalItem {
     Declaration(Decl),
     Typedef(Decl),
     Tag(Type),
+    StaticAssert(StaticAssert),
     Function(Function),
 }
 
@@ -25,6 +26,8 @@ pub trait ItemSink {
     }
     /// Tag-only declarations do not create ordinary object symbols.
     fn tag(&mut self, _: Type) -> Result<(), Self::Error> { Ok(()) }
+    /// Compile-time assertions produce diagnostics but no emitted object.
+    fn static_assert(&mut self, _: StaticAssert) -> Result<(), Self::Error> { Ok(()) }
 }
 
 /// A source of one parsed item at a time. The parser owns any lookahead and
@@ -46,6 +49,9 @@ where
             ExternalItem::Declaration(decl) => sink.declaration(decl).map_err(StreamError::Sink)?,
             ExternalItem::Typedef(decl) => sink.typedef(decl).map_err(StreamError::Sink)?,
             ExternalItem::Tag(ty) => sink.tag(ty).map_err(StreamError::Sink)?,
+            ExternalItem::StaticAssert(assertion) => {
+                sink.static_assert(assertion).map_err(StreamError::Sink)?
+            }
             ExternalItem::Function(function) => {
                 sink.function(function).map_err(StreamError::Sink)?
             }

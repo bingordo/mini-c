@@ -1,6 +1,6 @@
 //! Incremental parser for the first supported subset of external declarations.
 //! Each complete function body is returned separately; earlier bodies are not retained.
-use crate::ast::{AsmOperand, BinOp, Decl, Designator, Expr, FloatRank, Function, MemberAlignment, Qualifiers, Span, Stmt, StorageClass, SymbolAttributes, SymbolVisibility, TagKind, Type, UnOp};
+use crate::ast::{AsmOperand, BinOp, Decl, Designator, Expr, FloatRank, Function, MemberAlignment, Qualifiers, Span, StaticAssert, Stmt, StorageClass, SymbolAttributes, SymbolVisibility, TagKind, Type, UnOp};
 use crate::diag::{Diagnostic, DiagnosticCode};
 use crate::lexer::{BorrowedParserTokenSource, ParserToken, ParserTokenSource, Scanner, TokenKind, TokenSource};
 use crate::stream::{ExternalItem, ItemSource};
@@ -254,7 +254,8 @@ impl<'a> Parser<'a> {
     /// A declaration may also begin with a storage class or GNU auto type.
     fn is_declaration_start(&self, token:&ParserToken<'_>)->bool {
         self.is_type_start(token) || matches!(token.text.as_ref(),
-            "typedef" | "static" | "extern" | "register" | "__auto_type")
+            "typedef" | "static" | "extern" | "register" | "__auto_type"
+            | "_Static_assert")
     }
 
     /// Return the declarator-start span when a file-scope declaration omits
@@ -2111,6 +2112,7 @@ impl<'a> Parser<'a> {
             "do" => self.parse_do_statement(),
             "break" => { self.take()?; self.expect(";")?; Ok(Stmt::Break) }
             "continue" => { self.take()?; self.expect(";")?; Ok(Stmt::Continue) }
+            "_Static_assert" => self.parse_static_assert().map(Stmt::StaticAssert),
             "typedef" => { self.take()?; self.parse_declaration_statement(true) },
             "static" | "extern" | "register" | "__auto_type" | "typeof" | "__typeof" | "__typeof__" => self.parse_declaration_statement(false),
             "struct" | "union" | "enum" => self.parse_single_tag_or_decl(),
@@ -2132,6 +2134,41 @@ impl<'a> Parser<'a> {
             _ if token.kind == TokenKind::TypedefName => self.parse_declaration_statement(false),
             _ => { let expr = self.parse_expr()?; self.expect(";")?; Ok(Stmt::Expr(Some(expr))) }
         }
+    }
+
+    /// Parse a C11 static assertion declaration, including its semicolon.
+    #[inline(never)]
+    fn parse_static_assert(&mut self) -> Result<StaticAssert, Diagnostic> {
+        let keyword = self.take()?.expect("peeked _Static_assert");
+        self.expect("(")?;
+        let condition = self.parse_conditional()?;
+        self.expect(",")?;
+        let first = self.take()?.ok_or_else(|| Diagnostic::coded(
+            self.eof_span(), DiagnosticCode::SyntaxExpectedToken,
+            "expected string literal in _Static_assert"))?;
+        if first.kind != TokenKind::String {
+            return Err(Diagnostic::coded(first.span, DiagnosticCode::SyntaxExpectedToken,
+                "_Static_assert requires a string literal message"));
+        }
+        let mut message = crate::string_literal::decode_narrow_string(first.text.as_ref())
+            .map_err(|reason| Diagnostic::coded(
+                first.span, DiagnosticCode::LexicalInvalidCharacter, reason))?;
+        message.pop();
+        while matches!(self.peek()?, Some(next) if next.kind == TokenKind::String) {
+            let next = self.take()?.expect("peeked string token");
+            let mut fragment = crate::string_literal::decode_narrow_string(next.text.as_ref())
+                .map_err(|reason| Diagnostic::coded(
+                    next.span, DiagnosticCode::LexicalInvalidCharacter, reason))?;
+            fragment.pop();
+            message.extend(fragment);
+        }
+        self.expect(")")?;
+        let end = self.expect(";")?.span.hi;
+        Ok(StaticAssert {
+            condition,
+            message,
+            span: Span { lo: keyword.span.lo, hi: end },
+        })
     }
 
     /// Keep the large declaration/initializer temporaries out of all other
@@ -2313,6 +2350,10 @@ impl<'a> Parser<'a> {
         // this same block so later statements can use every name.
         if matches!(token.text.as_ref(), "struct" | "union" | "enum") {
             statements.extend(self.parse_tag_or_decl()?);
+            return Ok(());
+        }
+        if token.text.as_ref() == "_Static_assert" {
+            statements.push(Stmt::StaticAssert(self.parse_static_assert()?));
             return Ok(());
         }
         let declaration = if token.text.as_ref() == "typedef" {
@@ -2817,6 +2858,9 @@ impl Parser<'_> {
                     DiagnosticCode::SyntaxInvalidDeclaration,
                     "GNU __extension__ requires a following declaration"));
             }
+        }
+        if self.peek()?.is_some_and(|t| t.text.as_ref() == "_Static_assert") {
+            return Ok(Some(ExternalItem::StaticAssert(self.parse_static_assert()?)));
         }
         let mut prefix_attributes = SymbolAttributes::default();
         while self.peek()?.is_some_and(|t| matches!(t.text.as_ref(), "__attribute__" | "__attribute")) {

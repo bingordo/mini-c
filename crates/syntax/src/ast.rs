@@ -207,6 +207,15 @@ pub struct AsmOperand {
     pub expr: Expr,
     pub span: Span,
 }
+/// C11 `_Static_assert(condition, "message");` at file or block scope.
+/// The condition must reduce to an integer constant expression in sema.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaticAssert {
+    pub condition: Expr,
+    /// Decoded message bytes without the terminating NUL.
+    pub message: Vec<u8>,
+    pub span: Span,
+}
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Block(Vec<Stmt>),
@@ -214,6 +223,7 @@ pub enum Stmt {
     Typedef(Decl),
     /// A standalone tag declaration or definition without an object declarator.
     Tag(Type),
+    StaticAssert(StaticAssert),
     Expr(Option<Expr>),
     /// GNU basic asm statement. A separate declaration-asm-label parser handles
     /// ELF symbol aliases; this is executable code and must never be discarded.
