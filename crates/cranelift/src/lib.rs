@@ -640,6 +640,11 @@ pub struct Compiler {
     memset: Option<FuncId>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static CFG_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Compiler {
     pub fn new() -> Result<Self> {
         if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
@@ -1103,6 +1108,8 @@ impl Compiler {
     fn block_reachable_from_entry(
         function: &ir::Function, entry: ir::Block, target: ir::Block,
     ) -> bool {
+        #[cfg(test)]
+        CFG_REBUILDS.with(|count| count.set(count.get() + 1));
         let cfg = cranelift_codegen::flowgraph::ControlFlowGraph::with_function(function);
         let mut visited = HashSet::new();
         let mut worklist = vec![entry];
@@ -1289,22 +1296,27 @@ impl Compiler {
             }
             let live = lower.statement(&mut builder, &function.body)?;
             if live {
-                let end = builder.current_block()
-                    .ok_or("native lowering has no current end block")?;
-                if !Self::block_reachable_from_entry(builder.func, entry, end) {
-                    // Lowering a dead if/loop/switch around an externally
-                    // referenced label can create a syntactically live exit.
-                    // Terminate it for Cranelift, but do not treat it as an
-                    // actual missing return from the function entry.
-                    builder.ins().trap(ir::TrapCode::unwrap_user(1));
-                } else if lower.result_ty == CType::Void {
+                if lower.result_ty == CType::Void {
+                    // A reachable path just returns, and returning in a
+                    // disconnected synthetic exit is also valid termination.
                     builder.ins().return_(&[]);
                 } else if function.name == "main" {
-                    // Reaching the closing brace of C main means return 0.
+                    // Reaching the closing brace of C main means return 0;
+                    // unreachable synthetic exits can return 0 as well.
                     let zero = builder.ins().iconst(scalar_type(&lower.result_ty)?, 0);
                     builder.ins().return_(&[zero]);
                 } else {
-                    return Err(format!("function '{}' may reach its end without a return", function.name));
+                    let end = builder.current_block()
+                        .ok_or("native lowering has no current end block")?;
+                    if !Self::block_reachable_from_entry(builder.func, entry, end) {
+                        // Lowering a dead if/loop/switch around an externally
+                        // referenced label can create a syntactically live exit.
+                        // Terminate it for Cranelift, but do not treat it as an
+                        // actual missing return from the function entry.
+                        builder.ins().trap(ir::TrapCode::unwrap_user(1));
+                    } else {
+                        return Err(format!("function '{}' may reach its end without a return", function.name));
+                    }
                 }
             }
             builder.seal_all_blocks();
@@ -3628,6 +3640,14 @@ mod tests {
         ctx.func.to_string()
     }
 
+    fn reset_cfg_rebuilds() {
+        super::CFG_REBUILDS.with(|count| count.set(0));
+    }
+
+    fn cfg_rebuilds() -> usize {
+        super::CFG_REBUILDS.with(std::cell::Cell::get)
+    }
+
     fn clif_opcode_count(clif: &str, opcode: &str) -> usize {
         clif.lines().filter(|line| {
             let line = line.split(';').next().unwrap_or("").trim();
@@ -3804,10 +3824,63 @@ mod tests {
     }
 
     #[test]
+    fn implicit_void_and_main_returns_skip_cfg_rebuilds() {
+        reset_cfg_rebuilds();
+        let source = concat!(
+            "extern void use(int); ",
+            "void empty(void) {} ",
+            "void branch(int x) { if (x) use(x); } ",
+            "void void_dead_goto(void) { goto inside; if (0) { inside: return; } } ",
+            "void void_dead_case(void) { goto inside; switch (0) { case 0: inside: return; } } ",
+            "int terminated(int x) { if (x) return 1; return 0; } ",
+            "int dead_goto(int x) { goto inside; if (0) { inside: return x; } } ",
+            "int dead_case(int x) { goto inside; switch (0) { case 0: inside: return x; } } ",
+            "int main(void) { int x = 1; if (x) { } }"
+        );
+        compile_source(source).expect("mixed implicit-return TU");
+        // Only the two non-void non-main functions with unreachable lexical
+        // exits need entry-rooted CFG reachability.
+        assert_eq!(cfg_rebuilds(), 2);
+    }
+
+    #[test]
+    fn void_and_main_fallthrough_terminate_without_cfg_trap() {
+        reset_cfg_rebuilds();
+        for source in [
+            "void f(void) {}",
+            "void f(int x) { if (x) { int y = x + 1; (void)y; } }",
+            "void f(void) { goto inside; if (0) { inside: return; } }",
+            "void f(void) { goto inside; switch (0) { case 0: inside: return; } }",
+            "void f(int x) { goto inside; while (x) { inside: if (x > 1) break; x = x + 1; } }",
+        ] {
+            let clif = clif_for_first_function(source);
+            assert_eq!(clif_opcode_count(&clif, "trap"), 0, "{source}: {clif}");
+            assert!(clif_opcode_count(&clif, "return") >= 1, "{source}: {clif}");
+        }
+        let main = clif_for_first_function("int main(void) { int x = 1; if (x) { } }");
+        assert_eq!(clif_opcode_count(&main, "trap"), 0, "{main}");
+        assert!(clif_opcode_count(&main, "return") >= 1, "{main}");
+        let main_dead = clif_for_first_function(
+            "int main(void) { goto inside; if (0) { inside: return 11; } }",
+        );
+        assert_eq!(clif_opcode_count(&main_dead, "trap"), 0, "{main_dead}");
+        assert_eq!(clif_opcode_count(&main_dead, "return"), 2, "{main_dead}");
+        // Non-void fallthrough still uses CFG reachability and traps its
+        // disconnected synthetic exit instead of reporting a missing return.
+        let dead_int = clif_for_first_function(
+            "int f(void) { goto inside; if (0) { inside: return 11; } }",
+        );
+        assert_eq!(clif_opcode_count(&dead_int, "trap"), 1, "{dead_int}");
+        assert_eq!(cfg_rebuilds(), 1);
+    }
+
+    #[test]
     fn native_reachable_end_still_rejects_missing_return() {
         for source in [
             "int f(int x) { if(x) return 1; }",
             "int f(int x) { if(x) goto inside; return 1; while(x) { inside: if(x==2) return 2; break; } }",
+            "int f(int x) { switch (x) { case 1: return 1; default: break; } }",
+            "int f(int x) { goto end; end: if (x) return 1; }",
         ] {
             let error = compile_source(source).unwrap_err();
             assert!(error.contains("may reach its end without a return"), "{error}: {source}");

@@ -102,7 +102,9 @@ statements, allows switch dispatches to jump over local declarations,
 and preserves ordinary function-scoped goto labels, including jumps
 entering a switch. Runtime comparisons against GCC exercise these cases;
 switch dispatch currently uses comparator chains rather than dense
-jump tables. The final-return gate is based on CFG reachability.
+jump tables. Void fallthrough and implicit `main` returns terminate directly;
+the non-void missing-return gate uses CFG reachability and traps disconnected
+synthetic exits.
 
 ## Independent reference tests
 
