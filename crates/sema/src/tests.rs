@@ -6837,6 +6837,57 @@ fn asm_cpuid_contract_accepts_gcc_header_matching_constraint_ties() {
 }
 
 #[test]
+fn asm_three_output_group_rejects_signed_matching_inputs_and_preserves_readwrite_roles() {
+    for (src, expected_input) in [
+        (r#"int f(int v) { int a, b, c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "2"(v)); return a+b+c; }"#, "2"),
+        (r#"int f(int v) { int a, b, c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "02"(v)); return a+b+c; }"#, "2"),
+        (r#"int f(int v) { int a, b, c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "r"(v)); return a+b+c; }"#, "r"),
+    ] {
+        let items = check(src).expect("valid three-output GP group should pass sema");
+        let CheckedItem::Function(fun) = &items[0] else { panic!("function expected") };
+        let CheckedStmt::Block(stmts) = &fun.body else { panic!("block expected") };
+        let CheckedStmt::ExtendedAsm { outputs, inputs, .. } =
+            stmts.iter().find(|s| matches!(s, CheckedStmt::ExtendedAsm { .. }))
+                .expect("extended asm expected")
+        else { unreachable!() };
+        assert_eq!(outputs.iter().map(|o| o.constraint.as_str()).collect::<Vec<_>>(),
+            ["=r", "=r", "=r"]);
+        assert_eq!(inputs.iter().map(|i| i.constraint.as_str()).collect::<Vec<_>>(),
+            [expected_input]);
+    }
+    for src in [
+        r#"int f(int v) { int a, b, c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "+0"(v)); return a+b+c; }"#,
+        r#"int f(int v) { int a, b, c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "+1"(v)); return a+b+c; }"#,
+        r#"int f(int v) { int a, b, c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "+00"(v)); return a+b+c; }"#,
+        r#"int f(int v) { int a, b, c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "-0"(v)); return a+b+c; }"#,
+        r#"int f(int v) { int a, b, c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : " 0"(v)); return a+b+c; }"#,
+        r#"int f(int v) { int a, b, c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "0 "(v)); return a+b+c; }"#,
+        r#"int f(int v) { int a, b, c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "0x0"(v)); return a+b+c; }"#,
+        r#"int f(int v) { int a, b, c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "+r"(v)); return a+b+c; }"#,
+        r#"int f(int v) { int a, b, c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "+m"(v)); return a+b+c; }"#,
+        r#"int f(int v) { int a, b, c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "=r"(v)); return a+b+c; }"#,
+        r#"int f(int v) { int a, b, c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "3"(v)); return a+b+c; }"#,
+        r#"int f(int v) { int a, b, c; __asm__("" : "=&r"(a), "=r"(b), "=r"(c) : "0"(v)); return a+b+c; }"#,
+        r#"int f(int v) { int a, b; __asm__("" : "=r"(a), "=r"(b) : "+0"(v)); return a+b; }"#,
+    ] {
+        assert!(check(src).is_err(), "accepted signed or invalid group matching input: {src}");
+    }
+    for src in [
+        r#"int f(int x){ __asm__ volatile("addl $7,%0" : "+r"(x) : : "cc"); return x; }"#,
+        r#"int f(int *p,int v){__asm__ volatile("addl %1,%0":"+m"(*p):"r"(v):"cc");return *p;}"#,
+    ] {
+        let items = check(src).expect("valid read-write + role should still typecheck");
+        let CheckedItem::Function(fun) = &items[0] else { panic!("function expected") };
+        let CheckedStmt::Block(stmts) = &fun.body else { panic!("block expected") };
+        let CheckedStmt::ExtendedAsm { outputs, .. } =
+            stmts.iter().find(|s| matches!(s, CheckedStmt::ExtendedAsm { .. }))
+                .expect("extended asm expected")
+        else { unreachable!() };
+        assert!(matches!(outputs[0].constraint.as_str(), "+r" | "+m"));
+    }
+}
+
+#[test]
 fn asm_xgetbv_contract_accepts_only_reviewed_shape() {
     for src in [
         r#"unsigned long long f(unsigned int xcr) {

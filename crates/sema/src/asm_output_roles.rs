@@ -11,6 +11,16 @@
 //! This is source admission, not a machine register assignment. The compiler
 //! independently checks normalized roles at the TypeId boundary.
 
+/// Parse a GNU numeric matching constraint as a nonempty ASCII decimal
+/// sequence naming an output index. A leading sign, whitespace, radix prefix
+/// or other spelling is not a numeric tie.
+pub fn matching_constraint_index(text:&str)->Option<usize> {
+    if text.is_empty() || !text.bytes().all(|b|b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<usize>().ok()
+}
+
 /// Source roles of a selected two-result GP alternative.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DualGpOutputPlan {
@@ -60,7 +70,7 @@ pub fn plan_dual_gp(outputs:&[&str],inputs:&[&str])->Option<DualGpOutputPlan> {
     let input_modes=inputs[0].split(',').collect::<Vec<_>>();
     let count=input_modes.len();
     if count==0 || output_modes.iter().any(|m|m.len()!=count)
-        || input_modes.iter().any(|m|!matches!(*m,"r"|"0"|"1"))
+        || input_modes.iter().any(|m|*m!="r" && matching_constraint_index(m).is_none())
     {
         return None;
     }
@@ -76,9 +86,11 @@ pub fn plan_dual_gp(outputs:&[&str],inputs:&[&str])->Option<DualGpOutputPlan> {
         ];
         let input_tie=match input_modes[alternative] {
             "r"=>None,
-            "0"=>Some(0),
-            "1"=>Some(1),
-            _=>return None,
+            role=>{
+                let index=matching_constraint_index(role)?;
+                if index>=outputs.len() || index>u8::MAX as usize {return None;}
+                Some(index as u8)
+            }
         };
         if input_tie.is_some_and(|i|early_clobber[i as usize]) {
             return None;
@@ -126,7 +138,7 @@ pub fn plan_gp_output_group(outputs:&[&str],inputs:&[&str])->Option<GpOutputGrou
     let input=inputs[0].split(',').collect::<Vec<_>>();
     if out.iter().any(|options|options.len()!=input.len())
         || input.iter().any(|role|*role!="r"
-            && role.parse::<usize>().is_err())
+            && matching_constraint_index(role).is_none())
     {
         return None;
     }
@@ -135,7 +147,7 @@ pub fn plan_gp_output_group(outputs:&[&str],inputs:&[&str])->Option<GpOutputGrou
             "r"=>Some(false),"&r"=>Some(true),_=>None,
         }).collect::<Option<Vec<_>>>()?;
         let input_tie=if input[alternative]=="r"{None}
-            else{Some(input[alternative].parse::<usize>().ok()?)};
+            else{Some(matching_constraint_index(input[alternative])?)};
         if input_tie.is_some_and(|index|
             index>=outputs.len() || early_clobber[index]) {return None;}
         Some(GpOutputGroupPlan{early_clobber,alternative,input_tie})
@@ -261,8 +273,8 @@ pub fn plan_fixed_register_group(
     let mut used=Vec::with_capacity(inputs.len());
     for source in inputs {
         let bytes=source.as_bytes();
-        let role=if !bytes.is_empty() && bytes.iter().all(|b|b.is_ascii_digit()) {
-            FixedRegisterInput::Tie(source.parse::<usize>().ok()?)
+        let role=if let Some(output)=matching_constraint_index(source) {
+            FixedRegisterInput::Tie(output)
         } else if bytes.len()==1 {
             FixedRegisterInput::Register(fixed_register_number(bytes[0])?)
         } else {

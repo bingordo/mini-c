@@ -53,6 +53,22 @@ fn parses_more_than_two_input_operands_for_sema_validation() {
 }
 
 #[test]
+fn parses_three_outputs_and_preserves_signed_input_constraint_verbatim() {
+    let src = r#"int f(int v){int a,b,c;__asm__("" : "=r"(a), "=r"(b), "=r"(c) : "+0"(v));return a+b+c;}"#;
+    let Some(ExternalItem::Function(function)) = Parser::new(src).next_item().unwrap()
+    else { panic!("expected a C function") };
+    let Stmt::Block(stmts) = function.body else { panic!("expected function body") };
+    let Some(Stmt::ExtendedAsm { outputs, inputs, clobbers, .. }) =
+        stmts.iter().find(|item| matches!(item, Stmt::ExtendedAsm { .. }))
+    else { panic!("expected extended asm") };
+    assert_eq!(outputs.len(), 3);
+    assert!(outputs.iter().all(|operand| operand.constraint == "=r"));
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].constraint, "+0");
+    assert!(clobbers.is_empty());
+}
+
+#[test]
 fn rejects_malformed_input_delimiters() {
     for src in [
         r#"void f(int a,int b,int c){__asm__("nop"::"r"(a),"r"(b),:"memory");}"#,
