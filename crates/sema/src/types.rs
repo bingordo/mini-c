@@ -592,7 +592,7 @@ pub fn layout_union_with_pack(
         // its declared type is wider than the field.
         if unnamed {
             if let Some(width) = bit_width {
-                size = size.max((u64::from(width) + 7) / 8);
+                size = size.max(u64::from(width).div_ceil(8));
             }
             continue;
         }
