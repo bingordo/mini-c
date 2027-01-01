@@ -261,6 +261,32 @@
     }
 
     #[test]
+    fn cli_rejects_qualified_void_pointer_zero_casts() {
+        let path = std::env::temp_dir().join(format!(
+            "mini-c-qualified-void-{}.c", std::process::id(),
+        ));
+        for (source, expected) in [
+            ("void (*p)(void) = (const void *)0;\n", "incompatible assignment"),
+            ("void (*p)(void) = (volatile void *)0;\n", "incompatible assignment"),
+            ("int f(int b, int *p) { *(b ? (const void *)0 : p) = 7; return 1; }\n",
+             "cannot dereference void pointer"),
+            ("int f(int b, int *p) { *(b ? (volatile void *)0 : p) = 7; return 1; }\n",
+             "cannot dereference void pointer"),
+        ] {
+            std::fs::write(&path, source).unwrap();
+            let error = check(path.to_str().unwrap(), None).unwrap_err();
+            assert!(error.contains(expected), "{source}: {error}");
+        }
+        std::fs::write(&path, concat!(
+            "void (*p)(void) = (void *)0;\n",
+            "int f(int b, int *p) { *(b ? (void *)0 : p) = 7; return 1; }\n",
+        )).unwrap();
+        let result = check(path.to_str().unwrap(), None);
+        std::fs::remove_file(&path).unwrap();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
     fn shadow_warning_is_promoted_to_error_only_when_requested() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let path = std::env::temp_dir().join(format!("mini-c-shadow-{}-{}.c",

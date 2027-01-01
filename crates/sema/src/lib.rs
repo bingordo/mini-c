@@ -3125,16 +3125,17 @@ impl Checker {
     }
 
     /// C99 6.3.2.3p3: an integer constant expression evaluating to zero,
-    /// or that expression cast to exactly void*, is a null pointer constant.
-    /// An ordinary void* expression or (void*)nonzero is NOT a null pointer
-    /// constant; notably, neither may implicitly initialize a function ptr.
+    /// or that expression cast to exactly unqualified void*, is a null
+    /// pointer constant. An ordinary void* expression, (void*)nonzero, or
+    /// qualified pointed-to void such as (const void*)0 is NOT a null
+    /// pointer constant; such pointers obey ordinary pointee compatibility.
     fn is_null_pointer_constant(expr: &CheckedExpr, target: Target) -> bool {
         if expr.ty.is_integer() {
             return const_eval::evaluate(expr, target) == Ok(0);
         }
         match (&expr.ty, &expr.kind) {
             (CType::Pointer(pointee), CheckedExprKind::Convert(inner))
-                if pointee.unqualified() == &CType::Void && inner.ty.is_integer() =>
+                if pointee.as_ref() == &CType::Void && inner.ty.is_integer() =>
                 const_eval::evaluate(inner, target) == Ok(0),
             _ => false,
         }
@@ -4690,7 +4691,7 @@ impl Checker {
                             return Err(Diagnostic::coded(span, DiagnosticCode::SemanticInvalidOperatorOperands, "dereference requires a pointer"));
                         };
                         let ty = self.complete_tag_type((**inner_ty).clone(), span)?;
-                        let category = if matches!(ty, CType::Function { .. } | CType::VariadicFunction { .. } | CType::UnprototypedFunction { .. }) { Category::Function } else if ty == CType::Void {
+                        let category = if matches!(ty, CType::Function { .. } | CType::VariadicFunction { .. } | CType::UnprototypedFunction { .. }) { Category::Function } else if ty.unqualified() == &CType::Void {
                             return Err(type_error(span, "cannot dereference void pointer"));
                         } else { Category::LValue };
                         Ok(CheckedExpr { ty, category, kind: CheckedExprKind::Unary(*op, Box::new(typed)), source_span:None })

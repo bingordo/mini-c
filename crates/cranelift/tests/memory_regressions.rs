@@ -342,6 +342,26 @@ fn enum_tagged_parameter_and_return_uses_scalar_abi() {
 }
 
 #[test]
+fn qualified_void_pointer_zero_casts_are_rejected_before_native_elf() {
+    for source in [
+        "void (*p)(void) = (const void *)0;",
+        "void (*p)(void) = (volatile void *)0;",
+        "int f(int b, int *p) { *(b ? (const void *)0 : p) = 7; return 1; }",
+        "int f(int b, int *p) { *(b ? (volatile void *)0 : p) = 7; return 1; }",
+    ] {
+        let error = compile_source(source)
+            .expect_err("qualified void pointer zero must not emit native ELF");
+        assert!(error.contains("incompatible assignment")
+            || error.contains("cannot dereference void pointer"),
+            "unexpected error for {source}: {error}");
+    }
+    emits_elf(concat!(
+        "void (*p)(void) = (void *)0;",
+        "int f(int b, int *p) { *(b ? (void *)0 : p) = 7; return 1; }"
+    ));
+}
+
+#[test]
 fn enum_tag_and_atomic_casts_match_typedef_codegen_and_gcc() {
     let source = r#"
         enum E { A = 0, B = 1 };

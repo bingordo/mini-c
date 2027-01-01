@@ -1,6 +1,7 @@
 //! Regression coverage for qualifier preservation, temporary aggregate
-//! members, immediate floating casts and semantic recursion bounds.
-use mini_c_sema::{CheckedItem, Checker, Target};
+//! members, immediate floating casts, qualified void-pointer null constants
+//! and semantic recursion bounds.
+use mini_c_sema::{CheckedExprKind, CheckedItem, CheckedStmt, Checker, CType, Target};
 use mini_c_syntax::{parser::Parser, stream::ItemSource};
 
 fn check(source: &str) -> Result<Vec<CheckedItem>, String> {
@@ -20,6 +21,75 @@ fn conditional_pointer_preserves_atomic_pointee() {
         "_Atomic int *a; int *b; ",
         "int f(int choose) { _Atomic int *p = choose ? a : b; return p != 0; }"
     )).unwrap();
+}
+
+#[test]
+fn qualified_void_pointer_zero_is_not_a_null_pointer_constant() {
+    // C99 6.3.2.3p3: (void *)0 is a null pointer constant; pointers to
+    // qualified void are ordinary void pointers and obey pointee rules.
+    check(concat!(
+        "int (*function_pointer)(int) = (void *)0; ",
+        "void (*top_qualified)(void) = (void * const)0; ",
+        "int *identity(int b, int *p) { return b ? (void *)0 : p; } ",
+        "int write_positive(int b, int *p) { *(b ? (void *)0 : p) = 7; return 1; }"
+    )).unwrap();
+
+    let items = check(concat!(
+        "const void *qualified_void(int b, int *p) { ",
+        "  return b ? (const void *)0 : p; } ",
+        "volatile void *volatile_void(int b, int *p) { ",
+        "  return b ? (volatile void *)0 : p; }"
+    )).unwrap();
+    for (index, is_const, is_volatile) in [(0usize, true, false), (1, false, true)] {
+        let CheckedItem::Function(function) = &items[index] else {
+            panic!("expected function at item {index}");
+        };
+        let CheckedStmt::Block(statements) = &function.body else {
+            panic!("expected function body");
+        };
+        let CheckedStmt::Return(Some(returned)) = &statements[0] else {
+            panic!("expected return expression");
+        };
+        let mut expression = returned;
+        while let CheckedExprKind::Convert(inner) = &expression.kind {
+            expression = inner.as_ref();
+        }
+        assert!(matches!(expression.kind, CheckedExprKind::Conditional(..)),
+            "item {index}: {:?}", expression.kind);
+        let CType::Pointer(pointee) = &expression.ty else {
+            panic!("conditional result must remain a pointer at item {index}");
+        };
+        assert_eq!(pointee.unqualified(), &CType::Void, "item {index}");
+        assert_eq!(pointee.is_const(), is_const, "item {index}");
+        assert_eq!(pointee.is_volatile(), is_volatile, "item {index}");
+    }
+
+    for (source, expected) in [
+        ("void (*p)(void) = (const void *)0;", "incompatible assignment"),
+        ("void (*p)(void) = (volatile void *)0;", "incompatible assignment"),
+        ("void (*p)(void) = (const volatile void *)0;", "incompatible assignment"),
+        ("void (*p)(void) = (const void * const)0;", "incompatible assignment"),
+        ("int *p = (const void *)0;", "incompatible assignment"),
+        ("int *p = (volatile void *)0;", "incompatible assignment"),
+        ("void *p = (const void *)0;", "incompatible assignment"),
+        ("int *f(int b, int *p) { return b ? (const void *)0 : p; }",
+         "incompatible assignment"),
+        ("int *f(int b, int *p) { return b ? (volatile void *)0 : p; }",
+         "incompatible assignment"),
+        ("int f(int b, int *p) { *(b ? (const void *)0 : p) = 7; return 1; }",
+         "cannot dereference void pointer"),
+        ("int f(int b, int *p) { *(b ? (volatile void *)0 : p) = 7; return 1; }",
+         "cannot dereference void pointer"),
+        ("int f(int b, int (*fn)(int)) { return (b ? (const void *)0 : fn) != 0; }",
+         "conditional operands require compatible types"),
+        ("int f(void) { void *v = (void *)0; int (*p)(int) = v; return p == 0; }",
+         "incompatible assignment"),
+        ("int f(void) { int (*p)(int) = (void *)1; return p == 0; }",
+         "incompatible assignment"),
+    ] {
+        let error = check(source).expect_err(source);
+        assert!(error.contains(expected), "{source}: {error}");
+    }
 }
 
 #[test]
