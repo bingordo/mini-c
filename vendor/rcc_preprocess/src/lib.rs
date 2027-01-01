@@ -223,8 +223,8 @@ pub struct Preprocessor<'a> {
     input_tokens_seen: usize,
     /// Hard cap applied DURING lexical collection, before Vec growth.
     input_token_limit: usize,
-    /// Input source bytes registered across the root and distinct included
-    /// files, not counting repeated guarded inclusions.
+    /// Input source bytes registered across the root and included-file reads.
+    /// Guard-cache hits do not read or charge the file again.
     source_bytes_seen: usize,
     /// Cap applied before disk sources are fully loaded into SourceMap.
     source_byte_limit: usize,
@@ -351,7 +351,8 @@ impl<'a> Preprocessor<'a> {
         // existing 16 MiB limit, as are max include/macro recursion limits.
     }
 
-    /// Opt into sparse storage for completed guarded/once-only headers.
+    /// Opt into streamed disk headers and sparse storage for completed
+    /// headers, including unguarded files that will be reopened if needed.
     /// The sink must own its emitted text and the diagnostic emitter must
     /// not render source snippets from the full SourceFile::src field.
     /// The legacy collector never opts in.
@@ -360,9 +361,11 @@ impl<'a> Preprocessor<'a> {
     }
 
     fn reclaim_completed_header(&mut self, file: FileId) {
-        if !self.compact_completed_headers || self.include_stack.contains(&file)
-            || (!self.pragma_once.contains_key(&file) && !self.include_guards.contains_key(&file))
-        {
+        if !self.compact_completed_headers || self.include_stack.contains(&file) {
+            return;
+        }
+        let streamed = self.session.source_map.read().unwrap().file(file).is_streaming();
+        if !streamed && !self.pragma_once.contains_key(&file) && !self.include_guards.contains_key(&file) {
             return;
         }
         // Replacement tokens and definition locations survive the end of
@@ -382,7 +385,7 @@ impl<'a> Preprocessor<'a> {
         self.session.source_map.write().unwrap().compact_file(file, &spans);
     }
 
-    fn retire_root_windows(
+    fn retire_source_windows(
         &self, file: FileId, consumed: usize, retired: &mut usize,
         check_at: &mut usize, cursor: Option<&expand::ExpansionCursor>,
         cond: &cond_stack::CondStack, invalid_ucn: Option<Span>,
@@ -602,7 +605,9 @@ impl<'a> Preprocessor<'a> {
         let mut cond = cond_stack::CondStack::new();
         let mut guard_probe = crate::guard::GuardProbe::default();
         let probe_guard = self.include_depth > 0;
-        let retire_root = streaming && self.include_depth == 0;
+        // A recursive pass of the same physical source may still need
+        // its outer scanner's windows. Only the outermost frame retires.
+        let retire_source = streaming && !self.include_stack[..self.include_stack.len() - 1].contains(&root);
         let mut retired = 0;
         let mut retire_check_at = 0;
         // The expansion cursor may look ahead as far as the next directive,
@@ -637,9 +642,9 @@ impl<'a> Preprocessor<'a> {
                         self.dispatch_directive_with_sink(&line, source, line_end, &mut cond, emitted_tokens, sink);
                     self.emit_output_bounded(emitted_tokens, directive_output, line[0].span, sink);
                 }
-                if retire_root {
+                if retire_source {
                     if let Some(last) = last_span.get() {
-                        self.retire_root_windows(root, last.hi.0 as usize, &mut retired, &mut retire_check_at, None, &cond, invalid_ucn.get());
+                        self.retire_source_windows(root, last.hi.0 as usize, &mut retired, &mut retire_check_at, None, &cond, invalid_ucn.get());
                     }
                 }
                 // Child include work has reduced the shared budget while
@@ -652,9 +657,9 @@ impl<'a> Preprocessor<'a> {
                 continue;
             }
             if !cond.is_active() || line.is_empty() {
-                if retire_root {
+                if retire_source {
                     if let Some(last) = last_span.get() {
-                        self.retire_root_windows(root, last.hi.0 as usize, &mut retired, &mut retire_check_at, None, &cond, invalid_ucn.get());
+                        self.retire_source_windows(root, last.hi.0 as usize, &mut retired, &mut retire_check_at, None, &cond, invalid_ucn.get());
                     }
                 }
                 continue;
@@ -739,8 +744,8 @@ impl<'a> Preprocessor<'a> {
                     break;
                 }
                 self.flush_expanded_text_sink(expanded, traces, emitted_tokens, span, sink);
-                if retire_root {
-                    self.retire_root_windows(root, consumed.get(), &mut retired, &mut retire_check_at, Some(&cursor), &cond, invalid_ucn.get());
+                if retire_source {
+                    self.retire_source_windows(root, consumed.get(), &mut retired, &mut retire_check_at, Some(&cursor), &cond, invalid_ucn.get());
                 }
                 if self.expansion_steps.get() > self.expansion_step_limit {
                     self.halted = true;
@@ -791,13 +796,6 @@ impl<'a> Preprocessor<'a> {
             if !self.include_guards.contains_key(&root) {
                 if let Some(guard) = guard_probe.finish(&mut self.session.interner) {
                     self.include_guards.insert(root, guard);
-                    self.macros.define(MacroDef {
-                        name: guard,
-                        kind: MacroKind::ObjectLike,
-                        body: Vec::new(),
-                        def_span: Span::new(root, BytePos(0), BytePos(0)),
-                        is_predefined: false,
-                    });
                 }
             }
         }
@@ -836,7 +834,7 @@ impl<'a> Preprocessor<'a> {
                     primary: true,
                 }],
                 notes: vec![
-                    "the root source and distinct included headers share one source byte budget".into(),
+                    "the root source and included-file reads share one source byte budget".into(),
                 ],
                 help: vec![
                     "reduce source/header size or use the external --cpp=cc path".into(),
@@ -857,6 +855,14 @@ impl<'a> Preprocessor<'a> {
             let id = self.session.load_source_file(path)?;
             let size = self.session.source_map.read().unwrap().file(id).src.len();
             return Ok(self.charge_source_bytes(size, directive_span).then_some(id));
+        }
+        if self.compact_completed_headers {
+            // Preserve the ordinary include-open diagnostic at the call
+            // site. The reader observes and charges actual bytes as it
+            // supplies lexical windows, including after nested includes.
+            std::fs::File::open(path)?;
+            let id = self.session.source_map.write().unwrap().add_stream_file(path.to_path_buf());
+            return Ok(Some(id));
         }
         let remaining = self.source_byte_limit.saturating_sub(self.source_bytes_seen);
         let max_read = remaining.saturating_add(1) as u64;
@@ -4136,6 +4142,7 @@ ID( beta));
         let root = sess.source_map.write().unwrap().add_stream_file(path);
         let mut pp = Preprocessor::new(&mut sess);
         pp.source_byte_limit = 65_536 + 4096 + 8;
+        pp.enable_header_reclamation();
         let mut output = Vec::new();
         pp.run_with_context_sink(root, &mut |_, chunk| output.extend(chunk));
         assert!(output.is_empty());
@@ -4166,7 +4173,8 @@ ID( beta));
                 let file = map.file(token.span.file);
                 let text = file.source_slice(token.span.lo.0 as usize..token.span.hi.0 as usize).unwrap();
                 if text == "header_marker" {
-                    full_sources.push(Arc::downgrade(&file.src));
+                    let (window, _, _) = file.source_origin(token.span.lo.0 as usize..token.span.hi.0 as usize).unwrap();
+                    full_sources.push(Arc::downgrade(&window));
                 }
                 output.push(text.to_owned());
             }
@@ -4179,6 +4187,84 @@ ID( beta));
         let headers: Vec<_> = map.files().filter(|f| f.name == header).collect();
         assert_eq!(headers.len(), 2);
         assert!(headers.iter().all(|f| f.is_compacted()));
+    }
+
+    #[test]
+    fn streamed_unguarded_header_retires_windows_during_scan_and_reopens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let header = tmp.path().join("many.h");
+        let mut input = String::from("#define HEADER_MACRO 42\n");
+        for _ in 0..20_000 { input.push_str("header_item header_item header_item\n"); }
+        input.push_str("HEADER_MACRO\n");
+        fs::write(&header, &input).unwrap();
+        let path = tmp.path().join("root.c");
+        fs::write(&path, "#include \"many.h\"\n#include \"many.h\"\nHEADER_MACRO\n").unwrap();
+        let (mut sess, cap) = Session::for_test();
+        let root = sess.source_map.write().unwrap().add_stream_file(path);
+        let mut pp = Preprocessor::new(&mut sess);
+        pp.enable_header_reclamation();
+        let mut windows: Vec<std::sync::Weak<str>> = Vec::new();
+        let mut released_during_scan = false;
+        let mut item_count = 0;
+        let mut values = 0;
+        pp.run_with_context_sink(root, &mut |context, chunk| {
+            let map = context.session.source_map.read().unwrap();
+            for token in chunk {
+                let file = map.file(token.span.file);
+                let lo = token.span.lo.0 as usize;
+                let hi = token.span.hi.0 as usize;
+                let text = file.source_slice(lo..hi).unwrap();
+                if text == "header_item" {
+                    assert!(file.is_streaming());
+                    assert!(file.src.is_empty());
+                    let (window, _, _) = file.source_origin(lo..hi).unwrap();
+                    let weak = Arc::downgrade(&window);
+                    if !windows.iter().any(|previous| previous.ptr_eq(&weak)) {
+                        if item_count < 60_000 && windows.iter().any(|w| w.upgrade().is_none()) {
+                            released_during_scan = true;
+                        }
+                        windows.push(weak);
+                    }
+                    item_count += 1;
+                } else if text == "42" {
+                    values += 1;
+                }
+            }
+        });
+        assert!(cap.diagnostics().is_empty(), "{:?}", cap.diagnostics());
+        assert_eq!(item_count, 120_000);
+        assert_eq!(values, 3);
+        assert!(released_during_scan, "header must retire windows before its first EOF");
+        let map = pp.session.source_map.read().unwrap();
+        let headers: Vec<_> = map.files().filter(|file| file.name == header).collect();
+        assert_eq!(headers.len(), 2);
+        assert!(headers.iter().all(|file| file.is_compacted()));
+    }
+
+    #[test]
+    fn streamed_headers_preserve_guard_values_and_outer_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("guard.h"),
+            "#ifndef G\n#define G 7\nguard_first\n#endif\n").unwrap();
+        fs::write(tmp.path().join("alternate.h"),
+            "#ifndef A\n#define A 1\nfirst\n#else\nsecond\n#endif\n").unwrap();
+        let path = tmp.path().join("root.c");
+        fs::write(&path, "#include \"guard.h\"\n#include \"guard.h\"\nG\n#include \"alternate.h\"\n#include \"alternate.h\"\nA\n").unwrap();
+        let (mut sess, cap) = Session::for_test();
+        let root = sess.source_map.write().unwrap().add_stream_file(path);
+        let mut pp = Preprocessor::new(&mut sess);
+        pp.enable_header_reclamation();
+        let mut output = Vec::new();
+        pp.run_with_context_sink(root, &mut |context, chunk| {
+            let map = context.session.source_map.read().unwrap();
+            for token in chunk {
+                if matches!(token.kind, PpTokenKind::Whitespace | PpTokenKind::Newline | PpTokenKind::Eof) { continue; }
+                output.push(map.file(token.span.file).source_slice(
+                    token.span.lo.0 as usize..token.span.hi.0 as usize).unwrap().to_owned());
+            }
+        });
+        assert!(cap.diagnostics().is_empty(), "{:?}", cap.diagnostics());
+        assert_eq!(output, ["guard_first", "7", "first", "second", "1"]);
     }
 
     #[test]

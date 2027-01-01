@@ -21,10 +21,9 @@ use std::process::Command;
 use rcc_errors::{codes::E0021, Diagnostic, Label, Level};
 use rcc_lexer::{PpToken, PpTokenKind, Punct};
 use rcc_session::{Arch, Environment, Options, Os, TargetInfo};
-use rcc_span::{BytePos, FileId, Span};
+use rcc_span::{FileId, Span};
 
 use crate::guard::detect_guard_iter;
-use crate::macros::{MacroDef, MacroKind};
 use crate::Preprocessor;
 
 const MAX_INCLUDE_DEPTH: usize = 64;
@@ -730,8 +729,8 @@ impl Preprocessor<'_> {
             }
         }
 
-        // A guarded header can be re-entered after its guard is undefined.
-        // Use a fresh physical identity for the reloaded source: surviving
+        // A completed streamed header may be unguarded, or re-entered
+        // after its guard is undefined. Use a fresh physical identity: surviving
         // definitions and location metadata keep referencing the old sparse
         // snapshot, regardless of whether the disk file has changed.
         let compacted = self.session.source_map.read().unwrap().file(new_file).is_compacted();
@@ -821,7 +820,8 @@ impl Preprocessor<'_> {
         // no longer contains `#pragma` / `#ifndef` punctuator shapes.
         // The detectors inspect directive shape, so they must see the
         // pre-expansion token stream.
-        let need_guard_scan = !self.include_guards.contains_key(&new_file)
+        let need_guard_scan = !self.halted && !self.cancelled.get()
+            && !self.include_guards.contains_key(&new_file)
             && !self.guard_scanned.contains_key(&new_file);
         if need_guard_scan {
             let src = self.session.source_map.read().unwrap().file(new_file).src.clone();
@@ -837,17 +837,8 @@ impl Preprocessor<'_> {
             if need_guard_scan {
                 if let Some(guard) = guard {
                     self.include_guards.insert(new_file, guard);
-                    // Stub-define the guard symbol in the macro table so
-                    // the next inclusion hits the skip branch above.
-                    // Task 04-06 will replace the stub with a real
-                    // `#define NAME` expansion of the guard directive.
-                    self.macros.define(MacroDef {
-                        name: guard,
-                        kind: MacroKind::ObjectLike,
-                        body: Vec::new(),
-                        def_span: Span::new(new_file, BytePos(0), BytePos(0)),
-                        is_predefined: false,
-                    });
+                    // Guard recognition is only a cache hint; the real
+                    // directive already defined (or did not define) it.
                 }
             }
         }
