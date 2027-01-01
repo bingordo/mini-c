@@ -95,6 +95,26 @@ fn atomic_aggregate_value_storage_and_access_reject_before_native_elf() {
 }
 
 #[test]
+fn compare_exchange_runtime_weak_flag_reaches_native_atomic_gate() {
+    for source in [
+        "int f(int *p,int *e,int w){return __atomic_compare_exchange_n(p,e,1,w,5,5);}",
+        "int g(int *p,int *e){return __atomic_compare_exchange_n(p,e,1,2,5,5);}",
+        "int h(int *p,int *e,int *d,int w){return __atomic_compare_exchange(p,e,d,w,5,5);}",
+    ] {
+        let error = compile_source(source)
+            .expect_err("unsupported native atomic builtin must reject before ELF");
+        assert!(
+            error.contains("GNU atomic builtin requires native TypeId atomic legalization"),
+            "unexpected error for {source}: {error}",
+        );
+    }
+    let error = compile_source(
+        "typedef struct { int x; } S; int f(int *p,int *e,S w){return __atomic_compare_exchange_n(p,e,1,w,5,5);}",
+    ).expect_err("non-scalar weak flag must reject");
+    assert!(error.contains("weak compare-exchange flag requires a scalar expression"), "{error}");
+}
+
+#[test]
 fn atomic_aggregate_pointer_transport_executes_without_atomic_lowering() {
     let source = r#"
 typedef struct { unsigned char n; } S;

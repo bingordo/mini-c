@@ -128,10 +128,11 @@ pub enum CheckedExprKind {
     BuiltinVaEnd(Box<CheckedExpr>),
     /// GNU `__builtin_unreachable()`: void, noreturn control-flow terminator.
     BuiltinUnreachable,
-    /// Typed GNU atomic builtin. The operands are evaluated once, and the
-    /// memory order/weak flag are checked source constants, not runtime
-    /// arguments. Native TypeId lowering must be explicit; Cranelift rejects
-    /// this until correct machine atomics exist.
+    /// Typed GNU atomic builtin. Runtime operands are evaluated once; dynamic
+    /// memory-order arguments are evaluated and strengthened to seq_cst, and a
+    /// dynamic weak flag is evaluated and strengthened to a strong compare.
+    /// Native TypeId lowering must be explicit; Cranelift rejects this until
+    /// correct machine atomics exist.
     BuiltinAtomic(Box<CheckedAtomicBuiltin>),
     Convert(Box<CheckedExpr>),
     Load(Box<CheckedExpr>),
@@ -148,8 +149,9 @@ pub enum CheckedExprKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckedAtomicBuiltin {
     pub builtin: builtins::BuiltinId,
-    /// Only runtime value operands in original evaluation order. The order
-    /// and weak arguments are constants and are not evaluated at runtime.
+    /// Only runtime value operands in original evaluation order. Dynamic
+    /// order/weak arguments are evaluated once as pre-operation wrappers and
+    /// are not included here.
     pub operands: Vec<CheckedExpr>,
     pub bytes: u8,
     pub alignment: u8,
@@ -4304,13 +4306,11 @@ impl Checker {
         let dynamic=success_eval.is_some() || failure_eval.is_some();
         let success=if dynamic {5} else {success.expect("constant order")};
         let failure=spec.failure_order_argument.map(|_|if dynamic {5} else {failure.expect("constant failure order")});
-        let weak = spec.weak_argument.map(|index|
-            self.atomic_builtin_constant_arg(&args[index], span, "weak compare-exchange flag")
-        ).transpose()?;
-        if weak.is_some_and(|flag| flag > 1) {
-            return Err(type_error(span, "atomic compare-exchange weak flag must be 0 or 1"));
-        }
-        let weak = weak.unwrap_or(0) != 0;
+        let (weak, weak_eval) = if let Some(index) = spec.weak_argument {
+            self.atomic_compare_exchange_weak_arg(&args[index], span)?
+        } else {
+            (false, None)
+        };
         let by_address=matches!(spec.name,"__atomic_load"|"__atomic_store"|
             "__atomic_exchange"|"__atomic_compare_exchange");
         let mut output=None;
@@ -4428,7 +4428,7 @@ impl Checker {
         // C argument evaluation order is unspecified. Evaluate dynamic order
         // arguments once before the operation, preserving their side effects
         // without adding runtime order operands to the shared atomic IR.
-        for eval in [failure_eval,success_eval].into_iter().flatten() {
+        for eval in [failure_eval, success_eval, weak_eval].into_iter().flatten() {
             result=CheckedExpr::value(result.ty.clone(),
                 CheckedExprKind::Comma(Box::new(eval),Box::new(result)));
         }
@@ -4471,20 +4471,27 @@ impl Checker {
         }
     }
 
-    fn atomic_builtin_constant_arg(
-        &mut self, expr: &Expr, span: Span, label: &str,
-    ) -> Result<u8, Diagnostic> {
+    /// Check a compare-exchange weak flag as an ordinary C scalar converted
+    /// to `_Bool`. Constant values collapse to a static weak/strong choice;
+    /// a runtime expression is evaluated once and implemented as a strong
+    /// compare, which is a legal implementation of a weak compare-exchange.
+    fn atomic_compare_exchange_weak_arg(
+        &mut self, expr: &Expr, span: Span,
+    ) -> Result<(bool, Option<CheckedExpr>), Diagnostic> {
         let actual_span = expr.location().unwrap_or(span);
         let checked = self.check_expr(expr, actual_span)?.rvalue();
-        if !checked.ty.is_integer() {
-            return Err(type_error(actual_span, format!(
-                "atomic {label} requires an integer constant expression")));
+        if !checked.ty.is_scalar() {
+            return Err(type_error(actual_span,
+                "atomic weak compare-exchange flag requires a scalar expression"));
         }
-        let value = const_eval::evaluate(&checked, self.target)
-            .map_err(|_| type_error(actual_span,
-                format!("atomic {label} requires an integer constant expression")))?;
-        u8::try_from(value).map_err(|_| type_error(actual_span,
-            format!("atomic {label} is outside the supported constant range")))
+        let boolean = CType::Integer { rank: IntRank::Bool, unsigned: true };
+        let converted = self.convert(checked, &boolean);
+        match const_eval::evaluate(&converted, self.target) {
+            Ok(value) => Ok((value != 0, None)),
+            Err("not an integer constant expression") => Ok((false, Some(converted))),
+            Err(reason) => Err(type_error(actual_span,
+                format!("invalid atomic weak compare-exchange flag: {reason}"))),
+        }
     }
 
     /// Only structured, fall-through statements are admitted in the first
