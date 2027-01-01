@@ -1575,6 +1575,105 @@ fn c99_comma_group_aggregate_fields_keep_layout_and_member_legality() {
 }
 
 #[test]
+fn pragma_pack_changes_inside_aggregate_use_completion_state() {
+    fn check_with_pack(source: &str) -> Result<Vec<CheckedItem>, Diagnostic> {
+        let mut parser = Parser::new(source);
+        let mut checker = Checker::new(Target::default()).unwrap();
+        checker.set_pack_policy(
+            mini_c_syntax::pack::SourcePackPolicy::from_preprocessed(source));
+        let mut items = Vec::new();
+        check_stream(&mut parser, &mut checker, |item| { items.push(item); Ok(()) })?;
+        Ok(items)
+    }
+    fn layout(ty: &CType) -> (u64, u64, Vec<(String, u64)>) {
+        match ty.unqualified() {
+            CType::Struct { size, align, members, .. }
+            | CType::Union { size, align, members, .. } =>
+                (*size, *align, members.iter()
+                    .map(|member| (member.name.clone(), member.offset)).collect()),
+            other => panic!("aggregate expected, got {other:?}"),
+        }
+    }
+    let items = check_with_pack(r#"
+        struct StartPacked { char x;
+        #pragma pack(push, 1)
+            int a; int b;
+        } sp;
+        #pragma pack(pop)
+        #pragma pack(push, 1)
+        struct EndNatural { char x;
+        #pragma pack(pop)
+            int a; int b;
+        } en;
+        struct CompletionOnly { char x;
+        #pragma pack(push, 1)
+            int a;
+        #pragma pack(pop)
+            char y;
+        } co;
+        struct FinalCap2 { char x;
+        #pragma pack(push, 1)
+            int a;
+        #pragma pack(pop)
+            int b;
+        #pragma pack(push, 2)
+            int c;
+        } fc;
+        #pragma pack(pop)
+        union PackedUnion { int a;
+        #pragma pack(push, 1)
+            char x;
+        } pu;
+        #pragma pack(pop)
+        #pragma pack(push, 1)
+        union NaturalUnion { char x;
+        #pragma pack(pop)
+            int a;
+        } nu;
+        #pragma pack(push, 1)
+        struct Outer {
+            struct Inner { char c; int i; } inner;
+        #pragma pack(pop)
+            int y;
+        } outer;
+    "#).expect("completion-state pack layouts should pass sema");
+    let decl = |name: &str| {
+        items.iter().find_map(|item| match item {
+            CheckedItem::Declaration(decl) if decl.name == name => Some(decl),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing declaration '{name}'"))
+    };
+    assert_eq!(layout(&decl("sp").ty), (9, 1, vec![
+        ("x".into(), 0), ("a".into(), 1), ("b".into(), 5),
+    ]));
+    assert_eq!(layout(&decl("en").ty), (12, 4, vec![
+        ("x".into(), 0), ("a".into(), 4), ("b".into(), 8),
+    ]));
+    assert_eq!(layout(&decl("co").ty), (12, 4, vec![
+        ("x".into(), 0), ("a".into(), 4), ("y".into(), 8),
+    ]));
+    assert_eq!(layout(&decl("fc").ty), (14, 2, vec![
+        ("x".into(), 0), ("a".into(), 2), ("b".into(), 6), ("c".into(), 10),
+    ]));
+    assert_eq!(layout(&decl("pu").ty), (4, 1, vec![
+        ("a".into(), 0), ("x".into(), 0),
+    ]));
+    assert_eq!(layout(&decl("nu").ty), (4, 4, vec![
+        ("x".into(), 0), ("a".into(), 0),
+    ]));
+    let outer = decl("outer");
+    assert_eq!(layout(&outer.ty), (12, 4, vec![
+        ("inner".into(), 0), ("y".into(), 8),
+    ]));
+    let CType::Struct { members, .. } = outer.ty.unqualified() else {
+        panic!("outer struct expected");
+    };
+    assert_eq!(layout(&members[0].ty), (5, 1, vec![
+        ("c".into(), 0), ("i".into(), 1),
+    ]));
+}
+
+#[test]
 fn c99_completed_tagged_aggregate_members_have_full_layout_and_type_identity() {
     let checked = check(concat!(
         "struct Inner {int low;long high;};",

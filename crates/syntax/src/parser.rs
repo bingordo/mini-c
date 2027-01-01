@@ -2633,12 +2633,12 @@ impl<'a> Parser<'a> {
                     };
                     if marked {self.in_extension(parse_member)?;} else {parse_member(self)?;}
                 }
-                self.expect("}")?;
+                let close = self.expect("}")?.span;
                 if members.is_empty() {
                     return Err(Diagnostic::new(token.span, "empty structs are unsupported"));
                 }
-                let aggregate = if is_union { Type::Union { tag, members } }
-                    else { Type::Struct { tag, members } };
+                let aggregate = if is_union { Type::Union { tag, members, close } }
+                    else { Type::Struct { tag, members, close } };
                 while self.peek()?.is_some_and(|t|
                     matches!(t.text.as_ref(), "__attribute__" | "__attribute")) {
                     self.parse_gnu_attributes(None, None, Some(&mut alignments), None, false)?;
@@ -3940,7 +3940,7 @@ mod tests {
             ExternalItem::Declaration(d) => d,
             other => panic!("expected structure: {other:?}"),
         };
-        let Type::Struct { tag, members } = item.ty else { panic!("struct expected") };
+        let Type::Struct { tag, members, .. } = item.ty else { panic!("struct expected") };
         assert_eq!(tag.as_deref(), Some("Pair"));
         assert_eq!(members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["a","b","c"]);
         let fun = match p.next_item().unwrap().unwrap() {
@@ -3956,6 +3956,38 @@ mod tests {
         assert!(matches!(p.next_item(), Ok(Some(ExternalItem::Function(_)))));
         assert!(matches!(Parser::new("struct Unknown value;").next_item(),
             Ok(Some(ExternalItem::Declaration(Decl { ty: Type::TagRef(TagKind::Struct, _), .. })))));
+    }
+
+    #[test]
+    fn aggregates_retain_closing_brace_span_across_pack_directives() {
+        let source = concat!(
+            "struct S { char x;\n",
+            "#pragma pack(push, 1)\n",
+            " int a, b;\n",
+            "#pragma pack(pop)\n",
+            "};\n",
+            "union U { int x;\n",
+            "#pragma pack(push, 2)\n",
+            " char c;\n",
+            "};\n",
+        );
+        let mut parser = Parser::new(source);
+        let Some(ExternalItem::Tag(Type::Struct { members, close, .. })) =
+            parser.next_item().unwrap() else { panic!("struct definition expected") };
+        assert_eq!(members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["x", "a", "b"]);
+        let struct_close = source.find("};").unwrap();
+        assert_eq!(close, Span { lo: struct_close, hi: struct_close + 1 });
+        assert!(members.iter().all(|member|
+            member.span.hi < close.lo
+                && member.span.hi >= member.span.lo
+                && member.span.lo > source.find('{').unwrap()));
+        let Some(ExternalItem::Tag(Type::Union { members, close, .. })) =
+            parser.next_item().unwrap() else { panic!("union definition expected") };
+        assert_eq!(members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["x", "c"]);
+        let union_close = source.rfind("};").unwrap();
+        assert_eq!(close, Span { lo: union_close, hi: union_close + 1 });
+        assert!(parser.next_item().unwrap().is_none());
     }
 
     #[test]
@@ -3995,7 +4027,7 @@ mod tests {
     fn union_declaration_and_member_parse() {
         let mut p = Parser::new("union Word { int i; long l; } word; int f(void) { union { int i; long l; } u; u.i=3; return u.i; }");
         let ExternalItem::Declaration(word) = p.next_item().unwrap().unwrap() else { panic!("union expected") };
-        let Type::Union { tag, members } = word.ty else { panic!("union expected") };
+        let Type::Union { tag, members, .. } = word.ty else { panic!("union expected") };
         assert_eq!(tag.as_deref(), Some("Word"));
         assert_eq!(members.len(), 2);
         let ExternalItem::Function(fun) = p.next_item().unwrap().unwrap() else { panic!("function expected") };
@@ -4238,7 +4270,7 @@ mod tests {
         };
         assert_eq!(name, "a");
         assert!(matches!(base.as_ref(), Expr::CompoundLiteral(
-            Type::Struct { tag: None, members }, _
+            Type::Struct { tag: None, members, .. }, _
         ) if members.len() == 2));
         let Some(ExternalItem::Function(second)) = parser.next_item().unwrap() else {
             panic!("second function");
@@ -4246,14 +4278,14 @@ mod tests {
         let Stmt::Block(stmts) = second.body else { panic!("body") };
         assert!(matches!(&stmts[0], Stmt::Return(Some(Expr::Member(base, name, false)))
             if name == "y" && matches!(base.as_ref(), Expr::CompoundLiteral(
-                Type::Union { tag: Some(name), members }, _
+                Type::Union { tag: Some(name), members, .. }, _
             ) if name == "NewTag" && members.len() == 2)));
         let Some(ExternalItem::Function(third)) = parser.next_item().unwrap() else {
             panic!("third function");
         };
         let Stmt::Block(stmts) = third.body else { panic!("body") };
         assert!(matches!(&stmts[0], Stmt::Return(Some(Expr::SizeofType(
-            Type::Struct { tag: None, members }
+            Type::Struct { tag: None, members, .. }
         ))) if members.len() == 2));
         assert!(parser.next_item().unwrap().is_none());
     }

@@ -1246,6 +1246,104 @@ _Static_assert(sizeof(struct FinalNatural) == 8 && _Alignof(struct FinalNatural)
 }
 
 #[test]
+fn pragma_pack_inside_records_uses_completion_state_across_directives() {
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-pragma-pack-inside-{}.c", std::process::id()));
+    let source = r#"
+struct StartPacked { char x;
+#pragma pack(push, 1)
+  int a; int b;
+};
+#pragma pack(pop)
+_Static_assert(sizeof(struct StartPacked) == 9 && _Alignof(struct StartPacked) == 1,
+    "completion applies push to whole record");
+
+#pragma pack(push, 1)
+struct EndNatural { char x;
+#pragma pack(pop)
+  int a; int b;
+};
+_Static_assert(sizeof(struct EndNatural) == 12 && _Alignof(struct EndNatural) == 4,
+    "completion applies pop to whole record");
+
+struct CompletionOnly { char x;
+#pragma pack(push, 1)
+  int a;
+#pragma pack(pop)
+  char y;
+};
+_Static_assert(sizeof(struct CompletionOnly) == 12 && _Alignof(struct CompletionOnly) == 4,
+    "intermediate push must not survive completion");
+
+struct FinalCap2 { char x;
+#pragma pack(push, 1)
+  int a;
+#pragma pack(pop)
+  int b;
+#pragma pack(push, 2)
+  int c;
+};
+#pragma pack(pop)
+_Static_assert(sizeof(struct FinalCap2) == 14 && _Alignof(struct FinalCap2) == 2,
+    "completion uses final cap for all fields");
+
+union PackedUnion { int a;
+#pragma pack(push, 1)
+  char x;
+};
+#pragma pack(pop)
+_Static_assert(sizeof(union PackedUnion) == 4 && _Alignof(union PackedUnion) == 1,
+    "union completion applies push");
+
+#pragma pack(push, 1)
+union NaturalUnion { char x;
+#pragma pack(pop)
+  int a;
+};
+_Static_assert(sizeof(union NaturalUnion) == 4 && _Alignof(union NaturalUnion) == 4,
+    "union completion applies pop");
+
+#pragma pack(push, 1)
+struct Outer {
+  struct Inner { char c; int i; } inner;
+#pragma pack(pop)
+  int y;
+};
+_Static_assert(sizeof(struct Inner) == 5 && _Alignof(struct Inner) == 1,
+    "nested aggregate completes under its own policy");
+_Static_assert(sizeof(struct Outer) == 12 && _Alignof(struct Outer) == 4,
+    "outer aggregate completes after pop");
+
+#pragma pack(push, 1)
+struct BetweenPacked { char c; int i; };
+#pragma pack(pop)
+struct AfterPop { char c; int i; };
+_Static_assert(sizeof(struct BetweenPacked) == 5 && _Alignof(struct BetweenPacked) == 1,
+    "between-record pack");
+_Static_assert(sizeof(struct AfterPop) == 8 && _Alignof(struct AfterPop) == 4,
+    "between-record pop");
+"#;
+    std::fs::write(&path, source).unwrap();
+    let p = path.to_str().unwrap();
+    assert!(check(p, None).is_ok(), "none: {:?}", check(p, None));
+    assert!(check_with_mode(p, None, &WarningPolicy::default(), GnuExtensions::Disabled).is_ok(),
+        "strict mode block directives: {:?}",
+        check_with_mode(p, None, &WarningPolicy::default(), GnuExtensions::Disabled));
+    #[cfg(feature = "internal-cpp")]
+    {
+        let internal = preprocess::Config { executable: "internal".into(), args: Vec::new() };
+        assert!(check(p, Some(&internal)).is_ok(), "internal: {:?}", check(p, Some(&internal)));
+        let stream = preprocess::Config { executable: "internal-stream".into(), args: Vec::new() };
+        assert!(check(p, Some(&stream)).is_ok(), "internal-stream: {:?}", check(p, Some(&stream)));
+    }
+    let cc = preprocess::Config::default();
+    if std::process::Command::new(&cc.executable).arg("--version").output().is_ok() {
+        assert!(check(p, Some(&cc)).is_ok(), "cc: {:?}", check(p, Some(&cc)));
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn unnamed_union_bitfield_extent_passes_static_asserts_unpacked_and_packed() {
     let path = std::env::temp_dir().join(format!(
         "mini-c-unnamed-union-bitfield-{}.c", std::process::id()));

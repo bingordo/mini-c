@@ -176,8 +176,9 @@ pub enum Type {
     AggregateAligned(Box<Type>, Vec<MemberAlignment>),
     /// Complete structure definition, initially inlined into its declarator.
     /// Separate tag-only declarations and references are a follow-up.
-    Struct { tag: Option<Ident>, members: Vec<Decl> },
-    Union { tag: Option<Ident>, members: Vec<Decl> },
+    /// `close` is the closing brace span used for layout-completion boundary rules.
+    Struct { tag: Option<Ident>, members: Vec<Decl>, close: Span },
+    Union { tag: Option<Ident>, members: Vec<Decl>, close: Span },
     /// Enumerators have optional explicit constant expressions.
     Enum { tag: Option<Ident>, enumerators: Vec<(Ident, Option<Expr>)> },
     /// Reference to a named (possibly incomplete) struct or union tag.
