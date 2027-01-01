@@ -73,6 +73,40 @@ fn same_offset_last_setting_wins_and_invalid_events_do_not_change_state() {
 }
 
 #[test]
+fn leading_comments_do_not_hide_diagnostic_directives() {
+    let text = concat!(
+        "/* lead */ #pragma GCC diagnostic error \"-Wconversion\"\n",
+        "int first;\n",
+        "/* multi\n",
+        "line */ #pragma GCC diagnostic ignored \"-Wconversion\"\n",
+        "int second;\n",
+        "// line\n",
+        "#pragma GCC diagnostic error \"-Wfloat-conversion\"\n",
+        "int third;\n",
+    );
+    let policy = SourceWarningPolicy::from_preprocessed(text);
+    let base = WarningPolicy::default();
+    assert_eq!(policy.resolve(&base, &warning(text.find("first").unwrap(), "conversion")),
+        Some(DiagnosticSeverity::Error));
+    assert_eq!(policy.resolve(&base, &warning(text.find("second").unwrap(), "conversion")), None);
+    assert_eq!(policy.resolve(&base, &warning(text.find("third").unwrap(), "float-conversion")),
+        Some(DiagnosticSeverity::Error));
+    for bad in [
+        "int before; /* c */ #pragma GCC diagnostic error \"-Wconversion\"\nint after;\n",
+        "int before; /* multi\nline */ #pragma GCC diagnostic error \"-Wconversion\"\nint after;\n",
+    ] {
+        let policy = SourceWarningPolicy::from_preprocessed(bad);
+        assert_eq!(policy.resolve(&base, &warning(bad.find("after").unwrap(), "conversion")),
+            None, "{bad}");
+    }
+    let after_line =
+        "int before; /* multi\nline */\n#pragma GCC diagnostic error \"-Wconversion\"\nint after;\n";
+    let policy = SourceWarningPolicy::from_preprocessed(after_line);
+    assert_eq!(policy.resolve(&base, &warning(after_line.find("after").unwrap(), "conversion")),
+        Some(DiagnosticSeverity::Error));
+}
+
+#[test]
 fn preprocessed_directives_use_lexical_order_and_ignore_comment_contents() {
     let text = r#"
 # 1 "header.h" 1

@@ -220,6 +220,39 @@ struct b { long x; };
     }
 
     #[test]
+    fn leading_comments_do_not_hide_pack_directives() {
+        let src = concat!(
+            "/* leading */ #pragma pack(push, 1)\n",
+            "struct A { char c; int i; };\n",
+            "/* multi\n",
+            "   line */ #pragma pack(push, 2)\n",
+            "struct B { char c; int i; };\n",
+            "// line comment\n",
+            "#pragma pack(pop)\n",
+            "struct C { char c; int i; };\n",
+            "#pragma pack(pop)\n",
+            "struct D { char c; int i; };\n",
+        );
+        let policy = SourcePackPolicy::from_preprocessed(src);
+        for (name, expected) in [
+            ("struct A", Some(1)), ("struct B", Some(2)),
+            ("struct C", Some(1)), ("struct D", None),
+        ] {
+            assert_eq!(policy.active_at(src.find(name).unwrap()), expected, "{name}");
+        }
+        for text in [
+            "int before; /* comment */ #pragma pack(1)\nstruct S { char c; int i; };\n",
+            "int before; /* multi\nline */ #pragma pack(1)\nstruct S { char c; int i; };\n",
+        ] {
+            let policy = SourcePackPolicy::from_preprocessed(text);
+            assert_eq!(policy.active_at(text.find("struct S").unwrap()), None, "{text}");
+        }
+        let after_line = "int before; /* multi\nline */\n#pragma pack(1)\nstruct S { char c; int i; };\n";
+        let policy = SourcePackPolicy::from_preprocessed(after_line);
+        assert_eq!(policy.active_at(after_line.find("struct S").unwrap()), Some(1));
+    }
+
+    #[test]
     fn from_preprocessed_pack_zero_restores_natural_alignment() {
         let src = "\
 #pragma pack(1)
