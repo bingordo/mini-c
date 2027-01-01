@@ -189,14 +189,68 @@ pub fn include_search_paths(user_paths: &[PathBuf], system_paths: &[PathBuf]) ->
     paths
 }
 
+fn configured_include_search_paths(opts: &Options) -> Vec<PathBuf> {
+    include_search_paths(&opts.include_paths, &opts.system_include_paths)
+}
+
+fn append_discovered_system_paths(opts: &Options, paths: &mut Vec<PathBuf>) {
+    if !opts.auto_system_include_paths {
+        return;
+    }
+    for path in discover_system_include_paths(&opts.target, opts.sysroot.as_deref()) {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+}
+
 /// Complete include search path for a compilation session.
 ///
 /// The policy is intentionally the same for hosted and non-hosted sessions:
 /// project `-I`, then compiler-owned resource headers, then explicit/default
 /// system paths. Hosted Linux relies on the host sysroot for libc/POSIX/Linux
-/// headers; rcc's resource directory is not a libc overlay.
+/// headers; rcc's resource directory is not a libc overlay. When
+/// `auto_system_include_paths` is enabled, target-default system roots are
+/// discovered only when these search paths are requested.
 pub fn include_search_paths_for_options(opts: &Options) -> Vec<PathBuf> {
-    include_search_paths(&opts.include_paths, &opts.system_include_paths)
+    let mut paths = configured_include_search_paths(opts);
+    append_discovered_system_paths(opts, &mut paths);
+    paths
+}
+
+/// Resolve an include without probing host compiler include roots until the
+/// configured `-I`, resource, and `-isystem` search paths have all missed.
+pub(crate) fn resolve_header_for_options<F>(
+    name: &str,
+    system: bool,
+    current_dir: &Path,
+    opts: &Options,
+    mut exists: F,
+) -> Option<PathBuf>
+where
+    F: FnMut(&Path) -> bool,
+{
+    let as_path = Path::new(name);
+    if as_path.is_absolute() {
+        return exists(as_path).then(|| as_path.to_path_buf());
+    }
+    let quick_paths = configured_include_search_paths(opts);
+    if let Some(found) = resolve_header_with(name, system, current_dir, &quick_paths, &mut exists) {
+        return Some(found);
+    }
+    if !opts.auto_system_include_paths {
+        return None;
+    }
+    for dir in discover_system_include_paths(&opts.target, opts.sysroot.as_deref()) {
+        if quick_paths.contains(&dir) {
+            continue;
+        }
+        let candidate = dir.join(as_path);
+        if exists(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Discover target-default system include directories.
@@ -311,6 +365,23 @@ fn xcrun_sdk_path() -> Option<PathBuf> {
 
 fn host_compiler_include_dir() -> Option<PathBuf> {
     let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+    let key = (cc, std::env::var_os("PATH"));
+    static CACHE: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<
+            (std::ffi::OsString, Option<std::ffi::OsString>),
+            Option<PathBuf>,
+        >>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cached) = cache.get(&key) {
+        return cached.clone();
+    }
+    let discovered = query_host_compiler_include_dir(&key.0);
+    cache.insert(key, discovered.clone());
+    discovered
+}
+
+fn query_host_compiler_include_dir(cc: &std::ffi::OsStr) -> Option<PathBuf> {
     let output = Command::new(cc).arg("-print-file-name=include").output().ok()?;
     if !output.status.success() {
         return None;
@@ -451,12 +522,9 @@ impl Preprocessor<'_> {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."))
         };
-        let include_paths = include_search_paths_for_options(&self.session.opts);
-
         let Some(resolved) =
-            resolve_header_with(name, is_system, &current_dir, &include_paths, |path| {
-                path.is_file() || self.session.has_virtual_file(path)
-            })
+            resolve_header_for_options(name, is_system, &current_dir, &self.session.opts,
+                |path| path.is_file() || self.session.has_virtual_file(path))
         else {
             self.session.handler.emit(&cannot_find_header(directive_span, name, is_system));
             return;
