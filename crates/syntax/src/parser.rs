@@ -3001,6 +3001,17 @@ impl Parser<'_> {
                 DiagnosticCode::SyntaxInvalidDeclaration,
                 "GNU asm linker label requires a non-typedef function or extern object declaration"));
         }
+        let old_style = matches!(&ty, Type::UnprototypedFunction { .. });
+        let identifier_list = old_style && definition_params.as_ref().is_some_and(|p| !p.is_empty());
+        let function_definition = identifier_list
+            || self.peek()?.is_some_and(|token| token.text.as_ref() == "{");
+        // GCC places asm labels only on declarations; never silently discard
+        // a requested ELF symbol when the declarator starts a body instead.
+        if asm_label.is_some() && function_definition {
+            return Err(Diagnostic::coded(name_span.unwrap_or(Span { lo: start, hi: start }),
+                DiagnosticCode::SyntaxInvalidDeclaration,
+                "GNU asm linker label is not allowed on a function definition"));
+        }
         self.pending_file_binding = Some((name.clone(), self.scopes.lookup(&name)));
         self.scopes.declare(&name, if is_typedef { Binding::Typedef } else { Binding::Ordinary });
 
@@ -3008,9 +3019,7 @@ impl Parser<'_> {
             return Err(Diagnostic::coded(storage_span, DiagnosticCode::SyntaxInvalidDeclaration,
                 "thread storage requires an object declarator"));
         }
-        let old_style = matches!(&ty, Type::UnprototypedFunction { .. });
-        let identifier_list = old_style && definition_params.as_ref().is_some_and(|p| !p.is_empty());
-        if identifier_list || self.peek()?.is_some_and(|token| token.text.as_ref() == "{") {
+        if function_definition {
             let (result, variadic) = match ty {
                 Type::Function { result, .. } => (result, false),
                 Type::VariadicFunction { result, .. } => (result, true),

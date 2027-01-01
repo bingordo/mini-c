@@ -49,3 +49,34 @@ fn extern_object_asm_label_is_preserved() {
     assert_eq!(d.asm_label.as_deref(), Some("environ"));
     assert_eq!(d.storage, mini_c_syntax::ast::StorageClass::Extern);
 }
+
+#[test]
+fn asm_label_on_function_definition_is_rejected_while_declaration_form_survives() {
+    let error = Parser::new("int f(void) __asm__(\"renamed\") { return 7; }")
+        .next_item().unwrap_err();
+    assert!(error.message.contains("asm linker label"), "{error:?}");
+    for source in [
+        "extern int f(void) __asm__(\"renamed\") { return 7; }",
+        "static int f(void) __asm__(\"renamed\") { return 7; }",
+        "int f(void) __asm(\"renamed\") { return 7; }",
+        "int f(void) asm(\"renamed\") { return 7; }",
+        "int f() __asm__(\"renamed\") { return 7; }",
+        "int f(a) __asm__(\"renamed\") int a; { return a; }",
+    ] {
+        assert!(Parser::new(source).next_item().is_err(),
+            "asm label on definition must be rejected: {source}");
+    }
+
+    let mut parser = Parser::new(concat!(
+        "extern int f(void) __asm__(\"renamed\"); ",
+        "int f(void) { return 7; }"
+    ));
+    let Some(ExternalItem::Declaration(declaration)) = parser.next_item().unwrap()
+    else { panic!("declaration expected"); };
+    assert_eq!(declaration.name, "f");
+    assert_eq!(declaration.asm_label.as_deref(), Some("renamed"));
+    let Some(ExternalItem::Function(function)) = parser.next_item().unwrap()
+    else { panic!("function expected"); };
+    assert_eq!(function.name, "f");
+    assert!(parser.next_item().unwrap().is_none());
+}
