@@ -450,6 +450,75 @@
         assert!(result.is_ok(), "{result:?}");
     }
 
+    #[cfg(feature = "internal-cpp")]
+    #[test]
+    fn line_marker_path_does_not_shadow_real_header_across_cpp_modes() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-line-include-shadow-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = dir.join("decl.h");
+        std::fs::write(&header,
+            "#ifndef DECL_H\n#define DECL_H\nint declaration_from_real_header(void);\n#endif\n"
+        ).unwrap();
+        let p = header.to_string_lossy();
+        let sources = [
+            ("before", format!(
+                "#line 7 \"{p}\"\n#include \"{p}\"\n#include \"{p}\"\n\
+                 int main(void) {{ return declaration_from_real_header(); }}\n"
+            )),
+            ("after", format!(
+                "#include \"{p}\"\n#line 20 \"{p}\"\n#undef DECL_H\n#include \"{p}\"\n\
+                 int main(void) {{ return declaration_from_real_header(); }}\n"
+            )),
+        ];
+        let internal = preprocess::Config {
+            executable: "internal".into(), args: vec!["-E".into(), "-nostdinc".into()],
+        };
+        let streamed = preprocess::Config {
+            executable: "internal-stream".into(), args: internal.args.clone(),
+        };
+        let cc = preprocess::Config {
+            executable: "cc".into(), args: vec!["-E".into(), "-nostdinc".into()],
+        };
+        let host_cc = std::process::Command::new(&cc.executable)
+            .arg("--version").output().is_ok();
+        for (label, source) in sources {
+            let root = dir.join(format!("{label}.c"));
+            std::fs::write(&root, source).unwrap();
+            let path = root.to_str().unwrap();
+            let result = check(path, Some(&internal));
+            assert!(result.is_ok(), "{label} internal: {result:?}");
+            let result = check(path, Some(&streamed));
+            assert!(result.is_ok(), "{label} internal-stream: {result:?}");
+            if host_cc {
+                let result = check(path, Some(&cc));
+                assert!(result.is_ok(), "{label} host cc: {result:?}");
+            }
+        }
+
+        let unterminated = dir.join("unterminated.h");
+        std::fs::write(&unterminated,
+            "#ifndef UNTERMINATED_H\n#define UNTERMINATED_H\nint from_unterminated_guard;\n"
+        ).unwrap();
+        let u = unterminated.to_string_lossy();
+        let root = dir.join("unterminated.c");
+        std::fs::write(&root, format!("#line 7 \"{u}\"\n#include \"{u}\"\n")).unwrap();
+        let path = root.to_str().unwrap();
+        for (label, config) in [("internal", &internal), ("internal-stream", &streamed)] {
+            let error = check(path, Some(config)).unwrap_err();
+            assert!(error.contains("missing `#endif`"), "{label}: {error}");
+            assert!(error.contains("unterminated.h:1"), "{label}: {error}");
+        }
+        if host_cc {
+            let error = check(path, Some(&cc)).unwrap_err();
+            assert!(error.contains("unterminated"), "host cc: {error}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn cli_checks_types_and_maps_semantic_locations() {
         let unique = format!("mini-c-sema-check-{}.c", std::process::id());

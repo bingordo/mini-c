@@ -623,17 +623,17 @@ impl Preprocessor<'_> {
         // Dedupe on the resolved path: if this header was already
         // loaded during a prior `#include`, reuse its existing
         // `FileId` so the include-guard cache (keyed by `FileId`) is
-        // stable across repeat inclusions. `SourceMap::load_file`
-        // always appends a fresh entry, so this check is what makes
-        // the guard optimisation reachable at all.
-        let existing = self.reloaded_headers.get(&resolved).copied().or_else(|| {
-            self.session.source_map.read().unwrap().files()
-                .find(|f| f.name == resolved).map(|f| f.id)
-        });
+        // stable across repeat inclusions. Only real loaded paths enter
+        // this map: `#line` virtual files and synthetic expansion files
+        // can share a spelling without owning includable source bytes.
+        let existing = self.loaded_headers.get(&resolved).copied();
         let mut new_file = match existing {
             Some(id) => id,
             None => match self.load_include_source_bounded(&resolved, directive_span) {
-                Ok(Some(id)) => id,
+                Ok(Some(id)) => {
+                    self.loaded_headers.insert(resolved.clone(), id);
+                    id
+                }
                 Ok(None) => return,
                 Err(err) => {
                     self.session.handler.emit(&cannot_load_header(directive_span, &resolved, &err));
@@ -676,7 +676,7 @@ impl Preprocessor<'_> {
                     return;
                 }
             };
-            self.reloaded_headers.insert(resolved.clone(), new_file);
+            self.loaded_headers.insert(resolved.clone(), new_file);
         }
 
         if let Some(&active_count) = self.active_includes.get(&new_file) {
@@ -1379,6 +1379,20 @@ mod tests {
             .join(" ")
     }
 
+    fn run_source(dir: &Path, name: &str, source: &str)
+        -> (String, Vec<rcc_errors::Diagnostic>)
+    {
+        let path = write_file(dir, name, source);
+        let cap = CaptureEmitter::new();
+        let mut sess =
+            Session::with_handler(Options::default(), Handler::with_emitter(Box::new(cap.clone())));
+        let root = sess.source_map.write().unwrap().load_file(&path).expect("load root");
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(root);
+        let text = joined_token_text(&sess, &out);
+        (text, cap.diagnostics())
+    }
+
     #[test]
     fn acceptance_local_header_resolves_and_includes() {
         // main.c in tmp/ includes "util.h" sitting next to it. Must
@@ -1393,6 +1407,65 @@ mod tests {
         // `util.h` tokenises to at least an `int` keyword → not empty.
         assert!(!tokens.is_empty(), "included tokens must be forwarded to caller");
         assert!(cap.diagnostics().is_empty(), "successful include must emit no diagnostics");
+    }
+
+    #[test]
+    fn line_marker_filename_cannot_shadow_first_real_include() {
+        let tmp = TempDir::new().unwrap();
+        let header = write_file(
+            tmp.path(),
+            "decl.h",
+            "#ifndef DECL_H\n#define DECL_H\nint declaration_from_real_header;\n#endif\n",
+        );
+        let p = header.to_string_lossy();
+        let (text, diagnostics) = run_source(
+            tmp.path(),
+            "main.c",
+            &format!("#line 7 \"{p}\"\n#include \"{p}\"\n#include \"{p}\"\n"),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(text.matches("declaration_from_real_header").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn line_marker_filename_cannot_displace_loaded_real_header() {
+        let tmp = TempDir::new().unwrap();
+        let header = write_file(
+            tmp.path(),
+            "decl.h",
+            "#ifndef DECL_H\n#define DECL_H\nint declaration_from_real_header;\n#endif\n",
+        );
+        let p = header.to_string_lossy();
+        let (text, diagnostics) = run_source(
+            tmp.path(),
+            "main.c",
+            &format!(
+                "#include \"{p}\"\n#line 20 \"{p}\"\n#undef DECL_H\n#include \"{p}\"\n"
+            ),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(text.matches("declaration_from_real_header").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn line_marker_filename_does_not_hide_unterminated_guard() {
+        let tmp = TempDir::new().unwrap();
+        let header = write_file(
+            tmp.path(),
+            "unterminated.h",
+            "#ifndef UNTERMINATED_H\n#define UNTERMINATED_H\nint from_unterminated_guard;\n",
+        );
+        let p = header.to_string_lossy();
+        let (text, diagnostics) = run_source(
+            tmp.path(),
+            "main.c",
+            &format!("#line 7 \"{p}\"\n#include \"{p}\"\n"),
+        );
+        assert!(text.contains("from_unterminated_guard"), "{text}");
+        assert!(
+            diagnostics.iter().any(|d| d.message.contains("missing `#endif`")),
+            "{diagnostics:?}"
+        );
     }
 
     #[test]

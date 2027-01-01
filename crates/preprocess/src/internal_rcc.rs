@@ -1096,4 +1096,100 @@ int zba;
         let error = options_from_args(&[OsString::from("-std=c23")]).unwrap_err();
         assert!(error.contains("unsupported internal preprocessor option"), "{error}");
     }
+
+    #[test]
+    fn line_marker_path_shadowing_matches_host_cpp_in_batch_and_stream() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-rcc-line-shadow-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = dir.join("decl.h");
+        std::fs::write(&header,
+            "#ifndef DECL_H\n#define DECL_H\nint declaration_from_real_header(void);\n#endif\n"
+        ).unwrap();
+        let p = header.to_string_lossy();
+        let args = vec![OsString::from("-E"), OsString::from("-nostdinc")];
+        let sources = [
+            ("before", format!("#line 7 \"{p}\"\n#include \"{p}\"\n#include \"{p}\"\n"), 1usize),
+            ("after", format!(
+                "#include \"{p}\"\n#line 20 \"{p}\"\n#undef DECL_H\n#include \"{p}\"\n"
+            ), 2usize),
+        ];
+        for (label, source, expected) in sources {
+            let root = dir.join(format!("{label}.c"));
+            std::fs::write(&root, source).unwrap();
+            let batch = file(&root, &args).expect("batch preprocessor");
+            let batch_tokens: Vec<String> = mini_c_syntax::lexer::scan(&batch)
+                .expect("scan batch output")
+                .into_iter().map(|token| token.text.to_string()).collect();
+            assert_eq!(
+                batch_tokens.iter().filter(|token| *token == "declaration_from_real_header").count(),
+                expected, "{label}: {batch}"
+            );
+            let stream_tokens: Vec<String> = stream::start(&root, &args)
+                .expect("start stream")
+                .map(|token| token.expect("stream token").spelling.to_string())
+                .collect();
+            assert_eq!(stream_tokens, batch_tokens, "{label} batch/stream parity");
+            match crate::file(&root, &crate::Config {
+                executable: OsString::from("cc"), args: args.clone(),
+            }) {
+                Ok(text) => {
+                    let external_tokens: Vec<String> = mini_c_syntax::lexer::scan(&text)
+                        .expect("scan host cc output")
+                        .into_iter().map(|token| token.text.to_string()).collect();
+                    assert_eq!(external_tokens, batch_tokens, "{label} host cc parity");
+                }
+                Err(crate::Error::Io(error))
+                    if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("host cc -E failed: {error}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_marker_path_unterminated_guard_diagnoses_real_header_in_batch_and_stream() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-rcc-line-unterminated-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = dir.join("unterminated.h");
+        std::fs::write(&header,
+            "#ifndef UNTERMINATED_H\n#define UNTERMINATED_H\nint from_unterminated_guard;\n"
+        ).unwrap();
+        let p = header.to_string_lossy();
+        let root = dir.join("main.c");
+        std::fs::write(&root, format!("#line 7 \"{p}\"\n#include \"{p}\"\n")).unwrap();
+        let args = vec![OsString::from("-E"), OsString::from("-nostdinc")];
+
+        let batch = file(&root, &args).expect_err("batch must diagnose");
+        assert!(batch.contains("missing `#endif`"), "{batch}");
+        assert!(batch.contains("unterminated.h:1"), "{batch}");
+
+        let stream_error = stream::start(&root, &args)
+            .expect("start stream")
+            .filter_map(Result::err)
+            .next()
+            .expect("stream error");
+        assert!(stream_error.contains("missing `#endif`"), "{stream_error}");
+        assert!(stream_error.contains("unterminated.h:1"), "{stream_error}");
+
+        match crate::file(&root, &crate::Config {
+            executable: OsString::from("cc"), args,
+        }) {
+            Ok(text) => panic!("host cc unexpectedly accepted unterminated guard: {text}"),
+            Err(crate::Error::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(crate::Error::Failed { stderr, .. }) => {
+                assert!(stderr.contains("unterminated"), "{stderr}");
+            }
+            Err(error) => panic!("unexpected host cc error: {error}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
