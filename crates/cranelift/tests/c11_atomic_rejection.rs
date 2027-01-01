@@ -1,8 +1,11 @@
 //! C11 atomic-qualified integer objects may be source checked, but this
 //! Cranelift reference path does not yet lower their memory effects to TypeId.
 //! Never emit ordinary loads/stores or a linkable ELF as an accidental fallback.
+//! Opaque pointers to atomic objects stay ordinary pointer storage and
+//! comparison, just like their pointees remain off-limits until materialized.
 
 use mini_c_cranelift::compile_source;
+use std::{fs, process::Command};
 
 #[test]
 fn checked_c11_atomic_objects_reject_before_native_elf() {
@@ -59,11 +62,66 @@ fn volatile_scalar_typedef_access_emits_elf() {
 }
 
 #[test]
-fn atomic_aggregate_type_only_header_and_unused_prototype() {
+fn atomic_aggregate_type_only_header_and_pointer_transport() {
     let prefix = "typedef _Atomic struct { _Bool value; } Flag; extern _Bool test(volatile Flag *);";
     let object = compile_source(&format!("{prefix} int f(void){{return sizeof(Flag);}}")).unwrap();
     assert_eq!(&object[..4], b"\x7fELF");
     assert!(compile_source(&format!("{prefix} Flag object;")).is_err());
-    assert!(compile_source(&format!("{prefix} int f(void){{return test(0);}}")).is_err());
-    assert!(compile_source("extern int test(_Atomic int *); int f(void){return test(0);}").is_err());
+    for source in [
+        format!("{prefix} int f(void){{return test(0);}}"),
+        "extern int test(_Atomic int *); int f(void){return test(0);}".to_owned(),
+    ] {
+        let object = compile_source(&source)
+            .unwrap_or_else(|error| panic!("pointer transport rejected: {source}: {error}"));
+        assert_eq!(&object[..4], b"\x7fELF");
+    }
+}
+
+#[test]
+fn atomic_aggregate_value_storage_and_access_reject_before_native_elf() {
+    let prefix = "typedef struct { unsigned char n; } S; typedef _Atomic(S) AS;";
+    for source in [
+        format!("{prefix} AS object;"),
+        format!("{prefix} void f(void){{AS object;}}"),
+        format!("{prefix} void f(AS *p){{*p;}}"),
+        format!("{prefix} void f(AS *p){{*p=*p;}}"),
+        format!("{prefix} int f(AS *p){{return p->n;}}"),
+        format!("{prefix} struct W {{ AS value; }}; struct W object;"),
+    ] {
+        let error = compile_source(&source)
+            .expect_err("atomic aggregate value storage/access must not emit ELF");
+        assert!(error.contains("atomic aggregate"), "unexpected error for {source}: {error}");
+    }
+}
+
+#[test]
+fn atomic_aggregate_pointer_transport_executes_without_atomic_lowering() {
+    let source = r#"
+typedef struct { unsigned char n; } S;
+typedef _Atomic(S) AS;
+AS *p;
+AS *selected;
+int equal(AS *q) { return p == q; }
+void store(AS **slot, AS *value) { *slot = value; }
+int main(void) {
+    store(&selected, p);
+    AS *q = selected;
+    return equal(q) && equal(p) && equal(0) ? 0 : 1;
+}
+"#;
+    let object = compile_source(source).expect("pointer transport emits ordinary ELF");
+    assert_eq!(&object[..4], b"\x7fELF");
+    let dir = std::env::temp_dir().join(format!(
+        "minic-atomic-aggregate-pointers-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+    ));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("native.o"), object).unwrap();
+    let link = Command::new("cc").current_dir(&dir)
+        .args(["native.o", "-o", "check"]).output().unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let status = Command::new(dir.join("check")).status().unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(status.success(), "atomic aggregate pointer program returned {status}");
 }

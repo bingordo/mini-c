@@ -916,7 +916,8 @@ impl Compiler {
         // never register an ABI we cannot implement.
         if let CheckedItem::Declaration(decl) = &item {
             if matches!(decl.ty, CType::Function { .. } | CType::VariadicFunction { .. }
-                | CType::UnprototypedFunction { .. }) && item.contains_atomic_type()
+                | CType::UnprototypedFunction { .. })
+                && item.contains_memory_qualifier(CType::contains_atomic_by_value)
             {
                 return Ok(());
             }
@@ -928,7 +929,9 @@ impl Compiler {
         // contract through semantic analysis. Do not let ordinary Cranelift
         // loads/stores implement them accidentally; the TypeId atomic
         // backend must receive an explicitly qualified operation first.
-        if item.contains_atomic_type() {
+        // Opaque pointer transport to atomic pointees is ordinary pointer
+        // storage/comparison and does not require atomic lowering.
+        if item.contains_memory_qualifier(CType::contains_atomic_by_value) {
             return Err("C11 _Atomic object requires native TypeId atomic lowering; ordinary Cranelift memory access is forbidden".into());
         }
         match item {

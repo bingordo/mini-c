@@ -443,9 +443,9 @@ impl CheckedItem {
     pub fn contains_volatile_type(&self)->bool {
         self.contains_memory_qualifier(CType::contains_volatile)
     }
-    /// Check all C11 atomic qualified storage before code generation. The
-    /// current Cranelift backend must refuse it rather than emit ordinary
-    /// loads, stores or read-modify-writes.
+    /// Check all C11 atomic qualified storage, including pointer pointees.
+    /// Code generators that can transport opaque pointers should consult
+    /// `CType::contains_atomic_by_value` for actual atomic storage/effects.
     pub fn contains_atomic_type(&self)->bool {
         self.contains_memory_qualifier(CType::contains_atomic)
     }

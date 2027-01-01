@@ -136,6 +136,38 @@
     }
 
     #[test]
+    fn cli_accepts_atomic_aggregate_pointer_transport_and_rejects_value_ops() {
+        let path = std::env::temp_dir().join(format!(
+            "mini-c-atomic-aggregate-pointers-{}.c", std::process::id(),
+        ));
+        let prefix = "typedef struct { unsigned char n; } S;\ntypedef _Atomic(S) AS;\n";
+        let valid = format!(concat!(
+            "{prefix}",
+            "AS *p;\n",
+            "AS *selected;\n",
+            "int equal(AS *q) {{ return p == q; }}\n",
+            "void store(AS **slot, AS *value) {{ *slot = value; }}\n",
+            "extern _Bool probe(volatile AS *);\n",
+            "int call(void) {{ return probe(0); }}\n",
+            "int main(void) {{ store(&selected, p); AS *q = selected; return equal(q); }}\n",
+        ), prefix = prefix);
+        std::fs::write(&path, valid).unwrap();
+        check(path.to_str().unwrap(), None).unwrap_or_else(|error|
+            panic!("pointer transport rejected: {error}"));
+        for (body, expected) in [
+            ("AS object;\n", "atomic aggregate storage or executable use requires backend support"),
+            ("void f(AS *p) { *p; }\n", "atomic aggregate storage or executable use requires backend support"),
+            ("void f(AS *p) { *p = *p; }\n", "atomic aggregate storage or executable use requires backend support"),
+            ("int f(AS *p) { return p->n; }\n", "member access of atomic aggregate is unsupported"),
+        ] {
+            std::fs::write(&path, format!("{prefix}{body}")).unwrap();
+            let error = check(path.to_str().unwrap(), None).unwrap_err();
+            assert!(error.contains(expected), "{body}: {error}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn preprocessor_flags_parse_without_shell_splitting() {
         let options = parse_options([
             "check", "-I", "include dir", "-DNAME=one two;$(touch never)",
