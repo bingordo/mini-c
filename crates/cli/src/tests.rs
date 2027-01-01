@@ -343,6 +343,34 @@
     }
 
     #[test]
+    fn cli_declares_forward_tag_in_sizeof_pointer_type_name() {
+        let path = std::env::temp_dir().join(format!(
+            "mini-c-forward-tag-{}.c", std::process::id(),
+        ));
+        std::fs::write(&path, concat!(
+            "enum { pointer_bytes = sizeof(struct Future *) };\n",
+            "struct Future { int n; };\n",
+            "_Static_assert(pointer_bytes == sizeof(void *), \"size\");\n",
+            "int local(void) { int n = sizeof(struct Local *); ",
+            "struct Local { int x; }; struct Local value = {3}; ",
+            "return n + value.x; }\n"
+        )).unwrap();
+        let result = check(path.to_str().unwrap(), None);
+        assert!(result.is_ok(), "{result:?}");
+        for (source, expected) in [
+            ("int a = sizeof(struct Future);\n",
+             "incomplete struct, union or enum tag"),
+            ("struct S; int a = sizeof(union S *);\n", "conflicting tag kind"),
+            ("int a = sizeof(enum Missing *);\n", "unknown aggregate tag"),
+        ] {
+            std::fs::write(&path, source).unwrap();
+            let error = check(path.to_str().unwrap(), None).unwrap_err();
+            assert!(error.contains(expected), "{source}: {error}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn shadow_warning_is_promoted_to_error_only_when_requested() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let path = std::env::temp_dir().join(format!("mini-c-shadow-{}-{}.c",

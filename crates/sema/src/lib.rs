@@ -3899,18 +3899,22 @@ impl Checker {
             Type::Struct { .. } | Type::Union { .. } | Type::AggregateAligned(..) =>
                 self.resolve_aggregate(ty, span, true)?,
             Type::TagRef(kind, name) => {
-                // A tag type-name needs the *visible* tag definition, not
-                // an ordinary identifier lookup. This is deliberately
-                // read-only: type-name queries must not create or shadow a
-                // tag. Keep incomplete references intact for legal
-                // sizeof(struct Forward *) and casts to pointers, while
-                // callers reject incomplete objects themselves.
-                let identity = self.lookup_tag(*kind, name, span)?.ok_or_else(|| {
-                    type_error(span, format!("unknown aggregate tag '{name}' in type-name"))
-                })?;
-                self.try_complete_tag_type(CType::TagRef {
-                    kind: *kind, name: name.clone(), identity,
-                })?
+                // A tag type-name uses an already visible tag without
+                // shadowing it. Unlike an expression operand, a first
+                // struct/union occurrence in a type-name declares an
+                // incomplete tag in the current scope (C11 6.7.2.3p8), so
+                // pointer type-names such as sizeof(struct Future *) are
+                // complete. Callers still reject incomplete objects, and
+                // C11 does not allow forward enum references.
+                let reference = match self.lookup_tag(*kind, name, span)? {
+                    Some(identity) => CType::TagRef {
+                        kind: *kind, name: name.clone(), identity,
+                    },
+                    None if *kind == TagKind::Enum => return Err(type_error(span,
+                        format!("unknown aggregate tag '{name}' in type-name"))),
+                    None => self.reference_tag(*kind, name, span)?,
+                };
+                self.try_complete_tag_type(reference)?
             }
             Type::Alias(name) => {
                 let symbol = self.lookup(name).ok_or_else(|| type_error(span,
@@ -3959,6 +3963,11 @@ impl Checker {
                 let element = self.try_complete_tag_type(element)?;
                 if element.has_flexible_array_member() {
                     return Err(type_error(span, "array element cannot contain a flexible array member"));
+                }
+                if !element.is_object()
+                    || (element.size_bytes(self.target).is_none() && !element.is_variable_array())
+                {
+                    return Err(type_error(span, "array element requires a complete object type"));
                 }
                 let count = bound.as_ref().map(|expr| {
                     let typed = self.check_expr(expr, span)?;
