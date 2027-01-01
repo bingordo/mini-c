@@ -252,6 +252,49 @@ where
     None
 }
 
+/// Resolve a GNU `#include_next`-style probe without eagerly probing host
+/// compiler include roots when the current file is matched by configured
+/// search paths and the successor header is already found there.
+pub(crate) fn resolve_header_next_for_options<F>(
+    name: &str,
+    current_file: &Path,
+    current_dir: &Path,
+    opts: &Options,
+    mut exists: F,
+) -> Option<PathBuf>
+where
+    F: FnMut(&Path) -> bool,
+{
+    let as_path = Path::new(name);
+    if as_path.is_absolute() {
+        return exists(as_path).then(|| as_path.to_path_buf());
+    }
+    let quick_paths = configured_include_search_paths(opts);
+    let (start, _) = include_next_start(name, current_file, current_dir, &quick_paths);
+    if start > 0 {
+        for dir in quick_paths.iter().skip(start) {
+            let candidate = dir.join(as_path);
+            if exists(&candidate) {
+                return Some(candidate);
+            }
+        }
+        if opts.auto_system_include_paths {
+            for dir in discover_system_include_paths(&opts.target, opts.sysroot.as_deref()) {
+                if quick_paths.contains(&dir) {
+                    continue;
+                }
+                let candidate = dir.join(as_path);
+                if exists(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        return None;
+    }
+    let paths = include_search_paths_for_options(opts);
+    resolve_header_next_with(name, current_file, current_dir, &paths, &mut exists).0
+}
+
 /// Discover target-default system include directories.
 ///
 /// The returned list contains only directories that exist on this host, so
