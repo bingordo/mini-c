@@ -948,6 +948,9 @@ impl Checker {
             }
             Type::Atomic(inner) => {
                 let base=self.resolve(inner,span)?;
+                if base.is_const() || base.is_volatile() {
+                    return Err(type_error(span, "_Atomic applied to a qualified type"));
+                }
                 self.atomic_object_type(base,span)?
             }
             Type::Qualified(inner, qualifiers) => {
@@ -3965,6 +3968,9 @@ impl Checker {
                 self.resolve_sizeof_type(inner, span)?)),
             Type::Atomic(inner) => {
                 let base=self.resolve_sizeof_type(inner,span)?;
+                if base.is_const() || base.is_volatile() {
+                    return Err(type_error(span, "_Atomic applied to a qualified type"));
+                }
                 self.atomic_object_type(base,span)?
             }
             Type::Qualified(inner, qualifiers) => {

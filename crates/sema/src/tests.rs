@@ -220,6 +220,46 @@ fn c11_atomic_unsupported_storage_remains_fail_closed() {
 }
 
 #[test]
+fn c11_atomic_type_specifier_rejects_qualified_operand_after_typedef_resolution() {
+    for source in [
+        "_Atomic(const int) bad;",
+        "_Atomic(volatile int) bad;",
+        "typedef const int CI; _Atomic(CI) bad;",
+        "typedef volatile int VI; _Atomic(VI) bad;",
+        "typedef const volatile int CVI; _Atomic(CVI) bad;",
+        "typedef int * const CPI; _Atomic(CPI) bad;",
+        "typedef const int CI; typedef CI CI2; _Atomic(CI2) bad;",
+        "typedef const int CI; int f(void){_Atomic(CI) local; return 0;}",
+        "typedef const int CI; typedef _Atomic(CI) Bad;",
+        "typedef const int CI; int f(_Atomic(CI) p);",
+        "typedef const int CI; int f(void){return sizeof(_Atomic(CI));}",
+        "typedef const int CI; int f(int x){return (int)(_Atomic(CI))x;}",
+    ] {
+        reject(source, "_Atomic applied to a qualified type");
+    }
+    reject(
+        "typedef _Atomic int AI; _Atomic(AI) bad;",
+        "duplicate C11 _Atomic qualification",
+    );
+    for source in [
+        "_Atomic(int) ok;",
+        "const _Atomic(int) ok;",
+        "_Atomic(int) const ok;",
+        "volatile _Atomic(int) ok;",
+        "typedef int I; _Atomic(I) ok;",
+        "typedef int I; const _Atomic(I) ok;",
+        "typedef _Atomic int AI; AI ok;",
+        "typedef const int CI; _Atomic CI qualifier_form_ok;",
+        "_Atomic(const int *) pointer_to_const_ok;",
+        "typedef const int * PC; _Atomic(PC) pointer_alias_ok;",
+        "typedef int I; int f(void){return sizeof(_Atomic(I));}",
+        "typedef int I; int f(int x){return (_Atomic(I))x;}",
+    ] {
+        check(source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+    }
+}
+
+#[test]
 fn indexing_checks_lvalue_and_pointee_arithmetic() {
     let items = check(
         "int use(int p[4], int i) { p[i] = 9; *(1 + p) = 7; return i[p]; }"
