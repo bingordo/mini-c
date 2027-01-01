@@ -1,6 +1,7 @@
 //! Executable-object compilation smoke tests for the next C memory milestone.
 //! Global object tests exercise data emission and relocations.
 use mini_c_cranelift::compile_source;
+use std::{fs, process::Command};
 
 fn emits_elf(src: &str) {
     let obj = compile_source(src).unwrap_or_else(|e| panic!("failed to compile {src:?}: {e}"));
@@ -338,4 +339,66 @@ fn by_value_aggregate_abi_accepts_register_and_memory_classes() {
 #[test]
 fn enum_tagged_parameter_and_return_uses_scalar_abi() {
     emits_elf("enum Status { FIRST=3, SECOND=7 }; enum Status inc(enum Status x) { return x+1; } int main(void) { return inc(FIRST)-4; }");
+}
+
+#[test]
+fn enum_tag_and_atomic_casts_match_typedef_codegen_and_gcc() {
+    let source = r#"
+        enum E { A = 0, B = 1 };
+        typedef enum E E;
+        enum E via_tag(int i) { return (enum E)i; }
+        enum E via_alias(int i) { return (E)i; }
+        unsigned long bits_tag(int i) { return (enum E)i; }
+        unsigned long bits_alias(int i) { return (E)i; }
+        typedef _Atomic int AI;
+        int atomic_tag(int i) { return (_Atomic(int))i; }
+        int atomic_alias(int i) { return (AI)i; }
+        unsigned long atomic_bits(int i) { return (unsigned long)(_Atomic(int))i; }
+    "#;
+    let object = compile_source(source).expect("enum tag casts emit ELF");
+    assert_eq!(&object[..4], b"\x7fELF");
+    let ref_source = source
+        .replace("via_tag(", "ref_via_tag(")
+        .replace("via_alias(", "ref_via_alias(")
+        .replace("bits_tag(", "ref_bits_tag(")
+        .replace("bits_alias(", "ref_bits_alias(")
+        .replace("atomic_tag(", "ref_atomic_tag(")
+        .replace("atomic_alias(", "ref_atomic_alias(")
+        .replace("atomic_bits(", "ref_atomic_bits(");
+    let dir = std::env::temp_dir().join(format!(
+        "minic-enum-cast-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("native.o"), object).unwrap();
+    fs::write(dir.join("ref.c"), ref_source).unwrap();
+    fs::write(dir.join("oracle.c"), r#"
+        enum E { A = 0, B = 1 };
+        typedef enum E E;
+        enum E via_tag(int), via_alias(int), ref_via_tag(int), ref_via_alias(int);
+        unsigned long bits_tag(int), bits_alias(int), ref_bits_tag(int), ref_bits_alias(int);
+        typedef _Atomic int AI;
+        int atomic_tag(int), atomic_alias(int), ref_atomic_tag(int), ref_atomic_alias(int);
+        unsigned long atomic_bits(int), ref_atomic_bits(int);
+        int main(void) {
+            for (int i = -8; i < 8; ++i) {
+                if (via_tag(i) != ref_via_tag(i)) return 1;
+                if (via_alias(i) != ref_via_alias(i)) return 2;
+                if (bits_tag(i) != ref_bits_tag(i)) return 3;
+                if (bits_alias(i) != ref_bits_alias(i)) return 4;
+                if (atomic_tag(i) != ref_atomic_tag(i)) return 5;
+                if (atomic_alias(i) != ref_atomic_alias(i)) return 6;
+                if (atomic_bits(i) != ref_atomic_bits(i)) return 7;
+            }
+            return 0;
+        }
+    "#).unwrap();
+    let link = Command::new("cc").current_dir(&dir)
+        .args(["-std=c11", "-pedantic-errors", "ref.c", "oracle.c", "native.o", "-o", "oracle"])
+        .output().unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(dir.join("oracle")).status().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(run.success());
 }

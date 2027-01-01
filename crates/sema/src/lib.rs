@@ -3090,50 +3090,6 @@ impl Checker {
         Ok(())
     }
 
-    /// Resolve the integer subset of C cast type-names without mutating tags
-    /// or scopes.
-    fn cast_integer_type(&self, ty: &Type, span: Span) -> Result<CType, Diagnostic> {
-        let resolved = match ty {
-            Type::Bool => CType::Integer { rank: IntRank::Bool, unsigned: true },
-            Type::Char => CType::Integer {
-                rank: IntRank::Char, unsigned: !self.target.char_is_signed,
-            },
-            Type::Qualified(inner, qualifiers) => {
-                if qualifiers.is_atomic {
-                    return Err(type_error(span, "C11 _Atomic type is unsupported in casts"));
-                }
-                if qualifiers.is_restrict {
-                    return Err(type_error(span, "restrict requires a pointer object type"));
-                }
-                return self.cast_integer_type(inner, span);
-            },
-            Type::Short => CType::Integer { rank: IntRank::Short, unsigned: false },
-            Type::Int => CType::int(),
-            Type::Long => CType::Integer { rank: IntRank::Long, unsigned: false },
-            Type::LongLong => CType::Integer { rank: IntRank::LongLong, unsigned: false },
-            Type::Signed(inner) | Type::Unsigned(inner) => {
-                let CType::Integer { rank, .. } = self.cast_integer_type(inner, span)? else {
-                    return Err(type_error(span, "integer cast requires an integer type"));
-                };
-                CType::Integer { rank, unsigned: matches!(ty, Type::Unsigned(_)) }
-            }
-            Type::Alias(name) => {
-                let symbol = self.lookup(name).ok_or_else(||
-                    type_error(span, format!("unknown cast typedef '{name}'")))?;
-                self.check_recovery_binding(symbol, span)?;
-                if symbol.kind != SymbolKind::Typedef {
-                    return Err(type_error(span, format!("'{name}' does not name a type")));
-                }
-                symbol.ty.clone()
-            }
-            _ => return Err(type_error(span, "unsupported cast type-name")),
-        };
-        if !resolved.is_integer() {
-            return Err(type_error(span, "only integer casts are supported"));
-        }
-        Ok(resolved)
-    }
-
     fn convert(&self, expr: CheckedExpr, ty: &CType) -> CheckedExpr {
         let expr = expr.rvalue();
         if &expr.ty == ty || (expr.ty.same_type(ty) &&
@@ -3734,14 +3690,14 @@ impl Checker {
             Type::Struct { .. } | Type::Union { .. } | Type::AggregateAligned(..) =>
                 self.resolve_aggregate(ty, span, true)?,
             Type::TagRef(kind, name) => {
-                // sizeof(struct Tag) needs the *visible* tag definition, not
+                // A tag type-name needs the *visible* tag definition, not
                 // an ordinary identifier lookup. This is deliberately
-                // read-only: sizeof must not create or shadow a tag.
-                // Keep incomplete references intact for legal
-                // sizeof(struct Forward *), while rejecting the incomplete
-                // object itself in the existing size_bytes check.
+                // read-only: type-name queries must not create or shadow a
+                // tag. Keep incomplete references intact for legal
+                // sizeof(struct Forward *) and casts to pointers, while
+                // callers reject incomplete objects themselves.
                 let identity = self.lookup_tag(*kind, name, span)?.ok_or_else(|| {
-                    type_error(span, format!("unknown aggregate tag '{name}' in sizeof"))
+                    type_error(span, format!("unknown aggregate tag '{name}' in type-name"))
                 })?;
                 self.try_complete_tag_type(CType::TagRef {
                     kind: *kind, name: name.clone(), identity,
@@ -3749,10 +3705,10 @@ impl Checker {
             }
             Type::Alias(name) => {
                 let symbol = self.lookup(name).ok_or_else(|| type_error(span,
-                    format!("unknown typedef '{name}' in sizeof")))?;
+                    format!("unknown typedef '{name}' in type-name")))?;
                 self.check_recovery_binding(symbol, span)?;
                 if symbol.kind != SymbolKind::Typedef {
-                    return Err(type_error(span, "sizeof type-name requires a typedef"));
+                    return Err(type_error(span, "type-name requires a typedef"));
                 }
                 symbol.ty.clone()
             }
@@ -4817,16 +4773,14 @@ impl Checker {
                     Box::new(condition), Box::new(yes), Box::new(no))))
             }
             Expr::Cast(ty, operand) => {
-                // Preserve the existing integer cast rules, and accept the
-                // ordinary C pointer type-name syntax without assuming that
-                // all integer-to-pointer conversions have portable meaning.
-                let dest = if matches!(ty, Type::Void | Type::Pointer(..) | Type::Alias(..)
-                    | Type::Qualified(..) | Type::Floating(..))
-                {
-                    self.resolve_sizeof_type(ty, span)?
-                } else {
-                    self.cast_integer_type(ty, span)?
-                };
+                // Resolve every cast type-name, including named enum tag
+                // references and parenthesized atomic specifiers, through
+                // the shared type-name lookup. Scalar cast constraints are
+                // applied below after tag completion; pointers to incomplete
+                // tags remain legal because completion does not recurse into
+                // pointees.
+                let dest = self.resolve_sizeof_type(ty, span)?;
+                let dest = self.complete_tag_type(dest, span)?;
                 // C cast results are rvalues: top-level qualifiers on the
                 // type name do not qualify the resulting scalar value.
                 let dest = dest.unqualified().clone();

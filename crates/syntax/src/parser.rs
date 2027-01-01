@@ -4051,6 +4051,46 @@ mod tests {
             .next_item().is_err());
     }
 
+    #[test]
+    fn enum_tag_and_atomic_casts_preserve_type_name_spellings() {
+        let mut parser = Parser::new(concat!(
+            "enum E { A = 0, B = 1 }; typedef enum E E; ",
+            "typedef _Atomic int AI; ",
+            "enum E via_tag(int i) { return (enum E)i; } ",
+            "enum E via_alias(int i) { return (E)i; } ",
+            "int atomic_tag(int i) { return (_Atomic(int))i; } ",
+            "int atomic_alias(int i) { return (AI)i; }"
+        ));
+        fn returned_cast_type(item: ExternalItem) -> Type {
+            let ExternalItem::Function(function) = item else {
+                panic!("expected function");
+            };
+            let Stmt::Block(statements) = function.body else {
+                panic!("expected function body");
+            };
+            let Stmt::Return(Some(Expr::Cast(ty, inner))) = &statements[0] else {
+                panic!("expected cast return");
+            };
+            assert!(matches!(inner.as_ref(), Expr::Name(name) if name == "i"));
+            ty.clone()
+        }
+        assert!(matches!(
+            parser.next_item().unwrap().unwrap(),
+            ExternalItem::Tag(Type::Enum { tag: Some(tag), .. }) if tag == "E"
+        ));
+        for _ in 0..2 {
+            assert!(matches!(parser.next_item().unwrap().unwrap(), ExternalItem::Typedef(_)));
+        }
+        assert_eq!(returned_cast_type(parser.next_item().unwrap().unwrap()),
+            Type::TagRef(TagKind::Enum, "E".into()));
+        assert_eq!(returned_cast_type(parser.next_item().unwrap().unwrap()),
+            Type::Alias("E".into()));
+        assert_eq!(returned_cast_type(parser.next_item().unwrap().unwrap()),
+            Type::Atomic(Box::new(Type::Int)));
+        assert_eq!(returned_cast_type(parser.next_item().unwrap().unwrap()),
+            Type::Alias("AI".into()));
+        assert!(parser.next_item().unwrap().is_none());
+    }
 
     #[test]
     fn c99_inline_aggregate_type_names_in_compound_literals_and_sizeof_parse() {
