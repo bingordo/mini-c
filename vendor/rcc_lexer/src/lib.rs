@@ -37,6 +37,8 @@ pub struct PpToken {
     /// Source span.
     pub span: Span,
     /// Whether the token is preceded by whitespace (needed for `#` / `##`).
+    /// A logical newline counts as whitespace; phase-2 splices are removed
+    /// before tokenization and therefore do not set this flag.
     pub leading_ws: bool,
     /// Whether the token sits at the beginning of a logical line (for `#`).
     pub at_line_start: bool,
@@ -146,7 +148,9 @@ impl Iterator for Tokenizer<'_> {
                     self.cursor.bump();
                     let tok = self.make_token(PpTokenKind::Newline, lo);
                     self.at_line_start = true;
-                    self.leading_ws = false;
+                    // A newline separates the next line's first token from
+                    // the preceding token, just like horizontal whitespace.
+                    self.leading_ws = true;
                     return Some(tok);
                 }
                 '\r' => {
@@ -156,7 +160,7 @@ impl Iterator for Tokenizer<'_> {
                     }
                     let tok = self.make_token(PpTokenKind::Newline, lo);
                     self.at_line_start = true;
-                    self.leading_ws = false;
+                    self.leading_ws = true;
                     return Some(tok);
                 }
 
@@ -1057,6 +1061,46 @@ fn is_ident_start(c: char) -> bool {
 fn is_ident_continue(c: char) -> bool {
     matches!(c, '_' | '$') || c.is_ascii_alphanumeric()
         || (!c.is_ascii() && ucn::allowed(c as u32, false))
+}
+
+#[cfg(test)]
+mod whitespace_tests {
+    use super::*;
+
+    fn idents(src: &str) -> Vec<(String, bool, bool)> {
+        tokenize(FileId(0), src)
+            .filter_map(|t| {
+                if t.kind != PpTokenKind::Ident {
+                    return None;
+                }
+                let raw = &src[t.span.lo.0 as usize..t.span.hi.0 as usize];
+                Some((strip_line_splices(raw), t.leading_ws, t.at_line_start))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn logical_newline_sets_leading_ws_but_phase2_splice_does_not() {
+        for (src, leading_ws, at_line_start) in [
+            ("a\nb", true, true),
+            ("a\r\nb", true, true),
+            ("a\n\nb", true, true),
+            ("a\n   b", true, true),
+            ("a\\\n b", true, false),
+            ("a\\\n\nb", true, true),
+        ] {
+            let words = idents(src);
+            assert_eq!(words.last().map(|w| w.0.as_str()), Some("b"), "{src:?}");
+            assert_eq!(
+                (words.last().unwrap().1, words.last().unwrap().2),
+                (leading_ws, at_line_start),
+                "{src:?}",
+            );
+        }
+        for src in ["a\\\nb", "a\\\r\nb"] {
+            assert_eq!(idents(src), [("ab".to_owned(), false, true)], "{src:?}");
+        }
+    }
 }
 
 #[cfg(test)]

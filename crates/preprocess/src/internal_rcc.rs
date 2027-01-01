@@ -1037,6 +1037,95 @@ int zba;
     }
 
     #[test]
+    fn multiline_macro_stringification_matches_gcc_in_batch_and_stream() {
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-stringify-newline-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("stringify.c");
+        std::fs::write(&root, r#"#define STR(x) #x
+#define WRAP(x) STR(x)
+#define ID(x) x
+#define EMPTY
+const char *unindented = STR(alpha
+beta);
+const char *indented = STR(alpha
+   beta);
+const char *multiple = STR(alpha
+
+
+   beta);
+const char *spliced = STR(alpha\
+beta);
+const char *splice_space = STR(alpha\
+ beta);
+const char *punct_after = STR(alpha
++beta);
+const char *punct_before = STR(alpha+
+beta);
+const char *paren_lead = STR((
+alpha));
+const char *wrapped = WRAP(alpha
+ID(beta));
+const char *wrapped_indent = WRAP(alpha
+    ID(beta));
+const char *wrapped_empty = WRAP(alpha
+EMPTY+beta);
+const char *trailing_empty = WRAP(alpha
+EMPTY+);
+const char *leading_nl = STR(
+alpha);
+const char *trailing_nl = STR(alpha
+);
+const char *wrapped_space_arg = WRAP(alpha
+ID( beta));
+"#).unwrap();
+        let expected = [
+            "\"alpha beta\"",
+            "\"alpha beta\"",
+            "\"alpha beta\"",
+            "\"alphabeta\"",
+            "\"alpha beta\"",
+            "\"alpha +beta\"",
+            "\"alpha+ beta\"",
+            "\"( alpha)\"",
+            "\"alpha beta\"",
+            "\"alpha beta\"",
+            "\"alpha +beta\"",
+            "\"alpha +\"",
+            "\"alpha\"",
+            "\"alpha\"",
+            "\"alpha beta\"",
+        ];
+        let args = [OsString::from("-E"), OsString::from("-nostdinc")];
+        let batch = file(&root, &args);
+        let streamed = stream::start(&root, &args)
+            .expect("start streaming internal CPP")
+            .collect::<Result<Vec<_>, _>>();
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let output = batch.expect("batch internal CPP");
+        for literal in [
+            "\"alpha beta\"", "\"alphabeta\"", "\"alpha +beta\"", "\"alpha+ beta\"",
+            "\"( alpha)\"", "\"alpha +\"", "\"alpha\"",
+        ] {
+            let occurrences = expected.iter().filter(|item| **item == literal).count();
+            assert_eq!(output.matches(literal).count(), occurrences, "{literal} in {output}");
+        }
+        assert!(!output.contains("\"alpha  beta\""), "{output}");
+        assert!(!output.contains("\"alpha ID(beta)\""), "{output}");
+
+        let streamed = streamed.expect("streaming internal CPP");
+        let literals: Vec<&str> = streamed.iter()
+            .map(|token| token.spelling.as_ref())
+            .filter(|spelling| spelling.starts_with('"'))
+            .collect();
+        assert_eq!(literals.as_slice(), &expected[..]);
+    }
+
+    #[test]
     fn line_directive_filename_escapes_match_gcc_in_batch_and_stream() {
         let dir = std::env::temp_dir().join(format!(
             "mini-c-line-escapes-{}-{}",
