@@ -748,6 +748,57 @@ _Static_assert(sizeof(struct FinalNatural) == 8 && _Alignof(struct FinalNatural)
 }
 
 #[test]
+fn unnamed_union_bitfield_extent_passes_static_asserts_unpacked_and_packed() {
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-unnamed-union-bitfield-{}.c", std::process::id()));
+    let source = r#"
+union U0  { unsigned :0;  char c; };
+union U9  { unsigned :9;  char c; };
+union U17 { unsigned :17; char c; };
+union U32 { unsigned :32; char c; };
+_Static_assert(sizeof(union U0)==1 && sizeof(union U9)==2 &&
+    sizeof(union U17)==3 && sizeof(union U32)==4, "unpacked extent");
+_Static_assert(_Alignof(union U0)==1 && _Alignof(union U9)==1 &&
+    _Alignof(union U17)==1 && _Alignof(union U32)==1, "unpacked alignment");
+typedef char unpacked_stride[(sizeof(union U17[4])==12)?1:-1];
+
+#pragma pack(push, 1)
+union P0  { unsigned :0;  char c; };
+union P9  { unsigned :9;  char c; };
+union P17 { unsigned :17; char c; };
+union P32 { unsigned :32; char c; };
+#pragma pack(pop)
+_Static_assert(sizeof(union P0)==1 && sizeof(union P9)==2 &&
+    sizeof(union P17)==3 && sizeof(union P32)==4, "packed extent");
+_Static_assert(_Alignof(union P0)==1 && _Alignof(union P9)==1 &&
+    _Alignof(union P17)==1 && _Alignof(union P32)==1, "packed alignment");
+typedef char packed_stride[(sizeof(union P17[4])==12)?1:-1];
+
+#pragma pack(push, 2)
+union P2_17 { unsigned :17; char c; };
+union P2_named { unsigned :17; int member; };
+#pragma pack(pop)
+_Static_assert(sizeof(union P2_17)==3 && _Alignof(union P2_17)==1, "packed2 unnamed");
+_Static_assert(sizeof(union P2_named)==4 && _Alignof(union P2_named)==2, "packed2 named");
+"#;
+    std::fs::write(&path, source).unwrap();
+    let p = path.to_str().unwrap();
+    assert!(check(p, None).is_ok(), "none: {:?}", check(p, None));
+    #[cfg(feature = "internal-cpp")]
+    {
+        let internal = preprocess::Config { executable: "internal".into(), args: Vec::new() };
+        assert!(check(p, Some(&internal)).is_ok(), "internal: {:?}", check(p, Some(&internal)));
+        let stream = preprocess::Config { executable: "internal-stream".into(), args: Vec::new() };
+        assert!(check(p, Some(&stream)).is_ok(), "internal-stream: {:?}", check(p, Some(&stream)));
+    }
+    let cc = preprocess::Config::default();
+    if std::process::Command::new(&cc.executable).arg("--version").output().is_ok() {
+        assert!(check(p, Some(&cc)).is_ok(), "cc: {:?}", check(p, Some(&cc)));
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn static_assert_checks_block_and_file_scope_conditions() {
     let path = std::env::temp_dir().join(format!("mini-c-static-assert-{}.c", std::process::id()));
     let p = path.to_str().unwrap();

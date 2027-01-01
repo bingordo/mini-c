@@ -1618,6 +1618,24 @@ fn c99_unnamed_bitfields_skip_initializer_slots_and_zero_width_aligns_next_field
 }
 
 #[test]
+fn c99_unnamed_union_bitfields_reserve_storage_extent_without_alignment() {
+    check(concat!(
+        "union U0  { unsigned :0;  char c; };",
+        "union U9  { unsigned :9;  char c; };",
+        "union U17 { unsigned :17; char c; };",
+        "union U32 { unsigned :32; char c; };",
+        "union U33 { unsigned long :33; char c; };",
+        "_Static_assert(sizeof(union U0)==1 && sizeof(union U9)==2 && ",
+        "sizeof(union U17)==3 && sizeof(union U32)==4 && sizeof(union U33)==5, \"extent\");",
+        "_Static_assert(_Alignof(union U0)==1 && _Alignof(union U9)==1 && ",
+        "_Alignof(union U17)==1 && _Alignof(union U32)==1 && _Alignof(union U33)==1, \"alignment\");",
+        "typedef char array_stride[(sizeof(union U17[3])==9)?1:-1];",
+        "union U9 u9; union U17 u17;",
+        "int f(void){return sizeof(u9)==2 && sizeof(u17)==3;}"
+    )).expect("unnamed union bit-fields reserve byte extent without alignment");
+}
+
+#[test]
 fn c99_bool_bitfields_have_byte_units_and_mixed_int_layout() {
     // _Bool uses one-byte storage units; distinct named bit-fields can share
     // the byte and cannot cause the backend to access a whole int word.
