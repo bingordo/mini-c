@@ -1126,18 +1126,24 @@ impl Checker {
                 if matches!(result.unqualified(), CType::Array(..)) {
                     return Err(type_error(span, "function cannot return an array"));
                 }
-                let mut converted = Vec::with_capacity(params.len());
-                for param in params {
-                    let resolved = self.resolve(param, span)?;
-                    let ty = self.adjust_parameter(resolved);
-                    if ty.is_variably_modified() {
-                        return Err(type_error(span, "variably modified function parameter types require parameter scope resolution"));
+                self.tags.borrow_mut().push(HashMap::new());
+                let converted = (|| -> Result<Vec<CType>, Diagnostic> {
+                    let mut converted = Vec::with_capacity(params.len());
+                    for param in params {
+                        let resolved = self.resolve(param, span)?;
+                        let ty = self.adjust_parameter(resolved);
+                        if ty.is_variably_modified() {
+                            return Err(type_error(span, "variably modified function parameter types require parameter scope resolution"));
+                        }
+                        if !ty.is_object() {
+                            return Err(type_error(span, "parameter requires a complete non-void object type"));
+                        }
+                        converted.push(ty);
                     }
-                    if !ty.is_object() {
-                        return Err(type_error(span, "parameter requires a complete non-void object type"));
-                    }
-                    converted.push(ty);
-                }
+                    Ok(converted)
+                })();
+                self.pop_tag_scope();
+                let converted = converted?;
                 if matches!(ty, Type::VariadicFunction { .. }) {
                     CType::VariadicFunction { result: Box::new(result), params: converted }
                 } else {
@@ -2367,51 +2373,62 @@ impl Checker {
         if matches!(result.unqualified(), CType::Array(..)) {
             return Err(type_error(func.span, "function cannot return an array"));
         }
-        let params = self.resolve_definition_parameters(&func)?;
-        let parameter_types = params.iter().map(|p| {
-            let ty = p.ty.unqualified();
-            if !func.old_style { return Self::parameter_signature_type(ty); }
-            if matches!(ty, CType::Floating(mini_c_syntax::ast::FloatRank::Float)) {
-                CType::Floating(mini_c_syntax::ast::FloatRank::Double)
-            } else { self.target.promote(ty) }
-        }).collect();
-        let signature = if func.variadic {
-            CType::VariadicFunction {
-                result: Box::new(result.clone()),
-                params: parameter_types,
-            }
-        } else {
-            CType::Function {
-                result: Box::new(result.clone()),
-                params: parameter_types,
-            }
-        };
-        // Resolve labels independently of ordinary lexical identifier scopes.
-        // A jump may target a label declared later in the same function.
+        self.tags.borrow_mut().push(HashMap::new());
+        let mut params = Vec::new();
+        let mut signature = None;
         let mut function_labels = HashMap::new();
-        Self::collect_function_labels(&func.body, &mut function_labels)?;
-        // Register before checking the body: recursive calls are legal.
-        let declaration_type = if func.old_style {
-            if let Some(prior) = self.global(&func.name) {
-                if !matches!(&prior.ty, CType::UnprototypedFunction { .. })
-                    && signature.composite(&prior.ty).is_none()
-                {
-                    return Err(Diagnostic::coded(func.span, DiagnosticCode::SemanticConflictingDeclaration,
-                        format!("conflicting declaration of '{}'", func.name)));
+        let setup = (|| -> Result<(), Diagnostic> {
+            params = self.resolve_definition_parameters(&func)?;
+            let parameter_types = params.iter().map(|p| {
+                let ty = p.ty.unqualified();
+                if !func.old_style { return Self::parameter_signature_type(ty); }
+                if matches!(ty, CType::Floating(mini_c_syntax::ast::FloatRank::Float)) {
+                    CType::Floating(mini_c_syntax::ast::FloatRank::Double)
+                } else { self.target.promote(ty) }
+            }).collect();
+            let built = if func.variadic {
+                CType::VariadicFunction {
+                    result: Box::new(result.clone()),
+                    params: parameter_types,
                 }
+            } else {
+                CType::Function {
+                    result: Box::new(result.clone()),
+                    params: parameter_types,
+                }
+            };
+            // Resolve labels independently of ordinary lexical identifier scopes.
+            // A jump may target a label declared later in the same function.
+            Self::collect_function_labels(&func.body, &mut function_labels)?;
+            // Register before checking the body: recursive calls are legal.
+            let declaration_type = if func.old_style {
+                if let Some(prior) = self.global(&func.name) {
+                    if !matches!(&prior.ty, CType::UnprototypedFunction { .. })
+                        && built.composite(&prior.ty).is_none()
+                    {
+                        return Err(Diagnostic::coded(func.span, DiagnosticCode::SemanticConflictingDeclaration,
+                            format!("conflicting declaration of '{}'", func.name)));
+                    }
+                }
+                CType::UnprototypedFunction { result: Box::new(result.clone()) }
+            } else { built.clone() };
+            self.declare_global(&func.name, declaration_type, SymbolKind::Function, true, func.storage,
+                func.name_span.unwrap_or(func.span))?;
+            self.record_function_specifier(&func.name, func.is_inline, func.storage, func.span);
+            if func.old_style {
+                self.globals.get_mut(&func.name).expect("registered function")
+                    .old_style_signature = Some(built.clone());
             }
-            CType::UnprototypedFunction { result: Box::new(result.clone()) }
-        } else { signature.clone() };
-        self.declare_global(&func.name, declaration_type, SymbolKind::Function, true, func.storage,
-            func.name_span.unwrap_or(func.span))?;
-        self.record_function_specifier(&func.name, func.is_inline, func.storage, func.span);
-        if func.old_style {
-            self.globals.get_mut(&func.name).expect("registered function")
-                .old_style_signature = Some(signature.clone());
+            signature = Some(built);
+            Ok(())
+        })();
+        if let Err(error) = setup {
+            self.pop_tag_scope();
+            return Err(error);
         }
+        let signature = signature.expect("function setup computes signature");
         self.locals.push(HashMap::new());
         self.push_warning_scope();
-        self.tags.borrow_mut().push(HashMap::new());
         self.function_labels = function_labels;
         self.result_ty = Some(result);
         self.current_signature = (!func.old_style).then_some(signature.clone());
@@ -4049,20 +4066,26 @@ impl Checker {
                 if matches!(result.unqualified(), CType::Array(..)) {
                     return Err(type_error(span, "function cannot return an array"));
                 }
-                let mut converted = Vec::with_capacity(params.len());
-                for param in params {
-                    let resolved = self.resolve_sizeof_type(param, span)?;
-                    let ty = self.adjust_parameter(resolved);
-                    if ty.is_variably_modified() {
-                        return Err(type_error(span,
-                            "variably modified function parameter types require parameter scope resolution"));
+                self.tags.borrow_mut().push(HashMap::new());
+                let converted = (|| -> Result<Vec<CType>, Diagnostic> {
+                    let mut converted = Vec::with_capacity(params.len());
+                    for param in params {
+                        let resolved = self.resolve_sizeof_type(param, span)?;
+                        let ty = self.adjust_parameter(resolved);
+                        if ty.is_variably_modified() {
+                            return Err(type_error(span,
+                                "variably modified function parameter types require parameter scope resolution"));
+                        }
+                        if !ty.is_object() {
+                            return Err(type_error(span,
+                                "parameter requires a complete non-void object type"));
+                        }
+                        converted.push(ty);
                     }
-                    if !ty.is_object() {
-                        return Err(type_error(span,
-                            "parameter requires a complete non-void object type"));
-                    }
-                    converted.push(ty);
-                }
+                    Ok(converted)
+                })();
+                self.pop_tag_scope();
+                let converted = converted?;
                 if matches!(ty, Type::VariadicFunction { .. }) {
                     CType::VariadicFunction { result: Box::new(result), params: converted }
                 } else {
