@@ -414,6 +414,63 @@
     }
 
     #[test]
+    fn gnu_unused_object_attribute_suppresses_only_unused_diagnostics() {
+        let path = std::env::temp_dir().join(format!(
+            "mini-c-unused-object-{}-{}.c", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap().as_nanos()));
+        let filename = path.to_str().unwrap();
+        // GCC 14 oracle: accepted with -std=gnu11 -Wall -Wextra -Werror.
+        let source = r#"
+static int x __attribute__((unused));
+static int __attribute__((unused)) y;
+__attribute__((unused)) static int z;
+typedef int unused_typedef __attribute__((unused));
+int f(int p __attribute__((unused)),
+      int __attribute__((unused)) q,
+      __attribute__((unused)) int r) {
+    int a __attribute__((unused));
+    int __attribute__((unused)) b;
+    __attribute__((unused)) int c;
+    int set_but_unused __attribute__((unused));
+    set_but_unused = 1;
+    static int local_static __attribute__((unused));
+    return 1;
+}
+"#;
+        std::fs::write(&path, source).unwrap();
+        let mut policy = WarningPolicy::default();
+        policy.apply_flag("-Wall").unwrap();
+        policy.apply_flag("-Wextra").unwrap();
+        policy.apply_flag("-Werror").unwrap();
+        assert!(check_with_policy(filename, None, &policy).is_ok(),
+            "attributed unused objects: {:?}", check_with_policy(filename, None, &policy));
+        let strict = check_with_mode(filename, None, &WarningPolicy::default(),
+            GnuExtensions::Disabled).unwrap_err();
+        assert!(strict.contains("-std=gnu11"), "{strict}");
+
+        std::fs::write(&path, "int f(int p) { int local = 1; return 0; }\n").unwrap();
+        let control = check_with_policy(filename, None, &policy).unwrap_err();
+        assert!(control.contains("warnings treated as errors"), "{control}");
+
+        for (invalid, message) in [
+            ("int f(void) { int y __attribute__((pure)); return 1; }\n",
+             "GNU function attribute requires a function declarator"),
+            ("int f(void) { int y __attribute__((unused(1))); return 1; }\n",
+             "unsupported arguments to GNU attribute 'unused'"),
+            ("int f(void) { int y __attribute__((unknown_extension)); return 1; }\n",
+             "unsupported GNU attribute"),
+            ("int f(void) { int y __attribute__((weak)); return 1; }\n",
+             "GNU symbol attribute requires a file-scope declarator"),
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            let failure = check_with_policy(filename, None, &policy).unwrap_err();
+            assert!(failure.contains(message), "expected '{message}', got: {failure}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn warning_options_are_parsed_without_leaking_to_cpp() {
         let opts = parse_options([
             "check", "-Wall", "-Wextra", "-Werror",

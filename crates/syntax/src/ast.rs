@@ -56,6 +56,8 @@ pub struct SymbolAttributes {
     /// A checked function declaration promises not to return normally.
     /// This fact is independent of the function's ABI signature.
     pub noreturn: bool,
+    /// GNU `unused` suppresses diagnostics for an otherwise unused object.
+    pub unused: bool,
 }
 impl SymbolAttributes {
     /// Whether native symbol emission needs non-default ELF annotations.
@@ -69,7 +71,8 @@ impl SymbolAttributes {
             return Err("conflicting GNU symbol visibility annotations");
         }
         Ok(Self { weak: self.weak || other.weak, comdat: self.comdat || other.comdat,
-            visibility: other.visibility.or(self.visibility), noreturn: self.noreturn || other.noreturn })
+            visibility: other.visibility.or(self.visibility), noreturn: self.noreturn || other.noreturn,
+            unused: self.unused || other.unused })
     }
 }
 

@@ -34,7 +34,7 @@ fn gnu_attribute_spelling(name: &str) -> &str {
 fn is_deferrable_prefix_function_attribute(name: &str) -> bool {
     matches!(name,
         "nothrow" | "leaf" | "pure" | "const" | "cold" | "warn_unused_result"
-        | "unused" | "deprecated" | "returns_nonnull" | "noclone" | "artificial")
+        | "deprecated" | "returns_nonnull" | "noclone" | "artificial")
 }
 
 /// Syntactic declarator operators, stored inside-out until the base type is known.
@@ -288,7 +288,7 @@ impl<'a> Parser<'a> {
     fn is_declaration_start(&self, token:&ParserToken<'_>)->bool {
         self.is_type_start(token) || matches!(token.text.as_ref(),
             "typedef" | "static" | "extern" | "register" | "__auto_type"
-            | "_Static_assert")
+            | "_Static_assert" | "__attribute__" | "__attribute")
     }
 
     /// Return the declarator-start span when a file-scope declaration omits
@@ -1072,10 +1072,11 @@ impl<'a> Parser<'a> {
         Ok(alignment)
     }
 
-    fn parse_gnu_declarator_attributes(&mut self, function_params: Option<(usize, bool)>, decl_type: Option<&mut Type>)
+    fn parse_gnu_declarator_attributes(&mut self, function_params: Option<(usize, bool)>,
+        decl_type: Option<&mut Type>, local_attributes: Option<&mut SymbolAttributes>)
         -> Result<(), Diagnostic>
     {
-        self.parse_gnu_attributes(function_params, decl_type, None, None, false)
+        self.parse_gnu_attributes(function_params, decl_type, None, None, false, local_attributes)
     }
 
     /// Parse the common GNU attribute list with the appropriate layout owner.
@@ -1085,7 +1086,7 @@ impl<'a> Parser<'a> {
     /// (bingordo/compiler#10623).
     fn parse_gnu_attributes(&mut self, function_params: Option<(usize, bool)>,
         mut decl_type: Option<&mut Type>, mut aggregate_alignments: Option<&mut Vec<MemberAlignment>>, mut symbol_attributes: Option<&mut SymbolAttributes>,
-        file_prefix: bool)
+        file_prefix: bool, mut local_attributes: Option<&mut SymbolAttributes>)
         -> Result<(), Diagnostic>
     {
         let function = function_params.is_some();
@@ -1180,6 +1181,21 @@ impl<'a> Parser<'a> {
                         self.expect(")")?;
                     }
                 }
+                // `unused` is valid on functions, parameters, and objects;
+                // retain it as declarator metadata so diagnostics honor it.
+                "unused" => {
+                    if self.peek()?.is_some_and(|t| t.text.as_ref() == "(") {
+                        return Err(Diagnostic::coded(token.span,
+                            DiagnosticCode::SyntaxInvalidDeclaration,
+                            format!("unsupported arguments to GNU attribute '{}'", token.text.as_ref())));
+                    }
+                    if let Some(attrs) = symbol_attributes.as_deref_mut() {
+                        attrs.unused = true;
+                    }
+                    if let Some(attrs) = local_attributes.as_deref_mut() {
+                        attrs.unused = true;
+                    }
+                }
                 // Preserve file-scope noreturn as a declaration fact, not a
                 // function type qualifier. Keep other declarator contexts
                 // conservative until they have a checked metadata owner.
@@ -1203,7 +1219,7 @@ impl<'a> Parser<'a> {
                 // spellings cannot change generated code. Argument-bearing
                 // uses stay fail-closed like their neighbors.
                 "nothrow" | "leaf" | "pure" | "const" | "cold"
-                | "warn_unused_result" | "unused" | "deprecated"
+                | "warn_unused_result" | "deprecated"
                 | "returns_nonnull" | "noclone" | "artificial" => {
                     if self.peek()?.is_some_and(|t| t.text.as_ref() == "(") {
                         return Err(Diagnostic::coded(token.span,
@@ -1427,8 +1443,11 @@ impl<'a> Parser<'a> {
                     format!("unsupported GNU attribute '{}' (possible ABI or semantic effect)",
                         token.text.as_ref()))),
             }
+            let unused_object = name == "unused"
+                && (symbol_attributes.is_some() || local_attributes.is_some());
             if !function && !matches!(name,"mode"|"aligned"|"weak"|"visibility"|"compiler_comdat")
-                && !(name == "noreturn" && symbol_attributes.is_some()) {
+                && !(name == "noreturn" && symbol_attributes.is_some())
+                && !unused_object {
                 if file_prefix && is_deferrable_prefix_function_attribute(name) {
                     // GCC attaches a prefix attribute list to the declaration
                     // that follows; whether that declarator is a function is
@@ -1543,7 +1562,7 @@ impl<'a> Parser<'a> {
                     match &direct {
                         Declarator::Function(_, params, variadic, _) => Some((params.len(), *variadic)),
                         _ => None,
-                    }, None, None, attributes.as_deref_mut(), false
+                    }, None, None, attributes.as_deref_mut(), false, None
                 )?;
             } else {
                 break;
@@ -1624,6 +1643,8 @@ impl<'a> Parser<'a> {
             return Ok((params, false));
         }
         loop {
+            let mut parameter_attributes = SymbolAttributes::default();
+            self.parse_local_prefix_attributes(&mut parameter_attributes)?;
             let token_span = self.peek()?.map_or(self.eof_span(), |token| token.span);
             if self.peek()?.is_some_and(|token| matches!(token.text.as_ref(), "," | ")")) {
                 return Err(Diagnostic::coded(token_span, DiagnosticCode::SyntaxExpectedParameter,
@@ -1635,6 +1656,7 @@ impl<'a> Parser<'a> {
             } else {
                 StorageClass::Default
             };
+            self.parse_local_prefix_attributes(&mut parameter_attributes)?;
             let (base, lo) = self.parse_type()?
                 .ok_or_else(|| Diagnostic::coded(self.eof_span(),
                     DiagnosticCode::SyntaxExpectedParameter, "expected parameter type"))?;
@@ -1649,12 +1671,14 @@ impl<'a> Parser<'a> {
                     return Err(Diagnostic::new(self.eof_span(), "expected ')'"));
                 }
             }
-            let (name, ty, _, name_span) = self.parse_declarator_shape(true)?.finish(base);
+            self.parse_local_prefix_attributes(&mut parameter_attributes)?;
+            let (name, mut ty, _, name_span) = self.parse_declarator_shape(true)?.finish(base);
+            self.parse_local_declarator_attributes(&mut ty, &mut parameter_attributes)?;
             if ty == Type::Void {
                 return Err(Diagnostic::coded(token_span, DiagnosticCode::SyntaxExpectedParameter,
                     "parameter cannot have void type"));
             }
-            params.push(Decl { symbol_attributes: SymbolAttributes::default(),
+            params.push(Decl { symbol_attributes: parameter_attributes,
                 is_inline: false,
                 storage,
                 name,
@@ -1739,7 +1763,8 @@ impl<'a> Parser<'a> {
 
     /// Apply trailing declarator attributes consistently for block objects,
     /// including tag-based declarations and each comma-separated declarator.
-    fn parse_local_declarator_attributes(&mut self, ty:&mut Type)->Result<(),Diagnostic> {
+    fn parse_local_declarator_attributes(&mut self, ty: &mut Type,
+        attributes: &mut SymbolAttributes) -> Result<(), Diagnostic> {
         while self.peek()?.is_some_and(|t|
             matches!(t.text.as_ref(),"__attribute__"|"__attribute")) {
             let signature=match ty {
@@ -1747,7 +1772,19 @@ impl<'a> Parser<'a> {
                 Type::VariadicFunction{params,..}=>Some((params.len(),true)),
                 _=>None,
             };
-            self.parse_gnu_declarator_attributes(signature,Some(ty))?;
+            self.parse_gnu_declarator_attributes(signature, Some(ty), Some(attributes))?;
+        }
+        Ok(())
+    }
+
+    /// Parse GNU attributes in a local-declaration prefix position. Only
+    /// attributes valid on non-function objects carry checked metadata; the
+    /// existing per-attribute placement gates remain unchanged.
+    fn parse_local_prefix_attributes(&mut self,
+        attributes: &mut SymbolAttributes) -> Result<(), Diagnostic> {
+        while self.peek()?.is_some_and(|t|
+            matches!(t.text.as_ref(), "__attribute__" | "__attribute")) {
+            self.parse_gnu_attributes(None, None, None, None, false, Some(attributes))?;
         }
         Ok(())
     }
@@ -1770,6 +1807,8 @@ impl<'a> Parser<'a> {
     /// preserves typedef shadowing and ordinary C declaration scope.
     /// Callers inside blocks flatten these into statements in the same scope.
     fn parse_decl_group(&mut self, is_typedef: bool) -> Result<Vec<Decl>, Diagnostic> {
+        let mut prefix_attributes = SymbolAttributes::default();
+        self.parse_local_prefix_attributes(&mut prefix_attributes)?;
         let storage_span = self.peek()?.map_or(self.eof_span(), |t| t.span);
         let storage = match self.peek()?.map(|t| t.text).as_deref() {
             Some("static") => { self.take()?; StorageClass::Static },
@@ -1781,6 +1820,7 @@ impl<'a> Parser<'a> {
             return Err(Diagnostic::coded(storage_span, DiagnosticCode::SyntaxInvalidDeclaration,
                 "typedef cannot combine with storage class"));
         }
+        self.parse_local_prefix_attributes(&mut prefix_attributes)?;
         // GNU __auto_type has one bare declarator and an initializer.
         // Its identifier is not in scope until after that initializer.
         if self.peek()?.is_some_and(|t| t.text.as_ref()=="__auto_type") {
@@ -1790,7 +1830,8 @@ impl<'a> Parser<'a> {
                 return Err(Diagnostic::coded(marker.span,DiagnosticCode::SyntaxInvalidDeclaration,
                     "invalid storage class for __auto_type"));
             }
-            let (name,ty,nested,name_span)=self.parse_declarator_shape(false)?.finish(Type::AutoType);
+            let (name,mut ty,nested,name_span)=self.parse_declarator_shape(false)?.finish(Type::AutoType);
+            self.parse_local_declarator_attributes(&mut ty, &mut prefix_attributes)?;
             if name.is_empty() || ty!=Type::AutoType || nested.is_some() {
                 return Err(Diagnostic::coded(marker.span,DiagnosticCode::SyntaxInvalidDeclaration,
                     "__auto_type requires a single bare identifier"));
@@ -1799,16 +1840,18 @@ impl<'a> Parser<'a> {
             let init=Some(self.parse_initializer()?);
             let end=self.expect(";")?.span.hi;
             self.scopes.declare(&name,Binding::Ordinary);
-            return Ok(vec![Decl{symbol_attributes: SymbolAttributes::default(),storage,is_inline:false,name,name_span,ty,implicit_int:false,asm_label:None,init,
+            return Ok(vec![Decl{symbol_attributes: prefix_attributes,storage,is_inline:false,name,name_span,ty,implicit_int:false,asm_label:None,init,
                 span:Span{lo:marker.span.lo,hi:end}}]);
         }
         let (base, start) = self.parse_type()?
             .ok_or_else(|| Diagnostic::new(self.eof_span(), "expected type"))?;
+        self.parse_local_prefix_attributes(&mut prefix_attributes)?;
         let mut declarations = Vec::new();
         loop {
             let (name, mut ty, _, name_span) =
                 self.parse_declarator_shape(false)?.finish(base.clone());
-            self.parse_local_declarator_attributes(&mut ty)?;
+            let mut declaration_attributes = prefix_attributes;
+            self.parse_local_declarator_attributes(&mut ty, &mut declaration_attributes)?;
             self.scopes.declare(&name,
                 if is_typedef { Binding::Typedef } else { Binding::Ordinary });
             let initializer_operator = self.peek()?.filter(|t| t.text.as_ref() == "=").map(|t| t.span);
@@ -1824,7 +1867,7 @@ impl<'a> Parser<'a> {
                         "typedef cannot have an initializer"));
                 }
             }
-            declarations.push(Decl { symbol_attributes: SymbolAttributes::default(),
+            declarations.push(Decl { symbol_attributes: declaration_attributes,
                 is_inline: false,
                 storage, name, name_span, ty, implicit_int: false, asm_label: None, init,
                 span: Span { lo: start, hi: start },
@@ -1850,6 +1893,8 @@ impl<'a> Parser<'a> {
     fn parse_tag_or_decl(&mut self) -> Result<Vec<Stmt>, Diagnostic> {
         let (base, start) = self.parse_type()?
             .ok_or_else(|| Diagnostic::new(self.eof_span(), "expected tag type"))?;
+        let mut prefix_attributes = SymbolAttributes::default();
+        self.parse_local_prefix_attributes(&mut prefix_attributes)?;
         if self.peek()?.is_some_and(|t| t.text.as_ref() == ";") {
             self.take()?;
             return Ok(vec![Stmt::Tag(base)]);
@@ -1857,7 +1902,8 @@ impl<'a> Parser<'a> {
         let mut statements = Vec::new();
         loop {
             let (name, mut ty, _, name_span) = self.parse_declarator_shape(false)?.finish(base.clone());
-            self.parse_local_declarator_attributes(&mut ty)?;
+            let mut declaration_attributes = prefix_attributes;
+            self.parse_local_declarator_attributes(&mut ty, &mut declaration_attributes)?;
             // Each name enters scope before its own initializer, so a later
             // declarator may initialize from an earlier one in the group.
             self.scopes.declare(&name, Binding::Ordinary);
@@ -1865,7 +1911,7 @@ impl<'a> Parser<'a> {
                 self.take()?;
                 Some(self.parse_initializer()?)
             } else { None };
-            statements.push(Stmt::Decl(Decl { symbol_attributes: SymbolAttributes::default(),
+            statements.push(Stmt::Decl(Decl { symbol_attributes: declaration_attributes,
                 is_inline: false,
                 storage: StorageClass::Default, name, name_span, ty, implicit_int: false, asm_label: None, init,
                 span: Span { lo: start, hi: start },
@@ -2537,7 +2583,7 @@ impl<'a> Parser<'a> {
                 let mut alignments = Vec::new();
                 while self.peek()?.is_some_and(|t|
                     matches!(t.text.as_ref(), "__attribute__" | "__attribute")) {
-                    self.parse_gnu_attributes(None, None, Some(&mut alignments), None, false)?;
+                    self.parse_gnu_attributes(None, None, Some(&mut alignments), None, false, None)?;
                 }
                 let tag = self.peek()?.filter(|t| self.is_identifier(t))
                     .map(|t| t.text.to_string());
@@ -2641,7 +2687,7 @@ impl<'a> Parser<'a> {
                     else { Type::Struct { tag, members, close } };
                 while self.peek()?.is_some_and(|t|
                     matches!(t.text.as_ref(), "__attribute__" | "__attribute")) {
-                    self.parse_gnu_attributes(None, None, Some(&mut alignments), None, false)?;
+                    self.parse_gnu_attributes(None, None, Some(&mut alignments), None, false, None)?;
                 }
                 if alignments.is_empty() { aggregate }
                 else { Type::AggregateAligned(Box::new(aggregate), alignments) }
@@ -2794,7 +2840,7 @@ impl Parser<'_> {
                     attributes.noreturn = true;
                 }
                 Some("__attribute__" | "__attribute") => {
-                    self.parse_gnu_attributes(None, None, None, Some(attributes), true)?;
+                    self.parse_gnu_attributes(None, None, None, Some(attributes), true, None)?;
                 }
                 _ => return Ok(()),
             }
@@ -2869,7 +2915,7 @@ impl Parser<'_> {
                     Type::VariadicFunction { params, .. } => Some((params.len(), true)),
                     _ => None,
                 };
-                self.parse_gnu_attributes(signature, Some(&mut ty), None, Some(&mut symbol_attributes), false)?;
+                self.parse_gnu_attributes(signature, Some(&mut ty), None, Some(&mut symbol_attributes), false, None)?;
             }
             Self::validate_noreturn_declarator(symbol_attributes, &ty, is_typedef,
                 name_span.unwrap_or(Span { lo: start, hi: start }))?;
@@ -2929,7 +2975,7 @@ impl Parser<'_> {
         }
         let mut prefix_attributes = SymbolAttributes::default();
         while self.peek()?.is_some_and(|t| matches!(t.text.as_ref(), "__attribute__" | "__attribute")) {
-            self.parse_gnu_attributes(None, None, None, Some(&mut prefix_attributes), true)?;
+            self.parse_gnu_attributes(None, None, None, Some(&mut prefix_attributes), true, None)?;
         }
         let is_typedef = self.peek()?.is_some_and(|t| t.text.as_ref() == "typedef");
         if is_typedef { self.take()?; }
@@ -3054,7 +3100,7 @@ impl Parser<'_> {
                 Type::VariadicFunction { params, .. } => Some((params.len(), true)),
                 _ => None,
             };
-            self.parse_gnu_attributes(signature, Some(&mut ty), None, Some(&mut symbol_attributes), false)?;
+            self.parse_gnu_attributes(signature, Some(&mut ty), None, Some(&mut symbol_attributes), false, None)?;
         }
         Self::validate_noreturn_declarator(symbol_attributes, &ty, is_typedef,
             name_span.unwrap_or(storage_span))?;

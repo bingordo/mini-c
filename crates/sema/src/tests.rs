@@ -3488,6 +3488,24 @@ fn gnu_empty_attribute_slots_preserve_checked_signatures_and_noreturn() {
 }
 
 #[test]
+fn gnu_unused_object_attribute_preserves_checked_metadata() {
+    let items = check(concat!(
+        "static int x __attribute__((unused));",
+        "int f(int p __attribute__((unused))) {",
+        "    int y __attribute__((unused));",
+        "    return p + y;",
+        "}"
+    )).expect("unused object attributes should pass sema");
+    let CheckedItem::Declaration(x) = &items[0] else { panic!("x declaration expected") };
+    assert!(x.symbol_attributes.unused);
+    let CheckedItem::Function(f) = &items[1] else { panic!("f function expected") };
+    assert!(f.params[0].symbol_attributes.unused);
+    let CheckedStmt::Block(stmts) = &f.body else { panic!("function block expected") };
+    let CheckedStmt::Decl(y) = &stmts[0] else { panic!("local y declaration expected") };
+    assert!(y.symbol_attributes.unused);
+}
+
+#[test]
 fn function_redeclarations_ignore_only_top_level_parameter_const() {
     // C17 6.7.6.3p15: qualifiers on the parameter object itself do
     // not distinguish function types across declarations.

@@ -40,6 +40,32 @@ fn unused_parameter_requires_wextra() {
 }
 
 #[test]
+fn unused_attribute_suppresses_local_and_parameter_warnings() {
+    let source = r#"
+        int f(int p __attribute__((unused)),
+              int __attribute__((unused)) q,
+              __attribute__((unused)) int r) {
+            int a __attribute__((unused));
+            int __attribute__((unused)) b;
+            __attribute__((unused)) int c;
+            int d __attribute__((unused));
+            d = 1;
+            static int s __attribute__((unused));
+            int plain;
+            return 0;
+        }
+    "#;
+    assert_eq!(warning_names(source, &["-Wall", "-Wextra"]), vec![
+        ("unused variable 'plain'".into(), "unused-variable"),
+    ]);
+    let plain = "int f(int p) { int y; return 0; }";
+    assert_eq!(warning_names(plain, &["-Wall", "-Wextra"]), vec![
+        ("unused parameter 'p'".into(), "unused-parameter"),
+        ("unused variable 'y'".into(), "unused-variable"),
+    ]);
+}
+
+#[test]
 fn nested_shadow_names_track_distinct_bindings() {
     let source = "int f(int value) { { int value = 1; return value; } }";
     let warnings = warning_names(source, &["-Wunused-parameter", "-Wunused-variable", "-Wshadow"]);

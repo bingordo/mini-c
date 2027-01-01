@@ -92,6 +92,18 @@ impl Checker {
         }
     }
 
+    /// Exempt a just-registered binding from unused diagnostics while keeping
+    /// its reference/write tracking available for later analysis.
+    pub(super) fn exempt_warning_binding(&self, name: &str) {
+        if !self.track_unused_warnings() { return; }
+        for scope in self.warning_scopes.borrow_mut().iter_mut().rev() {
+            if let Some(binding) = scope.get_mut(name) {
+                binding.exempt = true;
+                break;
+            }
+        }
+    }
+
     /// Mark the innermost visible binding, including inside nested expressions.
     pub(super) fn reference_warning_binding(&self, name: &str) {
         if !self.track_unused_warnings() { return; }
