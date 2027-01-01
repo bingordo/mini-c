@@ -515,6 +515,10 @@ pub struct Checker {
     tags: RefCell<Vec<HashMap<String, TagEntry>>>,
     /// Stable definition lookup independent of currently visible shadowing tags.
     tag_definitions: RefCell<HashMap<u64, CType>>,
+    /// Resolved common specifiers for comma declaration groups. Keeps one
+    /// nominal identity for an inline aggregate/enum definition shared by
+    /// several declarators.
+    declaration_groups: RefCell<HashMap<u64, CType>>,
     globals: HashMap<String, Symbol>,
     symbol_attributes: HashMap<String, SymbolAttributes>,
     next_vla_bound: u64,
@@ -560,11 +564,12 @@ struct TagRollbackLog {
     base_depth: usize,
     tags: HashMap<(usize, String), Option<TagEntry>>,
     definitions: HashMap<u64, Option<CType>>,
+    declaration_groups: HashMap<u64, Option<CType>>,
 }
 
 impl Checker {
     pub fn new(target: Target) -> Result<Self, Diagnostic> {
-        Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), globals: HashMap::new(), symbol_attributes: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, expr_depth: 0, stmt_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, tag_rollback_log: RefCell::new(None), statement_undo: Vec::new(),
+        Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), declaration_groups: RefCell::new(HashMap::new()), globals: HashMap::new(), symbol_attributes: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, expr_depth: 0, stmt_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, tag_rollback_log: RefCell::new(None), statement_undo: Vec::new(),
             recovery_errors: None, recovery_damaged_item: false, recovery_dependency: Cell::new(false), recovery_item_invalid: false,
             recovery_invalid_globals: HashMap::new(), recovery_limit: 0,
             warning_policy: WarningPolicy::default(),
@@ -713,6 +718,7 @@ impl Checker {
             base_depth,
             tags: HashMap::new(),
             definitions: HashMap::new(),
+            declaration_groups: HashMap::new(),
         }));
         assert!(previous.is_none(), "nested semantic tag transactions are unsupported");
     }
@@ -736,6 +742,14 @@ impl Checker {
                     None => { definitions.remove(&identity); }
                 }
             }
+            drop(definitions);
+            let mut groups = self.declaration_groups.borrow_mut();
+            for (group, previous) in log.declaration_groups {
+                match previous {
+                    Some(ty) => { groups.insert(group, ty); }
+                    None => { groups.remove(&group); }
+                }
+            }
         }
     }
 
@@ -755,6 +769,13 @@ impl Checker {
         let previous = self.tag_definitions.borrow_mut().insert(identity, ty);
         if let Some(log) = self.tag_rollback_log.borrow_mut().as_mut() {
             log.definitions.entry(identity).or_insert(previous);
+        }
+    }
+
+    fn insert_declaration_group(&self, group: u64, ty: CType) {
+        let previous = self.declaration_groups.borrow_mut().insert(group, ty);
+        if let Some(log) = self.tag_rollback_log.borrow_mut().as_mut() {
+            log.declaration_groups.entry(group).or_insert(previous);
         }
     }
 
@@ -931,6 +952,13 @@ impl Checker {
     fn resolve(&mut self, ty: &Type, span: Span) -> Result<CType, Diagnostic> {
         Ok(match ty {
             Type::AutoType => return Err(type_error(span,"__auto_type requires an inferred local declaration")),
+            Type::DeclarationGroup { group, ty } => {
+                let cached=self.declaration_groups.borrow().get(group).cloned();
+                if let Some(resolved)=cached { return Ok(resolved); }
+                let resolved=self.resolve(ty, span)?;
+                self.insert_declaration_group(*group, resolved.clone());
+                resolved
+            }
             Type::TypeOfType(inner) => {
                 let ty=self.resolve(inner,span)?;
                 if ty.is_variably_modified() {
@@ -1717,6 +1745,7 @@ impl Checker {
     /// inline definitions stay deferred to the real initializer check.
     fn initializer_peek_type_name(&self, ty: &Type) -> Option<CType> {
         match ty {
+            Type::DeclarationGroup { ty, .. } => self.initializer_peek_type_name(ty),
             Type::Qualified(inner, _) => self.initializer_peek_type_name(inner),
             Type::Alias(name) => {
                 let symbol = self.lookup(name)?;
@@ -2509,6 +2538,9 @@ impl Checker {
         }
         let linkage = self.global(&func.name).expect("registered function").linkage;
         if symbol_attributes != SymbolAttributes::default() { self.symbol_attributes.insert(func.name.clone(), symbol_attributes); }
+        // Local comma declaration groups end with this function; retain no
+        // resolved local specifiers after its body has been checked.
+        self.declaration_groups.borrow_mut().clear();
         Ok(CheckedFunction { linkage, symbol_attributes,
             inline_only_candidate: func.is_inline && func.storage == StorageClass::Default && linkage == Linkage::External,
             name: func.name, signature, params, body, span: func.span })
@@ -2532,6 +2564,7 @@ impl Checker {
             let local_snapshot = self.locals.clone();
             let tag_snapshot = self.tags.borrow().clone();
             let definitions_snapshot = self.tag_definitions.borrow().clone();
+            let declaration_groups_snapshot = self.declaration_groups.borrow().clone();
             let loop_depth = self.loop_depth;
             let switches = self.switches.clone();
             let vm_scopes = self.vm_scopes.clone();
@@ -2551,6 +2584,7 @@ impl Checker {
                     self.locals = local_snapshot;
                     *self.tags.borrow_mut() = tag_snapshot;
                     *self.tag_definitions.borrow_mut() = definitions_snapshot;
+                    *self.declaration_groups.borrow_mut() = declaration_groups_snapshot;
                     self.loop_depth = loop_depth;
                     self.switches = switches;
                     self.vm_scopes = vm_scopes;
@@ -4048,6 +4082,13 @@ impl Checker {
     fn resolve_sizeof_type(&mut self, ty: &Type, span: Span) -> Result<CType, Diagnostic> {
         Ok(match ty {
             Type::AutoType => return Err(type_error(span,"__auto_type is not a type name")),
+            Type::DeclarationGroup { group, ty } => {
+                let cached=self.declaration_groups.borrow().get(group).cloned();
+                if let Some(resolved)=cached { return Ok(resolved); }
+                let resolved=self.resolve_sizeof_type(ty, span)?;
+                self.insert_declaration_group(*group, resolved.clone());
+                resolved
+            }
             Type::Void => CType::Void,
             Type::Bool => CType::Integer { rank: IntRank::Bool, unsigned: true },
             Type::Char => CType::Integer {

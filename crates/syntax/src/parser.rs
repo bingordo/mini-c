@@ -137,6 +137,9 @@ pub struct Parser<'a> {
     // and storage class; each next_item parses/delivers one declaration,
     // without retaining a translation-unit AST or all initializers.
     pending_file_group: Option<(Type, usize, StorageClass, bool, bool, SymbolAttributes, bool)>,
+    /// Monotonic identity for comma-separated declaration groups whose common
+    /// specifier contains an inline aggregate or enum definition.
+    next_declaration_group: u64,
     /// Bare advisory function attributes parsed in a file-scope prefix
     /// position, held until the completed declarator confirms a function
     /// declaration (bingordo/compiler#10623). GCC attaches a prefix
@@ -193,6 +196,7 @@ impl<'a> Parser<'a> {
             block_errors: Vec::new(),
             pending_file_binding: None,
             pending_file_group: None,
+            next_declaration_group: 1,
             prefix_function_attributes: Vec::new(),
         }
     }
@@ -1799,6 +1803,65 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Whether a common declaration specifier contains an aggregate or enum
+    /// definition whose resolution has declaration-group identity.
+    fn contains_declaration_definition(ty: &Type) -> bool {
+        match ty {
+            Type::Struct { .. } | Type::Union { .. } | Type::Enum { .. } => true,
+            Type::TypeOfType(inner) | Type::Qualified(inner, _)
+            | Type::Atomic(inner) | Type::Signed(inner) | Type::Unsigned(inner)
+            | Type::Pointer(inner) | Type::Array(inner, _)
+            | Type::BitField(inner, _) | Type::MemberAligned(inner, _)
+            | Type::AggregateAligned(inner, _) => Self::contains_declaration_definition(inner),
+            Type::Function { result, params }
+            | Type::VariadicFunction { result, params } => {
+                Self::contains_declaration_definition(result)
+                    || params.iter().any(Self::contains_declaration_definition)
+            }
+            Type::UnprototypedFunction { result } =>
+                Self::contains_declaration_definition(result),
+            _ => false,
+        }
+    }
+
+    /// Mark a common specifier that needs one shared semantic resolution.
+    fn wrap_declaration_base(&mut self, base: Type) -> Type {
+        if !Self::contains_declaration_definition(&base) {
+            return base;
+        }
+        let group = self.next_declaration_group;
+        self.next_declaration_group += 1;
+        Type::DeclarationGroup { group, ty: Box::new(base) }
+    }
+
+    /// Drop a group marker for a single-declarator declaration, keeping the
+    /// existing AST shape when no declarator sharing is needed.
+    fn unwrap_declaration_group(ty: Type) -> Type {
+        match ty {
+            Type::DeclarationGroup { ty, .. } => *ty,
+            Type::Pointer(inner) =>
+                Type::Pointer(Box::new(Self::unwrap_declaration_group(*inner))),
+            Type::Qualified(inner, qualifiers) =>
+                Type::Qualified(Box::new(Self::unwrap_declaration_group(*inner)), qualifiers),
+            Type::Array(inner, bound) =>
+                Type::Array(Box::new(Self::unwrap_declaration_group(*inner)), bound),
+            Type::Function { result, params } => Type::Function {
+                result: Box::new(Self::unwrap_declaration_group(*result)), params,
+            },
+            Type::VariadicFunction { result, params } => Type::VariadicFunction {
+                result: Box::new(Self::unwrap_declaration_group(*result)), params,
+            },
+            Type::UnprototypedFunction { result } => Type::UnprototypedFunction {
+                result: Box::new(Self::unwrap_declaration_group(*result)),
+            },
+            Type::MemberAligned(inner, alignment) =>
+                Type::MemberAligned(Box::new(Self::unwrap_declaration_group(*inner)), alignment),
+            Type::BitField(inner, width) =>
+                Type::BitField(Box::new(Self::unwrap_declaration_group(*inner)), width),
+            other => other,
+        }
+    }
+
     fn parse_decl(&mut self, is_typedef: bool) -> Result<Decl, Diagnostic> {
         let mut declarations = self.parse_decl_group(is_typedef)?;
         if declarations.len() != 1 {
@@ -1855,6 +1918,7 @@ impl<'a> Parser<'a> {
         }
         let (base, start) = self.parse_type()?
             .ok_or_else(|| Diagnostic::new(self.eof_span(), "expected type"))?;
+        let base = self.wrap_declaration_base(base);
         self.parse_local_prefix_attributes(&mut prefix_attributes)?;
         let mut declarations = Vec::new();
         loop {
@@ -1890,6 +1954,10 @@ impl<'a> Parser<'a> {
             for declaration in &mut declarations {
                 declaration.span.hi = end;
             }
+            if declarations.len() == 1 {
+                let ty = std::mem::replace(&mut declarations[0].ty, Type::Void);
+                declarations[0].ty = Self::unwrap_declaration_group(ty);
+            }
             return Ok(declarations);
         }
     }
@@ -1909,6 +1977,7 @@ impl<'a> Parser<'a> {
             self.take()?;
             return Ok(vec![Stmt::Tag(base)]);
         }
+        let base = self.wrap_declaration_base(base);
         let mut statements = Vec::new();
         loop {
             let (name, mut ty, _, name_span) = self.parse_declarator_shape(false)?.finish(base.clone());
@@ -1934,6 +2003,12 @@ impl<'a> Parser<'a> {
             for statement in &mut statements {
                 if let Stmt::Decl(declaration) = statement {
                     declaration.span.hi = end;
+                }
+            }
+            if statements.len() == 1 {
+                if let Stmt::Decl(declaration) = &mut statements[0] {
+                    let ty = std::mem::replace(&mut declaration.ty, Type::Void);
+                    declaration.ty = Self::unwrap_declaration_group(ty);
                 }
             }
             return Ok(statements);
@@ -2623,6 +2698,7 @@ impl<'a> Parser<'a> {
                     let mut parse_member=|p:&mut Self|->Result<(),Diagnostic>{
                     let (base, start) = p.parse_type()?.ok_or_else(||
                         Diagnostic::new(p.eof_span(), "unterminated struct definition"))?;
+                    let base = p.wrap_declaration_base(base);
                     // A C struct/union member declaration has a *shared* base
                     // specifier but independently bound pointer/array declarators:
                     //   intmax_t quot, rem;   int *p, a[3];
@@ -2682,6 +2758,10 @@ impl<'a> Parser<'a> {
                         let end = p.expect(";")?.span.hi;
                         for member in &mut members[first..] {
                             member.span.hi = end;
+                        }
+                        if members.len() == first + 1 {
+                            let ty = std::mem::replace(&mut members[first].ty, Type::Void);
+                            members[first].ty = Self::unwrap_declaration_group(ty);
                         }
                         break;
                     }
@@ -3096,6 +3176,7 @@ impl Parser<'_> {
                 Span { lo: start, hi: semicolon.span.hi },
             )));
         }
+        let base = self.wrap_declaration_base(base);
         let mut symbol_attributes = prefix_attributes;
         let (name, mut ty, definition_params, name_span) = self.parse_declarator_with_attributes(false, true, Some(&mut symbol_attributes))?.finish(base.clone());
         let asm_label = self.parse_asm_linkage_label()?;
@@ -3144,7 +3225,7 @@ impl Parser<'_> {
                 "thread storage requires an object declarator"));
         }
         if function_definition {
-            let (result, variadic) = match ty {
+            let (result, variadic) = match Self::unwrap_declaration_group(ty) {
                 Type::Function { result, .. } => (result, false),
                 Type::VariadicFunction { result, .. } => (result, true),
                 Type::UnprototypedFunction { result } => (result, false),
@@ -3216,12 +3297,12 @@ impl Parser<'_> {
                     "typedef cannot have an initializer"));
             }
         }
-        let end = if self.peek()?.is_some_and(|t| t.text.as_ref() == ",") {
+        let (end, ty) = if self.peek()?.is_some_and(|t| t.text.as_ref() == ",") {
             let comma = self.take()?.expect("peeked comma");
             self.pending_file_group = Some((base, start, storage, is_typedef, is_inline, prefix_attributes, implicit_int));
-            comma.span.hi
+            (comma.span.hi, ty)
         } else {
-            self.expect(";")?.span.hi
+            (self.expect(";")?.span.hi, Self::unwrap_declaration_group(ty))
         };
         let decl = Decl { symbol_attributes, storage, is_inline, name, name_span, ty, implicit_int, asm_label, init, span: Span { lo: start, hi: end } };
         Ok(Some(if is_typedef { ExternalItem::Typedef(decl) } else { ExternalItem::Declaration(decl) }))
@@ -3908,6 +3989,105 @@ mod tests {
             saw_function = true;
         }
         assert!(saw_function);
+    }
+
+    #[test]
+    fn comma_declarations_share_inline_aggregate_group_identity() {
+        fn group_id(ty: &Type) -> Option<u64> {
+            match ty {
+                Type::DeclarationGroup { group, .. } => Some(*group),
+                Type::Pointer(inner) | Type::Array(inner, _)
+                | Type::Qualified(inner, _) | Type::MemberAligned(inner, _) =>
+                    group_id(inner),
+                Type::Function { result, .. } | Type::VariadicFunction { result, .. }
+                | Type::UnprototypedFunction { result } => group_id(result),
+                _ => None,
+            }
+        }
+
+        let mut parser = Parser::new(concat!(
+            "struct S { int n; } *p, a[2], b;",
+            "struct { int n; } x, y;",
+            "struct { int n; } u, v;",
+            "struct Single { int n; } one;",
+        ));
+        let mut declarations = Vec::new();
+        while let Some(item) = parser.next_item().unwrap() {
+            let ExternalItem::Declaration(decl) = item else { panic!("declaration expected") };
+            declarations.push(decl);
+        }
+        assert_eq!(declarations.len(), 8);
+        let named = declarations[..3].iter().map(|decl| group_id(&decl.ty))
+            .collect::<Vec<_>>();
+        assert!(named[0].is_some() && named.iter().all(|id| *id == named[0]));
+        assert!(matches!(declarations[0].ty, Type::Pointer(_)));
+        assert!(matches!(declarations[1].ty, Type::Array(_, _)));
+        assert!(matches!(&declarations[2].ty, Type::DeclarationGroup { ty, .. }
+            if matches!(ty.as_ref(), Type::Struct { tag: Some(tag), .. } if tag == "S")));
+        let anonymous = declarations[3..5].iter().map(|decl| group_id(&decl.ty))
+            .collect::<Vec<_>>();
+        assert!(anonymous[0].is_some() && anonymous.iter().all(|id| *id == anonymous[0]));
+        assert_ne!(anonymous[0], named[0]);
+        let separate_anonymous = declarations[5..7].iter()
+            .map(|decl| group_id(&decl.ty)).collect::<Vec<_>>();
+        assert!(separate_anonymous[0].is_some()
+            && separate_anonymous.iter().all(|id| *id == separate_anonymous[0]));
+        assert_ne!(separate_anonymous[0], anonymous[0]);
+        assert!(matches!(declarations[7].ty, Type::Struct { .. }),
+            "single declarator keeps the direct base shape");
+
+        let mut parser = Parser::new("typedef struct { int n; } T, *TP;");
+        let mut typedefs = Vec::new();
+        while let Some(item) = parser.next_item().unwrap() {
+            let ExternalItem::Typedef(decl) = item else { panic!("typedef expected") };
+            typedefs.push(decl);
+        }
+        assert_eq!(typedefs.len(), 2);
+        let ids = typedefs.iter().map(|decl| group_id(&decl.ty)).collect::<Vec<_>>();
+        assert!(ids[0].is_some() && ids[0] == ids[1]);
+        assert!(matches!(typedefs[0].ty, Type::DeclarationGroup { .. }));
+        assert!(matches!(typedefs[1].ty, Type::Pointer(_)));
+
+        let mut parser = Parser::new(concat!(
+            "int f(void) {",
+            "  struct L { int n; } a = {0}, *p = &a;",
+            "  struct { int n; } x, y;",
+            "  return 0;",
+            "}",
+        ));
+        let ExternalItem::Function(function) = parser.next_item().unwrap().unwrap()
+            else { panic!("function expected") };
+        let Stmt::Block(stmts) = function.body else { panic!("block expected") };
+        let locals = stmts.iter().filter_map(|stmt| match stmt {
+            Stmt::Decl(decl) => Some(decl), _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(locals.len(), 4);
+        assert_eq!(group_id(&locals[0].ty), group_id(&locals[1].ty));
+        assert!(group_id(&locals[0].ty).is_some());
+        assert!(matches!(locals[1].ty, Type::Pointer(_)));
+        assert_eq!(group_id(&locals[2].ty), group_id(&locals[3].ty));
+        assert_ne!(group_id(&locals[0].ty), group_id(&locals[2].ty));
+
+        let mut parser = Parser::new(concat!(
+            "struct Outer {",
+            "  struct Inner { int n; } a, b;",
+            "  struct { int n; } *p, q[2];",
+            "};",
+            "struct Only { struct Solo { int n; } member; };",
+        ));
+        let Some(ExternalItem::Tag(Type::Struct { members, .. }, _)) =
+            parser.next_item().unwrap() else { panic!("outer struct expected") };
+        assert_eq!(members.len(), 4);
+        assert_eq!(group_id(&members[0].ty), group_id(&members[1].ty));
+        assert!(group_id(&members[0].ty).is_some());
+        assert_ne!(group_id(&members[0].ty), group_id(&members[2].ty));
+        assert_eq!(group_id(&members[2].ty), group_id(&members[3].ty));
+        assert!(matches!(members[2].ty, Type::Pointer(_)));
+        assert!(matches!(members[3].ty, Type::Array(_, _)));
+        let Some(ExternalItem::Tag(Type::Struct { members, .. }, _)) =
+            parser.next_item().unwrap() else { panic!("only struct expected") };
+        assert!(matches!(&members[0].ty, Type::Struct { tag: Some(tag), .. }
+            if tag == "Solo"), "single member keeps the direct base shape");
     }
 
     #[test]

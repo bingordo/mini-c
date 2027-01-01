@@ -2181,6 +2181,85 @@ fn asm_group_matching_constraints_match_gcc_oracle() {
 }
 
 #[test]
+fn comma_inline_aggregate_identity_matches_gcc_oracle() {
+    use std::process::Command;
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-comma-struct-{}-{}.c", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()));
+    let p = path.to_str().unwrap();
+    let cases = [
+        (r#"struct S { int n; } a, b;
+struct { int n; } x, y;
+void copy(void) { a = b; x = y; }"#, true),
+        (r#"struct S { int n; } *p, a[2], b;
+void f(void) { p = &b; p = a; a[0] = b; }"#, true),
+        (r#"struct S { int n; } a, b, *p = &a;
+void f(void) { struct S *q = &b; a = b; p = q; }"#, true),
+        (r#"struct { int n; } *p, a[2], b;
+void f(void) { p = &b; p = a; a[0] = b; }"#, true),
+        (r#"struct { int n; } a, *p = &a;
+void f(void) { p->n = 1; a = *p; }"#, true),
+        (r#"union U { int n; long l; } ua, ub;
+enum E { E0, E1 } e1, e2;
+enum { A0, A1 } a1, a2;
+typedef struct { int n; } T, *TP;
+void f(void) {
+    ua = ub; e1 = e2; a1 = a2;
+    T t = {1}; TP p = &t; p->n = t.n;
+}"#, true),
+        (r#"int f(void) {
+    struct L { int n; } a = {1}, *p = &a, arr[2];
+    struct { int n; } x = {2}, y = {3};
+    arr[0] = a; *p = arr[0]; x = y;
+    return a.n + x.n;
+}"#, true),
+        (r#"int f(void) {
+    struct L { int n; } a = {1}, b = a, *p = &b;
+    struct { int n; } x = {2}, y = x;
+    return a.n + b.n + p->n + x.n + y.n;
+}"#, true),
+        (r#"enum E { A } x, y; enum E z = A;
+void f(void) { x = y; z = A; }"#, true),
+        (r#"struct Named { int n; } na, nb;
+int f(void) {
+    struct Named { long n; } local = {1}, *p = &local;
+    local = *p;
+    return (int)local.n;
+}"#, true),
+        (r#"struct Outer { struct Inner { int n; } a, b; struct { int n; } *p, q[2]; };
+struct Outer o;
+void f(void) { o.a = o.b; o.p = &o.q[0]; o.q[0] = o.q[1]; o.p->n = o.a.n; }"#, true),
+        (r#"int f(a, b) struct S { int n; } a, b; { a = b; return a.n; }"#, true),
+        (r#"int f(a, b) struct S { int n; } b, a; { a = b; return a.n; }"#, true),
+        (r#"struct { int n; } a, b; struct { int n; } c, d;
+void f(void) { a = b; c = d; }"#, true),
+        (r#"struct S { int n; } a; struct S { int n; } b;"#, false),
+        (r#"int f(void) { struct S { int n; } a, b; struct S { int n; } c, d; return 0; }"#, false),
+        (r#"struct { int n; } a, b; struct { int n; } c, d;
+void f(void) { a = c; }"#, false),
+        (r#"struct { int n; } *p, b; struct { int n; } *q, c;
+void f(void) { p = q; }"#, false),
+        (r#"enum E { A } x, y; enum E { B } z;"#, false),
+    ];
+    let gcc_available = Command::new("cc").arg("--version").output().is_ok();
+    for (source, valid) in cases {
+        std::fs::write(&path, source).unwrap();
+        let actual = check(p, None);
+        assert_eq!(actual.is_ok(), valid, "{source}: {actual:?}");
+        if gcc_available {
+            let compiled = Command::new("cc")
+                .args(["-std=c11", "-pedantic-errors", "-fsyntax-only", p])
+                .output().unwrap();
+            assert_eq!(compiled.status.success(), valid,
+                "GCC diverged for {source}: {}",
+                String::from_utf8_lossy(&compiled.stderr));
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn static_assert_checks_block_and_file_scope_conditions() {
     let path = std::env::temp_dir().join(format!("mini-c-static-assert-{}.c", std::process::id()));
     let p = path.to_str().unwrap();
