@@ -2865,6 +2865,63 @@ fn located_declaration_name_errors_use_precise_token_spans() {
 }
 
 #[test]
+fn located_file_scope_tag_diagnostics_use_declaration_spans() {
+    use mini_c_syntax::ast::Span;
+    let cases = [
+        (
+            "int line_one;\nstruct S { int x; };\nstruct S { int y; };\n",
+            "struct S { int y; };",
+            "redefinition of aggregate tag 'S'",
+        ),
+        (
+            "int line_one;\nunion U { int x; };\nunion U { int y; };\n",
+            "union U { int y; };",
+            "redefinition of aggregate tag 'U'",
+        ),
+        (
+            "int line_one;\nenum E { A };\nenum E { B };\n",
+            "enum E { B };",
+            "redefinition of aggregate tag 'E'",
+        ),
+        (
+            "int line_one;\nstruct T;\nunion T;\n",
+            "union T;",
+            "conflicting tag kind for 'T'",
+        ),
+        (
+            "int line_one;\nstruct T;\nunion T { int a; };\n",
+            "union T { int a; };",
+            "conflicting tag kind for 'T'",
+        ),
+    ];
+    for (source, declaration, message) in cases {
+        let mut parser = Parser::new_with_spans(source);
+        let mut checker = Checker::new(Target::default()).unwrap();
+        let errors = diagnose_stream_recovering(&mut parser, &mut checker, 4);
+        assert_eq!(errors.len(), 1, "{source:?}: {errors:?}");
+        assert!(errors[0].message.contains(message), "{source:?}: {errors:?}");
+        let lo = source.rfind(declaration).unwrap();
+        assert_eq!(
+            errors[0].span,
+            Span { lo, hi: lo + declaration.len() },
+            "{source:?}: {errors:?}",
+        );
+        assert_eq!(source[..lo].matches('\n').count() + 1, 3, "{source:?}");
+    }
+
+    let valid = concat!(
+        "struct Node;\n",
+        "struct Node { int x; };\n",
+        "union Data;\n",
+        "union Data { int y; };\n",
+    );
+    let mut parser = Parser::new_with_spans(valid);
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let errors = diagnose_stream_recovering(&mut parser, &mut checker, 8);
+    assert!(errors.is_empty(), "{valid:?}: {errors:?}");
+}
+
+#[test]
 fn default_parser_keeps_name_spans_absent() {
     use mini_c_syntax::{ast::Stmt, stream::ExternalItem};
     let source = "int (*callback)(int); int f(int x) { int local; return x; }";

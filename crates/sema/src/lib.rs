@@ -1383,7 +1383,7 @@ impl Checker {
             ExternalItem::Declaration(decl) => Some((decl.name.clone(), SymbolKind::Object)),
             ExternalItem::Typedef(decl) => Some((decl.name.clone(), SymbolKind::Typedef)),
             ExternalItem::Function(func) => Some((func.name.clone(), SymbolKind::Function)),
-            ExternalItem::Tag(_) | ExternalItem::StaticAssert(_) => None,
+            ExternalItem::Tag(..) | ExternalItem::StaticAssert(_) => None,
         };
         // Attribute metadata is stored separately from global symbols; a
         // partially checked function can publish it before being rejected.
@@ -1505,8 +1505,8 @@ impl Checker {
 
     fn check_item_impl(&mut self, item: ExternalItem) -> Result<CheckedItem, Diagnostic> {
         match item {
-            ExternalItem::Tag(ty) => {
-                self.declare_tag_only(&ty, Span::default())?;
+            ExternalItem::Tag(ty, span) => {
+                self.declare_tag_only(&ty, span)?;
                 Ok(CheckedItem::Tag)
             }
             ExternalItem::StaticAssert(assertion) => {

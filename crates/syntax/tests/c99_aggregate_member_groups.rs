@@ -42,7 +42,7 @@ fn aggregate_member_groups_preserve_independent_pointer_array_shapes() {
     let source = "struct Pair { int *first, second[3], third; long count; }; \
                   union Mix { long x, *next; int alt; };";
     let mut parser = Parser::new(source);
-    let Some(ExternalItem::Tag(Type::Struct { members, .. })) =
+    let Some(ExternalItem::Tag(Type::Struct { members, .. }, _)) =
         parser.next_item().unwrap() else {
         panic!("struct tag expected")
     };
@@ -54,7 +54,7 @@ fn aggregate_member_groups_preserve_independent_pointer_array_shapes() {
     assert_eq!(members[2].ty, Type::Int);
     assert_eq!(members[3].ty, Type::Long);
 
-    let Some(ExternalItem::Tag(Type::Union { members, .. })) =
+    let Some(ExternalItem::Tag(Type::Union { members, .. }, _)) =
         parser.next_item().unwrap() else {
         panic!("union tag expected")
     };
