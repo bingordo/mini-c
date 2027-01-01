@@ -1009,6 +1009,59 @@ int checked(int x) __attribute__((, EMPTY, __nonnull__(1), EMPTY,));
 }
 
 #[test]
+fn leading_comments_preserve_pack_layout_and_diagnostic_directives() {
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-leading-comment-directives-{}.c", std::process::id()));
+    let pack_source = r#"
+/* leading comment */ #pragma pack(push, 1)
+struct A { char c; int i; };
+#pragma pack(pop)
+_Static_assert(sizeof(struct A) == 5, "leading pack");
+/* multi
+   line */ #pragma pack(push, 2)
+struct B { char c; int i; };
+#pragma pack(pop)
+_Static_assert(sizeof(struct B) == 6 && _Alignof(struct B) == 2, "multiline pack");
+// line comment
+#pragma pack(push, 1)
+struct C { char c; long l; };
+#pragma pack(pop)
+_Static_assert(sizeof(struct C) == 9 && _Alignof(struct C) == 1, "line comment pack");
+"#;
+    std::fs::write(&path, pack_source).unwrap();
+    let p = path.to_str().unwrap();
+    assert!(check(p, None).is_ok(), "none: {:?}", check(p, None));
+    assert!(check_with_mode(p, None, &WarningPolicy::default(), GnuExtensions::Disabled).is_ok(),
+        "strict mode must preserve raw directive layout");
+    #[cfg(feature = "internal-cpp")]
+    {
+        let internal = preprocess::Config { executable: "internal".into(), args: Vec::new() };
+        assert!(check(p, Some(&internal)).is_ok(), "internal: {:?}", check(p, Some(&internal)));
+        let stream = preprocess::Config { executable: "internal-stream".into(), args: Vec::new() };
+        assert!(check(p, Some(&stream)).is_ok(), "internal-stream: {:?}", check(p, Some(&stream)));
+    }
+    let cc = preprocess::Config::default();
+    if std::process::Command::new(&cc.executable).arg("--version").output().is_ok() {
+        assert!(check(p, Some(&cc)).is_ok(), "cc: {:?}", check(p, Some(&cc)));
+    }
+
+    for source in [
+        "/* leading */ #pragma GCC diagnostic error \"-Wunused-variable\"\nint f(void) { int unused = 0; return 1; }\n",
+        "/* multi\nline */ #pragma GCC diagnostic error \"-Wunused-variable\"\nint f(void) { int unused = 0; return 1; }\n",
+    ] {
+        std::fs::write(&path, source).unwrap();
+        let failure = check_with_policy(p, None, &WarningPolicy::default()).unwrap_err();
+        assert!(failure.contains("warnings treated as errors"), "{failure}");
+    }
+
+    std::fs::write(&path,
+        "int before; /* c */ #pragma pack(1)\nstruct S { char c; int i; };\n"
+    ).unwrap();
+    assert!(check(p, None).is_err());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn static_assert_checks_block_and_file_scope_conditions() {
     let path = std::env::temp_dir().join(format!("mini-c-static-assert-{}.c", std::process::id()));
     let p = path.to_str().unwrap();

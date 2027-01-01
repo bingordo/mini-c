@@ -166,11 +166,14 @@ pub fn scan_with_scopes<'a>(
 pub struct Scanner<'a> {
     source: &'a str,
     offset: usize,
+    /// True after a non-whitespace token on the current logical line.
+    /// Comments are replaced by whitespace in phase 3 and do not split a line.
+    line_has_token: bool,
 }
 
 impl<'a> Scanner<'a> {
     pub fn new(source: &'a str) -> Self {
-        Self { source, offset: 0 }
+        Self { source, offset: 0, line_has_token: false }
     }
     pub fn next_token(&mut self, scopes: Option<&Scopes>) -> Result<Option<Token<'a>>, Diagnostic> {
         self.next_token_with_directives(scopes, |_, _| {})
@@ -187,10 +190,13 @@ impl<'a> Scanner<'a> {
             let rest = &source[offset..];
             let ch = rest.chars().next().expect("nonempty remainder");
             if ch.is_ascii_whitespace() {
+                if matches!(ch, '\n' | '\r') {
+                    self.line_has_token = false;
+                }
                 offset += ch.len_utf8();
                 continue;
             }
-            if ch == '#' && source[..offset].rsplit('\n').next().is_some_and(|prefix| prefix.trim().is_empty()) {
+            if ch == '#' && !self.line_has_token {
                 let len = rest.find('\n').unwrap_or(rest.len());
                 directive(offset + len, &rest[..len]);
                 offset += len;
@@ -222,6 +228,7 @@ impl<'a> Scanner<'a> {
                 }
             }
             let start = offset;
+            self.line_has_token = true;
             let kind = if ch.is_ascii_alphabetic() || matches!(ch, '_' | '$') {
                 offset += 1;
                 while offset < source.len()
@@ -564,6 +571,73 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn directives_after_leading_comments_preserve_offsets_and_spans() {
+        let source = concat!(
+            "  /* same-line */ #pragma pack(push,1)\n",
+            "struct A { char c; int i; };\n",
+            "/* multi\n",
+            "   line */ #pragma pack(pop)\n",
+            "// line comment\n",
+            "#pragma GCC diagnostic push\n",
+            "int tail;\n",
+        );
+        let mut scanner = Scanner::new(source);
+        let mut directives = Vec::new();
+        let mut tokens = Vec::new();
+        while let Some(token) = scanner.next_token_with_directives(None,
+            |offset, line| directives.push((offset, line.to_owned()))).unwrap()
+        {
+            tokens.push((token.text.to_owned(), token.span));
+        }
+        let expected = [
+            "#pragma pack(push,1)", "#pragma pack(pop)", "#pragma GCC diagnostic push",
+        ];
+        assert_eq!(directives.len(), expected.len());
+        for (directive, line) in directives.iter().zip(expected) {
+            let start = source.find(line).unwrap();
+            assert_eq!(directive.0, start + line.len(), "{line}");
+            assert_eq!(directive.1, line);
+        }
+        assert_eq!(tokens.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(),
+            ["struct", "A", "{", "char", "c", ";", "int", "i", ";", "}", ";",
+             "int", "tail", ";"]);
+        let struct_lo = source.find("struct A").unwrap();
+        assert_eq!(tokens[0].1, Span { lo: struct_lo, hi: struct_lo + 6 });
+        let tail_lo = source.find("int tail").unwrap();
+        assert_eq!(tokens[11].1, Span { lo: tail_lo, hi: tail_lo + 3 });
+    }
+
+    #[test]
+    fn directives_require_no_preceding_token_on_logical_line() {
+        let source = concat!(
+            "int before; /* intervening */ #pragma pack(1)\n",
+            "int middle; /* multi\n",
+            "line */ #pragma pack(2)\n",
+            "int after;\n",
+        );
+        let mut scanner = Scanner::new(source);
+        let mut directives = Vec::new();
+        let mut tokens = Vec::new();
+        while let Some(token) = scanner.next_token_with_directives(None,
+            |offset, line| directives.push((offset, line.to_owned()))).unwrap()
+        {
+            tokens.push(token.text.to_owned());
+        }
+        assert!(directives.is_empty(), "{directives:?}");
+        assert_eq!(tokens.iter().filter(|text| text.as_str() == "#").count(), 2);
+
+        let source = "int before; /* multi\nline */\n#pragma pack(1)\nint after;\n";
+        let mut scanner = Scanner::new(source);
+        let mut directives = Vec::new();
+        while scanner.next_token_with_directives(None,
+            |offset, line| directives.push((offset, line.to_owned()))).unwrap().is_some() {}
+        assert_eq!(directives, vec![(
+            source.find("#pragma pack(1)").unwrap() + "#pragma pack(1)".len(),
+            "#pragma pack(1)".to_owned()
+        )]);
+    }
 
     #[test]
     fn m10_decimal_floats_are_single_pp_number_tokens_with_exact_spans() {
