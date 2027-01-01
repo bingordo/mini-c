@@ -2260,6 +2260,93 @@ void f(void) { p = q; }"#, false),
 }
 
 #[test]
+fn vla_alignof_queries_match_gcc_oracle() {
+    use std::process::Command;
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-vla-align-{}-{}.c", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()));
+    let p = path.to_str().unwrap();
+    let cases = [
+        (r#"int f(int n) {
+    typedef int Row[n];
+    _Static_assert(_Alignof(Row) == _Alignof(int), "alignment");
+    int a = _Alignof(int[n++]);
+    return a == 4 && n == 7;
+}"#, true),
+        (r#"int f(int n) {
+    typedef long LRow[n];
+    typedef char CRow[n];
+    typedef int (*P)[n];
+    typedef int A[n];
+    typedef A B;
+    _Static_assert(_Alignof(LRow) == _Alignof(long), "long");
+    _Static_assert(_Alignof(CRow) == 1, "char");
+    _Static_assert(_Alignof(P) == _Alignof(void *), "pointer");
+    _Static_assert(_Alignof(B) == _Alignof(int), "alias");
+    _Static_assert(_Alignof(int[n]) == _Alignof(int), "raw");
+    return _Alignof(int[n][3]) == 4
+        && _Alignof(int[3][n]) == 4
+        && _Alignof(int (*)[n]) == (int)sizeof(void *)
+        && _Alignof(A[2]) == 4;
+}"#, true),
+        (r#"int side;
+int bump(void) { side++; return 3; }
+int f(int n) {
+    return _Alignof(int[bump()]) == 4
+        && _Alignof(int (*)[bump()]) == (int)sizeof(void *)
+        && side == 0;
+}"#, true),
+        (r#"int n;
+int a = _Alignof(int[n++]);"#, true),
+        (r#"int f(int n) {
+    return _Alignof(int (*)(int (*)[n])) == (int)sizeof(void *)
+        && _Alignof(int[1/0]) == 4;
+}"#, true),
+        (r#"typedef int Incomplete[];
+int f(void) { return _Alignof(Incomplete); }"#, false),
+        (r#"int f(void) { return _Alignof(int[]); }"#, false),
+        (r#"int f(void) { return _Alignof(void); }"#, false),
+        (r#"struct F;
+int f(void) { return _Alignof(struct F); }"#, false),
+        (r#"int f(int n) { return _Alignof(int[n][]); }"#, false),
+        (r#"int f(int n) { return _Alignof(int[][n]); }"#, false),
+        (r#"int f(int n) { return _Alignof(int[-1]); }"#, false),
+        (r#"int f(int n) { return _Alignof(int[0]); }"#, false),
+        (r#"int f(int *p) { return _Alignof(int[p]); }"#, false),
+        (r#"int f(int n) { return _Alignof(int[x]); }"#, false),
+        (r#"int f(int n) {
+    typedef int Row[n];
+    _Static_assert(sizeof(Row) == 4, "sizeof");
+    return 0;
+}"#, false),
+    ];
+    let gcc_available = Command::new("cc").arg("--version").output().is_ok();
+    for (source, valid) in cases {
+        std::fs::write(&path, source).unwrap();
+        let actual = check_with_mode(p, None, &WarningPolicy::default(), GnuExtensions::Disabled);
+        assert_eq!(actual.is_ok(), valid, "{source}: {actual:?}");
+        if gcc_available {
+            let compiled = Command::new("cc")
+                .args(["-std=c11", "-pedantic-errors", "-fsyntax-only", p])
+                .output().unwrap();
+            assert_eq!(compiled.status.success(), valid,
+                "GCC diverged for {source}: {}",
+                String::from_utf8_lossy(&compiled.stderr));
+        }
+    }
+    if gcc_available {
+        let source = "int f(int n) { return _Alignof(int[0]); }";
+        std::fs::write(&path, source).unwrap();
+        assert!(check(p, None).is_ok());
+        let compiled = Command::new("cc")
+            .args(["-std=gnu11", "-fsyntax-only", p]).output().unwrap();
+        assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn static_assert_checks_block_and_file_scope_conditions() {
     let path = std::env::temp_dir().join(format!("mini-c-static-assert-{}.c", std::process::id()));
     let p = path.to_str().unwrap();
