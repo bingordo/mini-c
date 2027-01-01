@@ -1158,6 +1158,7 @@ impl Checker {
                     match const_eval::evaluate(&typed, self.target) {
                         Ok(value) => {
                             let count = self.checked_constant_array_bound(value, expr, span)?;
+                            self.checked_array_extent(&element, count, span)?;
                             CType::Array(Box::new(element), Some(count))
                         }
                         Err("not an integer constant expression") if self.capturing_vla_bounds.is_some() => {
@@ -1179,6 +1180,23 @@ impl Checker {
         CType::Integer { rank: IntRank::Long, unsigned: true }
     }
 
+    fn checked_object_size(&self, size: u64, span: Span) -> Result<u64, Diagnostic> {
+        if size > self.target.max_size_bytes() {
+            return Err(type_error(span, "object size exceeds target size limit"));
+        }
+        Ok(size)
+    }
+
+    fn checked_array_extent(&self, element: &CType, count: u64, span: Span)
+        -> Result<(), Diagnostic>
+    {
+        let Some(element_size) = element.size_bytes(self.target) else { return Ok(()); };
+        let size = element_size.checked_mul(count)
+            .ok_or_else(|| type_error(span, "array size exceeds the supported range"))?;
+        self.checked_object_size(size, span)?;
+        Ok(())
+    }
+
     /// Resolve a local declarator and take ownership of its bound evaluations.
     /// Each occurrence gets a new ID even when the source expressions match.
     fn resolve_local_type(&mut self, ty: &Type, span: Span) -> Result<(CType, RuntimeBounds), Diagnostic> {
@@ -1192,6 +1210,7 @@ impl Checker {
     fn object_size_expression(&self, ty: &CType, span: Span) -> Result<CheckedExpr, Diagnostic> {
         let size_ty = self.size_type();
         if let Some(size) = ty.size_bytes(self.target) {
+            let size = self.checked_object_size(size, span)?;
             return Ok(CheckedExpr::value(size_ty, CheckedExprKind::Literal(size)));
         }
         let (element, count) = match ty.unqualified() {
@@ -1200,8 +1219,16 @@ impl Checker {
                     kind: CheckedExprKind::Name(vla_bound_name(*id)), source_span:None };
                 (element, lvalue.rvalue())
             }
-            CType::Array(element, Some(count)) =>
-                (element, CheckedExpr::value(size_ty.clone(), CheckedExprKind::Literal(*count))),
+            CType::Array(element, Some(count)) => {
+                let count = self.checked_object_size(*count, span)?;
+                if let Some(element_size) = element.size_bytes(self.target) {
+                    let size = element_size.checked_mul(count).ok_or_else(||
+                        type_error(span, "array size exceeds the supported range"))?;
+                    let size = self.checked_object_size(size, span)?;
+                    return Ok(CheckedExpr::value(size_ty, CheckedExprKind::Literal(size)));
+                }
+                (element, CheckedExpr::value(size_ty.clone(), CheckedExprKind::Literal(count)))
+            }
             _ => return Err(type_error(span, "sizeof requires a complete object type (not void or function)")),
         };
         let size = self.object_size_expression(element, span)?;
@@ -1504,6 +1531,7 @@ impl Checker {
                     return Err(type_error(span, "string literal is too long for character array"));
                 }
                 if bound.is_none() {
+                    self.checked_array_extent(element, len, span)?;
                     return Ok(CType::Array(element.clone(), Some(len)));
                 }
             }
@@ -1512,6 +1540,7 @@ impl Checker {
             (&ty, initializer.map(Expr::without_location)) {
             let element = element.as_ref().clone();
             let bound = self.infer_incomplete_array_bound(&element, values, span)?;
+            self.checked_array_extent(&element, bound, span)?;
             return Ok(CType::Array(Box::new(element), Some(bound)));
         }
         Ok(ty)
@@ -3803,6 +3832,7 @@ impl Checker {
             CType::Union { identity: id, size, align, .. } => {
                 *size = types::align_up(*size, minimum)
                     .ok_or_else(|| type_error(span, "aggregate size overflow"))?;
+                self.checked_object_size(*size, span)?;
                 *align = minimum;
                 *id = identity;
             }
@@ -3833,7 +3863,12 @@ impl Checker {
         if value < 0 {
             return Err(type_error(span, "array bound must be positive: negative array bound"));
         }
-        u64::try_from(value).map_err(|_| type_error(span, "array bound exceeds the supported range"))
+        let bound = u64::try_from(value)
+            .map_err(|_| type_error(span, "array bound exceeds the supported range"))?;
+        if bound > self.target.max_size_bytes() {
+            return Err(type_error(span, "array bound exceeds target size limit"));
+        }
+        Ok(bound)
     }
 
     fn sizeof_type_expression(&mut self, ty: &Type, span: Span) -> Result<CheckedExpr, Diagnostic> {
@@ -3870,6 +3905,7 @@ impl Checker {
             {
                 let size = a.checked_mul(*b).ok_or_else(||
                     type_error(span, "sizeof array exceeds the supported range"))?;
+                let size = self.checked_object_size(size, span)?;
                 return Ok(CheckedExpr::value(size_ty, CheckedExprKind::Literal(size)));
             }
             return Ok(CheckedExpr::value(size_ty,
@@ -3980,6 +4016,9 @@ impl Checker {
                             "array bound requires an integer constant expression: {why}")))?;
                     self.checked_constant_array_bound(value, expr, span)
                 }).transpose()?;
+                if let Some(count) = count {
+                    self.checked_array_extent(&element, count, span)?;
+                }
                 CType::Array(Box::new(element), count)
             }
             // Function type-names are legal inside cast and sizeof type-names

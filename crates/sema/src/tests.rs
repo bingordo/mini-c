@@ -3892,6 +3892,63 @@ fn wasm32_checked_sizeof_and_aggregate_layout() {
     }
 }
 #[test]
+fn wasm32_object_sizes_reject_out_of_range_extents_and_keep_lp64() {
+    fn check_target(src: &str, target: Target) -> Result<Vec<CheckedItem>, Diagnostic> {
+        let mut parser = Parser::new(src);
+        let mut checker = Checker::new(target).unwrap();
+        let mut items = Vec::new();
+        check_stream(&mut parser, &mut checker, |item| { items.push(item); Ok(()) })?;
+        Ok(items)
+    }
+    let wasm = Target::wasm32().validate().unwrap();
+    let lp64 = Target::default();
+
+    // LP64 has a 64-bit size_t, so the 4 GiB type-name and declared array are valid.
+    let items = check_target(
+        "unsigned long f(void) { return sizeof(int [1073741824]); }", lp64
+    ).unwrap();
+    let CheckedItem::Function(function) = &items[0] else { panic!("function") };
+    let CheckedStmt::Block(statements) = &function.body else { panic!("body") };
+    let CheckedStmt::Return(Some(size)) = &statements[0] else { panic!("return") };
+    assert_eq!(size.ty, CType::Integer { rank: IntRank::Long, unsigned: true });
+    assert!(matches!(size.kind, CheckedExprKind::Literal(4294967296)));
+    assert_eq!(const_eval::evaluate(size, lp64), Ok(4294967296));
+    check_target(
+        "int huge[1073741824]; unsigned long f(void) { return sizeof huge; }", lp64
+    ).unwrap();
+
+    // wasm32 size_t is 32-bit unsigned long; the byte extent 2^32 cannot fit.
+    for (source, expected) in [
+        ("unsigned long f(void) { return sizeof(int [1073741824]); }\n",
+         "object size exceeds target size limit"),
+        ("int huge[1073741824];\n",
+         "object size exceeds target size limit"),
+        ("int huge[1073741824]; int local(void) { int a[1073741824]; return 0; }\n",
+         "object size exceeds target size limit"),
+        ("int huge[4294967296];\n",
+         "array bound exceeds target size limit"),
+        ("struct Big { char a[2147483648]; char b[2147483648]; };\n",
+         "object size exceeds target size limit"),
+    ] {
+        let error = check_target(source, wasm).unwrap_err();
+        assert!(error.message.contains(expected), "{source}: {error:?}");
+    }
+
+    // Small ILP32 object extents remain valid and evaluate with 32-bit size_t.
+    let items = check_target(concat!(
+        "unsigned long f(void) { return sizeof(int[4]); }",
+        "int small[4];",
+        "_Static_assert(sizeof(int[4]) == 16UL, \"small type-name\");",
+        "_Static_assert(sizeof(small) == 16UL, \"small declared array\");",
+        "_Static_assert(sizeof(void *) == 4UL, \"pointer width\");"
+    ), wasm).unwrap();
+    let CheckedItem::Function(function) = &items[0] else { panic!("function") };
+    let CheckedStmt::Block(statements) = &function.body else { panic!("body") };
+    let CheckedStmt::Return(Some(size)) = &statements[0] else { panic!("return") };
+    assert_eq!(const_eval::evaluate(size, wasm), Ok(16));
+}
+
+#[test]
 fn wasm32_target_rejects_invalid_pointer_width() {
     assert!(Target{pointer_bits:16,..Target::wasm32()}.validate().is_err());
     assert!(Target{pointer_bits:128,..Target::wasm32()}.validate().is_err());
