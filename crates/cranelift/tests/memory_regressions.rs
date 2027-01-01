@@ -849,3 +849,109 @@ fn block_scope_extern_objects_link_run_and_avoid_local_storage_or_unused_symbols
         "int huge(void) { extern long huge_values[1000000000]; return (int)huge_values[0]; }"
     );
 }
+
+#[test]
+fn pragma_pack_inside_records_completes_before_emitting_executable_layout() {
+    let source = r#"
+        struct StartPacked { char x;
+        #pragma pack(push, 1)
+            int a; int b;
+        };
+        #pragma pack(pop)
+        _Static_assert(sizeof(struct StartPacked) == 9 && _Alignof(struct StartPacked) == 1,
+            "start packed completion");
+
+        #pragma pack(push, 1)
+        struct EndNatural { char x;
+        #pragma pack(pop)
+            int a; int b;
+        };
+        _Static_assert(sizeof(struct EndNatural) == 12 && _Alignof(struct EndNatural) == 4,
+            "end natural completion");
+
+        struct CompletionOnly { char x;
+        #pragma pack(push, 1)
+            int a;
+        #pragma pack(pop)
+            char y;
+        };
+        _Static_assert(sizeof(struct CompletionOnly) == 12 && _Alignof(struct CompletionOnly) == 4,
+            "intermediate push does not survive");
+
+        struct FinalCap2 { char x;
+        #pragma pack(push, 1)
+            int a;
+        #pragma pack(pop)
+            int b;
+        #pragma pack(push, 2)
+            int c;
+        };
+        #pragma pack(pop)
+        _Static_assert(sizeof(struct FinalCap2) == 14 && _Alignof(struct FinalCap2) == 2,
+            "final cap applies to all fields");
+
+        union PackedUnion { int a;
+        #pragma pack(push, 1)
+            char x;
+        };
+        #pragma pack(pop)
+        _Static_assert(sizeof(union PackedUnion) == 4 && _Alignof(union PackedUnion) == 1,
+            "packed union completion");
+
+        #pragma pack(push, 1)
+        union NaturalUnion { char x;
+        #pragma pack(pop)
+            int a;
+        };
+        _Static_assert(sizeof(union NaturalUnion) == 4 && _Alignof(union NaturalUnion) == 4,
+            "natural union completion");
+
+        #pragma pack(push, 1)
+        struct Outer {
+            struct Inner { char c; int i; } inner;
+        #pragma pack(pop)
+            int y;
+        };
+        _Static_assert(sizeof(struct Inner) == 5 && _Alignof(struct Inner) == 1,
+            "nested inner completion");
+        _Static_assert(sizeof(struct Outer) == 12 && _Alignof(struct Outer) == 4,
+            "outer completion after pop");
+
+        #pragma pack(push, 1)
+        struct BetweenPacked { char c; int i; };
+        #pragma pack(pop)
+        struct AfterPop { char c; int i; };
+        _Static_assert(sizeof(struct BetweenPacked) == 5 && _Alignof(struct BetweenPacked) == 1,
+            "between-record pack");
+        _Static_assert(sizeof(struct AfterPop) == 8 && _Alignof(struct AfterPop) == 4,
+            "between-record pop");
+
+        int main(void) {
+            struct StartPacked sp;
+            if ((long)((char *)&sp.a - (char *)&sp) != 1) return 1;
+            if ((long)((char *)&sp.b - (char *)&sp) != 5) return 2;
+            if (sizeof(sp) != 9 || _Alignof(struct StartPacked) != 1) return 3;
+            struct EndNatural en;
+            if ((long)((char *)&en.a - (char *)&en) != 4) return 4;
+            if ((long)((char *)&en.b - (char *)&en) != 8) return 5;
+            struct CompletionOnly co;
+            if ((long)((char *)&co.a - (char *)&co) != 4) return 6;
+            if ((long)((char *)&co.y - (char *)&co) != 8) return 7;
+            struct FinalCap2 fc;
+            if ((long)((char *)&fc.a - (char *)&fc) != 2) return 8;
+            if ((long)((char *)&fc.b - (char *)&fc) != 6) return 9;
+            if ((long)((char *)&fc.c - (char *)&fc) != 10) return 10;
+            if (sizeof(fc) != 14 || _Alignof(struct FinalCap2) != 2) return 11;
+            struct Outer outer;
+            if ((long)((char *)&outer.y - (char *)&outer) != 8) return 12;
+            if (sizeof(struct Inner) != 5 || _Alignof(struct Inner) != 1) return 13;
+            struct BetweenPacked bp;
+            if ((long)((char *)&bp.i - (char *)&bp) != 1) return 14;
+            struct AfterPop ap;
+            if ((long)((char *)&ap.i - (char *)&ap) != 4) return 15;
+            return 0;
+        }
+    "#;
+    let object = compile_source(source).expect("pack boundary fixture emits ELF");
+    link_and_run_objects("pack-inside", &[&object]);
+}

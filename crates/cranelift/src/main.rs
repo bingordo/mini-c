@@ -109,6 +109,7 @@ fn collect_semantic_warnings_mode(source:&str,policy:&WarningPolicy,mode:GnuExte
     let mut parser = Parser::new_with_spans(source).with_gnu_extensions(mode);
     let mut checker = Checker::new(Target::default())?;
     checker.set_warning_policy(policy.clone());
+    checker.set_pack_policy(mini_c_syntax::pack::SourcePackPolicy::from_preprocessed(source));
     while let Some(item) = parser.next_item()? {
         checker.check_item(item)?;
     }

@@ -3864,9 +3864,9 @@ impl Checker {
             Type::AggregateAligned(base, alignments) => (base.as_ref(), alignments.as_slice()),
             ty => (ty, &[][..]),
         };
-        let (kind, tag, members) = match ty {
-            Type::Struct { tag, members } => (TagKind::Struct, tag, members),
-            Type::Union { tag, members } => (TagKind::Union, tag, members),
+        let (kind, tag, members, close) = match ty {
+            Type::Struct { tag, members, close } => (TagKind::Struct, tag, members, *close),
+            Type::Union { tag, members, close } => (TagKind::Union, tag, members, *close),
             _ => return Err(type_error(span, "aggregate type definition required")),
         };
         let identity = if let Some(name) = tag {
@@ -3922,12 +3922,9 @@ impl Checker {
             let minimum = self.check_member_alignment(alignment, &resolved, width.is_some(), member.span)?;
             fields.push((member.name.clone(), resolved, width, minimum));
         }
-        let pack_offset = if span.lo == 0 && span.hi == 0 {
-            members.first().map(|m| m.span.lo).unwrap_or(span.lo)
-        } else {
-            span.lo
-        };
-        let pack = self.pack_policy.borrow().active_at(pack_offset);
+        // GCC samples the pack policy when the aggregate is completed at its
+        // closing brace, not at the record's opening or first member span.
+        let pack = self.pack_policy.borrow().active_at(close.hi);
         let mut complete = if kind == TagKind::Union {
             types::layout_union_with_pack(tag.clone(), fields, self.target, pack)
         } else {

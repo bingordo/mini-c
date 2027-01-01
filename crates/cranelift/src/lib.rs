@@ -1472,6 +1472,7 @@ pub fn compile_source_diagnostic_with_mode(source:&str, mode:mini_c_syntax::pars
     let mut parser = Parser::new(source).with_gnu_extensions(mode);
     let mut checker = Checker::new(Target::default())
         .map_err(CompileError::Diagnostic)?;
+    checker.set_pack_policy(mini_c_syntax::pack::SourcePackPolicy::from_preprocessed(source));
     let mut compiler = Compiler::new().map_err(CompileError::Backend)?;
     while let Some(item) = parser.next_item().map_err(CompileError::Diagnostic)? {
         let checked = checker.check_item(item).map_err(CompileError::Diagnostic)?;
