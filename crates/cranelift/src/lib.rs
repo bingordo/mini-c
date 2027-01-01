@@ -331,7 +331,9 @@ struct KnownData {
     linkage: Linkage,
     writable: bool,
     thread_local: bool,
-    initialized: Option<Vec<u8>>,
+    /// Boxed so finalization can move the payload into DataDescription without
+    /// copying it while relocation metadata stays in the data map.
+    initialized: Option<Box<[u8]>>,
     address_of: Option<(String, i64)>,
     string_address: Option<(DataId, i64)>,
     /// Multiple pointer fields can carry independent ELF data relocations.
@@ -810,6 +812,7 @@ impl Compiler {
             Some(bytes[..usize::try_from(size).map_err(|_| "oversized global object")?].to_vec())
             }
         } else { None };
+        let initialized = initialized.map(Vec::into_boxed_slice);
         let writable = !decl.ty.is_const_object();
         let thread_local = decl.storage.is_thread_local();
         let tentative = decl.storage.linkage_storage() != StorageClass::Extern && initialized.is_none();
@@ -1301,11 +1304,14 @@ impl Compiler {
             // implementation rather than substituting this inline body.
         }
         self.flush_pending_imports()?;
-        for (name, data) in &self.data {
-            if data.initialized.is_none() && !data.tentative { continue; }
+        let payloads: Vec<Option<Box<[u8]>>> = self.data.values_mut()
+            .map(|data| data.initialized.take())
+            .collect();
+        for ((name, data), payload) in self.data.iter().zip(payloads) {
+            if payload.is_none() && !data.tentative { continue; }
             let mut desc = DataDescription::new();
-            if let Some(bytes) = &data.initialized {
-                desc.define(bytes.clone().into_boxed_slice());
+            if let Some(bytes) = payload {
+                desc.define(bytes);
             } else {
                 // File-scope tentative arrays with no bound become one-element
                 // arrays if no later declaration provided a complete bound.
