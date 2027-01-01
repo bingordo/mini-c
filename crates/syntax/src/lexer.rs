@@ -200,10 +200,10 @@ impl<'a> Scanner<'a> {
                 offset += rest.find('\n').unwrap_or(rest.len());
                 continue;
             }
-            if rest.starts_with("/*") {
+            if let Some(body) = rest.strip_prefix("/*") {
                 // The terminator must start after both opener bytes, so the
                 // `*` of `/*/` cannot pair with the opener's `/`.
-                match rest[2..].find("*/") {
+                match body.find("*/") {
                     Some(end) => {
                         offset += 2 + end + 2;
                         continue;
