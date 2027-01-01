@@ -343,6 +343,49 @@
     }
 
     #[test]
+    fn cli_tag_only_diagnostics_report_source_line_and_column_span() {
+        let path = std::env::temp_dir().join(format!(
+            "mini-c-tag-spans-{}.c", std::process::id(),
+        ));
+        for (source, expected) in [
+            (
+                "int line_one;\nstruct S { int x; };\nstruct S { int y; };\n",
+                ":3:1: error: redefinition of aggregate tag 'S'",
+            ),
+            (
+                "int line_one;\nunion U { int x; };\nunion U { int y; };\n",
+                ":3:1: error: redefinition of aggregate tag 'U'",
+            ),
+            (
+                "int line_one;\nenum E { A };\nenum E { B };\n",
+                ":3:1: error: redefinition of aggregate tag 'E'",
+            ),
+            (
+                "int line_one;\nstruct T;\nunion T;\n",
+                ":3:1: error: conflicting tag kind for 'T'",
+            ),
+            (
+                "int line_one;\nstruct T;\nunion T { int a; };\n",
+                ":3:1: error: conflicting tag kind for 'T'",
+            ),
+        ] {
+            std::fs::write(&path, source).unwrap();
+            let error = check(path.to_str().unwrap(), None).unwrap_err();
+            assert!(error.contains(expected), "{source}: {error}");
+            assert!(!error.contains(":0:"), "{source}: {error}");
+        }
+        std::fs::write(&path, concat!(
+            "struct Node;\n",
+            "struct Node { int x; };\n",
+            "union Data;\n",
+            "union Data { int y; };\n",
+        )).unwrap();
+        let result = check(path.to_str().unwrap(), None);
+        assert!(result.is_ok(), "{result:?}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn cli_declares_forward_tag_in_sizeof_pointer_type_name() {
         let path = std::env::temp_dir().join(format!(
             "mini-c-forward-tag-{}.c", std::process::id(),

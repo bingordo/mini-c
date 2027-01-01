@@ -3080,8 +3080,11 @@ impl Parser<'_> {
                     DiagnosticCode::SyntaxExpectedDeclarator,
                     "typedef requires a declarator"));
             }
-            self.take()?;
-            return Ok(Some(ExternalItem::Tag(base)));
+            let semicolon = self.take()?.expect("peeked semicolon");
+            return Ok(Some(ExternalItem::Tag(
+                base,
+                Span { lo: start, hi: semicolon.span.hi },
+            )));
         }
         let mut symbol_attributes = prefix_attributes;
         let (name, mut ty, definition_params, name_span) = self.parse_declarator_with_attributes(false, true, Some(&mut symbol_attributes))?.finish(base.clone());
@@ -3957,7 +3960,7 @@ mod tests {
             "union Choice {unsigned int x:4;long y;};",
             "struct Pending {unsigned int:0;unsigned int x:2;};"
         ));
-        let Some(ExternalItem::Tag(Type::Struct { members, .. })) =
+        let Some(ExternalItem::Tag(Type::Struct { members, .. }, _)) =
             p.next_item().unwrap() else { panic!("struct definition expected") };
         assert_eq!(members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
             ["a","b","c","tail"]);
@@ -3968,11 +3971,11 @@ mod tests {
             assert!(matches!(size.as_ref(), Expr::Int(v) if *v == width));
         }
         assert!(matches!(&members[3].ty, Type::Int));
-        let Some(ExternalItem::Tag(Type::Union { members, .. })) =
+        let Some(ExternalItem::Tag(Type::Union { members, .. }, _)) =
             p.next_item().unwrap() else { panic!("union expected") };
         assert!(matches!(&members[0].ty, Type::BitField(_, width)
             if matches!(width.as_ref(), Expr::Int(4))));
-        let Some(ExternalItem::Tag(Type::Struct { members, .. })) =
+        let Some(ExternalItem::Tag(Type::Struct { members, .. }, _)) =
             p.next_item().unwrap() else { panic!("unnamed field parsed") };
         assert_eq!(members[0].name, "");
         assert!(matches!(&members[0].ty, Type::BitField(_, width)
@@ -4018,7 +4021,7 @@ mod tests {
             "};\n",
         );
         let mut parser = Parser::new(source);
-        let Some(ExternalItem::Tag(Type::Struct { members, close, .. })) =
+        let Some(ExternalItem::Tag(Type::Struct { members, close, .. }, _)) =
             parser.next_item().unwrap() else { panic!("struct definition expected") };
         assert_eq!(members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
             ["x", "a", "b"]);
@@ -4028,11 +4031,49 @@ mod tests {
             member.span.hi < close.lo
                 && member.span.hi >= member.span.lo
                 && member.span.lo > source.find('{').unwrap()));
-        let Some(ExternalItem::Tag(Type::Union { members, close, .. })) =
+        let Some(ExternalItem::Tag(Type::Union { members, close, .. }, _)) =
             parser.next_item().unwrap() else { panic!("union definition expected") };
         assert_eq!(members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["x", "c"]);
         let union_close = source.rfind("};").unwrap();
         assert_eq!(close, Span { lo: union_close, hi: union_close + 1 });
+        assert!(parser.next_item().unwrap().is_none());
+    }
+
+    #[test]
+    fn tag_only_declarations_carry_source_declaration_spans() {
+        let source = concat!(
+            "int line_one;\n",
+            "struct S { int x; };\n",
+            "union U { int y; };\n",
+            "enum E { A };\n",
+            "struct Forward;\n",
+            "union ForwardU;\n",
+            "enum ForwardE;\n",
+            "struct { int anon; };\n",
+        );
+        let mut parser = Parser::new_with_spans(source);
+        let ExternalItem::Declaration(_) = parser.next_item().unwrap().unwrap() else {
+            panic!("leading declaration expected");
+        };
+        for declaration in [
+            "struct S { int x; };",
+            "union U { int y; };",
+            "enum E { A };",
+            "struct Forward;",
+            "union ForwardU;",
+            "enum ForwardE;",
+            "struct { int anon; };",
+        ] {
+            let ExternalItem::Tag(_, span) = parser.next_item().unwrap().unwrap() else {
+                panic!("tag declaration expected for {declaration}");
+            };
+            let lo = source.find(declaration).unwrap();
+            assert_eq!(
+                span,
+                Span { lo, hi: lo + declaration.len() },
+                "{declaration}",
+            );
+        }
         assert!(parser.next_item().unwrap().is_none());
     }
 
@@ -4050,7 +4091,7 @@ mod tests {
     #[test]
     fn tagged_enums_and_constant_expressions_parse() {
         let mut p = Parser::new("enum Color { RED, GREEN=7, BLUE=GREEN+2, }; enum Color shade=BLUE; int f(void) { enum Color value=RED; return BLUE; }");
-        let ExternalItem::Tag(Type::Enum { tag, enumerators }) = p.next_item().unwrap().unwrap() else { panic!("enum expected") };
+        let ExternalItem::Tag(Type::Enum { tag, enumerators }, _) = p.next_item().unwrap().unwrap() else { panic!("enum expected") };
         assert_eq!(tag.as_deref(), Some("Color"));
         assert_eq!(enumerators.len(), 3);
         assert_eq!(enumerators[1].1, Some(Expr::Int(7)));
@@ -4061,8 +4102,8 @@ mod tests {
     #[test]
     fn tag_declarations_and_recursive_pointer_syntax() {
         let mut p = Parser::new("struct Node; struct Node { int value; struct Node *next; }; struct Node *root; int f(void) { struct Node *local; return 0; }");
-        assert!(matches!(p.next_item(), Ok(Some(ExternalItem::Tag(Type::TagRef(TagKind::Struct, _))))));
-        assert!(matches!(p.next_item(), Ok(Some(ExternalItem::Tag(Type::Struct { .. })))));
+        assert!(matches!(p.next_item(), Ok(Some(ExternalItem::Tag(Type::TagRef(TagKind::Struct, _), _)))));
+        assert!(matches!(p.next_item(), Ok(Some(ExternalItem::Tag(Type::Struct { .. }, _)))));
         let ExternalItem::Declaration(root) = p.next_item().unwrap().unwrap() else { panic!("root expected") };
         assert!(matches!(root.ty, Type::Pointer(inner) if matches!(*inner, Type::TagRef(TagKind::Struct, _))));
         assert!(matches!(p.next_item(), Ok(Some(ExternalItem::Function(_)))));
@@ -4281,7 +4322,7 @@ mod tests {
         }
         assert!(matches!(
             parser.next_item().unwrap().unwrap(),
-            ExternalItem::Tag(Type::Enum { tag: Some(tag), .. }) if tag == "E"
+            ExternalItem::Tag(Type::Enum { tag: Some(tag), .. }, _) if tag == "E"
         ));
         for _ in 0..2 {
             assert!(matches!(parser.next_item().unwrap().unwrap(), ExternalItem::Typedef(_)));
@@ -4350,7 +4391,7 @@ mod tests {
         );
         let mut parser = Parser::new(src);
         assert!(matches!(parser.next_item().unwrap(), Some(ExternalItem::Typedef(_))));
-        assert!(matches!(parser.next_item().unwrap(), Some(ExternalItem::Tag(_))));
+        assert!(matches!(parser.next_item().unwrap(), Some(ExternalItem::Tag(..))));
         let Some(ExternalItem::Function(function)) = parser.next_item().unwrap() else {
             panic!("expected function");
         };
@@ -4411,7 +4452,7 @@ mod tests {
             "int typedef_size(void) { return sizeof (T); }",
         ));
         assert!(matches!(parser.next_item().unwrap(), Some(ExternalItem::Typedef(_))));
-        assert!(matches!(parser.next_item().unwrap(), Some(ExternalItem::Tag(_))));
+        assert!(matches!(parser.next_item().unwrap(), Some(ExternalItem::Tag(..))));
 
         let grouped = returned(&mut parser);
         assert!(matches!(sizeof_operand(&grouped), Expr::Index(base, index)
