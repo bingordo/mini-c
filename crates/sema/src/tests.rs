@@ -3692,8 +3692,8 @@ fn s21_register_floating_scalars_share_scalar_eligibility() {
         "double inferred(register double x) { ",
         "register __auto_type y = x + 1.0; return y; }"
     )).expect("register floating scalars admitted for parameters and locals");
-    for index in 0..4usize {
-        let CheckedItem::Function(function) = &items[index] else {
+    for (index, item) in items.iter().enumerate().take(4usize) {
+        let CheckedItem::Function(function) = item else {
             panic!("expected function at item {index}");
         };
         assert_eq!(function.params[0].storage, StorageClass::Register, "item {index}");
