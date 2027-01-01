@@ -342,6 +342,20 @@
     }
 
     #[test]
+    fn raw_scanner_rejects_overlapping_comment_opener_and_closer() {
+        let unique = format!("mini-c-comment-overlap-{}.c", std::process::id());
+        let path = std::env::temp_dir().join(unique);
+        std::fs::write(&path, "/*/ not C at all; */ /**/ int actual;\n").unwrap();
+        let result = check(path.to_str().unwrap(), None);
+        assert!(result.is_ok(), "{result:?}");
+
+        std::fs::write(&path, "int before;\n/*/ int actual;\n").unwrap();
+        let error = check(path.to_str().unwrap(), None).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(error.contains("2:1: error: unterminated block comment"), "{error}");
+    }
+
+    #[test]
     fn cli_accepts_typed_valid_functions() {
         let unique = format!("mini-c-sema-valid-{}.c", std::process::id());
         let path = std::env::temp_dir().join(unique);
