@@ -581,6 +581,106 @@ fn expanded_token_text(tok: &PpToken, source_map: &SourceMap) -> Option<String> 
     file.source_slice(tok.span.lo.0 as usize..tok.span.hi.0 as usize).map(ToString::to_string)
 }
 
+/// Decode the C string literal forming the optional `#line` filename into
+/// its logical name. Delimiters are matched by offset rather than trimmed so
+/// a logical filename ending in an escaped quote survives intact.
+fn decode_line_filename(raw: &str, span: Span) -> Result<String, Diagnostic> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return Err(malformed_line(span));
+    }
+    let inner = &raw[1..bytes.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(escaped) = chars.next() else {
+            out.push('\\');
+            break;
+        };
+        match escaped {
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            '\'' => out.push('\''),
+            '?' => out.push('?'),
+            'a' => out.push('\x07'),
+            'b' => out.push('\x08'),
+            'f' => out.push('\x0C'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push('\x0B'),
+            '0'..='7' => {
+                let mut value = escaped.to_digit(8).expect("octal digit");
+                for _ in 0..2 {
+                    let Some(&next) = chars.peek() else { break; };
+                    let Some(digit) = next.to_digit(8) else { break; };
+                    chars.next();
+                    value = value * 8 + digit;
+                }
+                push_filename_escape(&mut out, value);
+            }
+            'x' => {
+                let mut value = 0u32;
+                let mut digits = 0usize;
+                while let Some(&next) = chars.peek() {
+                    let Some(digit) = next.to_digit(16) else { break; };
+                    chars.next();
+                    digits += 1;
+                    value = value.saturating_mul(16).saturating_add(digit);
+                }
+                if digits == 0 {
+                    out.push('\\');
+                    out.push('x');
+                } else {
+                    push_filename_escape(&mut out, value);
+                }
+            }
+            'u' | 'U' => {
+                let count = if escaped == 'u' { 4 } else { 8 };
+                let mut value = 0u32;
+                let mut valid = true;
+                for _ in 0..count {
+                    let Some(digit) = chars.next().and_then(|next| next.to_digit(16)) else {
+                        valid = false;
+                        break;
+                    };
+                    value = value * 16 + digit;
+                }
+                if valid {
+                    if let Some(decoded) = char::from_u32(value) {
+                        out.push(decoded);
+                        continue;
+                    }
+                }
+                // Preserve the escape spelling for malformed UCNs; the lexer
+                // owns the corresponding diagnostic.
+                out.push('\\');
+                out.push(escaped);
+            }
+            // GCC drops the backslash for an unrecognized escape and keeps
+            // the escaped character; the lexer diagnoses the invalid escape.
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+/// Preserve numeric byte escapes above ASCII as the same private-use
+/// source-charset representation used for raw non-UTF-8 source bytes.
+fn push_filename_escape(out: &mut String, value: u32) {
+    if value <= 0x7F {
+        out.push(char::from(value as u8));
+    } else if value <= 0xFF {
+        out.push(char::from_u32(0xE000 + value).expect("private-use filename byte"));
+    } else if let Some(ch) = char::from_u32(value) {
+        out.push(ch);
+    }
+}
+
 fn parse_line_operands<F>(
     span: Span,
     body: &[PpToken],
@@ -607,9 +707,7 @@ where
         }
         let raw = token_text(token).ok_or_else(|| malformed_line(token.span))?;
         let raw = rcc_lexer::strip_line_splices(&raw);
-        let inner = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-            .ok_or_else(|| malformed_line(token.span))?;
-        Some(inner.to_owned())
+        Some(decode_line_filename(&raw, token.span)?)
     } else { None };
 
     Ok((line_no, file))
@@ -1078,6 +1176,23 @@ mod tests {
                 assert_eq!(file.as_deref(), Some("other.c"));
             }
             other => panic!("expected Line, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn line_directive_decodes_filename_escapes_and_trailing_quote() {
+        for (source, expected) in [
+            ("#line 10 \"a\\\\b.h\"\n", "a\\b.h"),
+            ("#line 12 \"a\\\"b.h\"\n", "a\"b.h"),
+            ("#line 14 \"tail\\\"\"\n", "tail\""),
+        ] {
+            let (d, _) = parse(source);
+            match d.expect("line classified") {
+                Directive::Line { file, .. } => {
+                    assert_eq!(file.as_deref(), Some(expected), "{source}");
+                }
+                other => panic!("expected Line, got {other:?}"),
+            }
         }
     }
 

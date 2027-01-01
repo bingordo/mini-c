@@ -2124,8 +2124,9 @@ impl<'a> Preprocessor<'a> {
                 // attempted — `#line` names are usually generator-
                 // relative paths that happen to collide with real
                 // ones only by accident. Keeping every override in
-                // its own virtual file makes `__FILE__` round-trip
-                // the exact spelling the directive requested.
+                // its own virtual file stores the decoded logical name
+                // separately from real disk paths; `__FILE__` re-escapes
+                // that logical name only when rendering a C string token.
                 let mut sm = self.session.source_map.write().unwrap();
                 sm.add_file(PathBuf::from(name), Arc::from(""))
             }
@@ -4833,6 +4834,38 @@ dead1
         let diags = cap.diagnostics();
         assert_eq!(diags.len(), 1, "exactly one E0015 expected, got {diags:?}");
         assert_eq!(diags[0].code, Some(E0015));
+    }
+
+    #[test]
+    fn line_directive_decodes_filename_escapes_before_file_builtin() {
+        for (source, expected) in [
+            (
+                "#line 10 \"a\\\\b.h\"\n__FILE__\n",
+                "\"a\\\\b.h\"",
+            ),
+            (
+                "#line 12 \"a\\\"b.h\"\n__FILE__\n",
+                "\"a\\\"b.h\"",
+            ),
+            (
+                "#line 14 \"tail\\\"\"\n__FILE__\n",
+                "\"tail\\\"\"",
+            ),
+            (
+                "#define NAME \"macro\\\\name.h\"\n#line 16 NAME\n__FILE__\n",
+                "\"macro\\\\name.h\"",
+            ),
+            (
+                "#define QNAME \"a\\\"b.h\"\n#line 18 QNAME\n__FILE__\n",
+                "\"a\\\"b.h\"",
+            ),
+        ] {
+            let (mut sess, id, cap) = seed(source);
+            let mut pp = Preprocessor::new(&mut sess);
+            let out = pp.run(id);
+            assert_eq!(joined_text(&pp, &out), expected, "{source}");
+            assert!(cap.diagnostics().is_empty(), "unexpected diagnostics: {:?}", cap.diagnostics());
+        }
     }
 
     #[test]
