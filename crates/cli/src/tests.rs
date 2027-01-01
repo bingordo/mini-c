@@ -536,6 +536,60 @@
 
     #[cfg(feature = "internal-cpp")]
     #[test]
+    fn internal_cpp_many_conditions_keep_branches_and_diagnostic_lines() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        const CONDITIONS: usize = 1_024;
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-conditions-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("conditions.c");
+        let mut source = String::from("#define PRESENT 1\n");
+        for i in 0..CONDITIONS {
+            match i % 4 {
+                0 => source.push_str(&format!("#if 1\nint c{i};\n#endif\n")),
+                1 => source.push_str(&format!(
+                    "#if defined(PRESENT)\nint c{i};\n#else\n#error defined_present_failed\n#endif\n"
+                )),
+                2 => source.push_str(&format!(
+                    "#if !defined(MISSING) && !MISSING\nint c{i};\n#else\n#error missing_folded_wrong\n#endif\n"
+                )),
+                _ => source.push_str(&format!(
+                    "#if __has_include(<stddef.h>)\nint c{i};\n#else\n#error has_include_failed\n#endif\n"
+                )),
+            }
+        }
+        source.push_str("int sentinel = 7;\n");
+        std::fs::write(&root, &source).unwrap();
+        let batch = preprocess::Config {
+            executable: "internal".into(),
+            args: vec!["-E".into(), "-nostdinc".into()],
+        };
+        let stream = preprocess::Config {
+            executable: "internal-stream".into(),
+            args: batch.args.clone(),
+        };
+        assert!(check(root.to_str().unwrap(), Some(&batch)).is_ok(), "batch internal CPP");
+        assert!(check(root.to_str().unwrap(), Some(&stream)).is_ok(), "streaming internal CPP");
+
+        let bad_line = source.lines().count() + 1;
+        source.push_str("int bad = ;\n");
+        std::fs::write(&root, source).unwrap();
+        for (label, config) in [("internal", &batch), ("internal-stream", &stream)] {
+            let error = check(root.to_str().unwrap(), Some(config)).unwrap_err();
+            assert!(
+                error.contains(&format!("conditions.c:{bad_line}:")),
+                "{label} diagnostic line: {error}"
+            );
+            assert!(error.contains("expected expression"), "{label}: {error}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "internal-cpp")]
+    #[test]
     fn line_marker_path_does_not_shadow_real_header_across_cpp_modes() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let dir = std::env::temp_dir().join(format!(

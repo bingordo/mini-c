@@ -62,6 +62,43 @@ impl EvalOptions<'_, '_> {
     }
 }
 
+/// Per-session ownership of the immutable synthetic source used for
+/// `defined`, `__has_include`, and post-expansion identifier-to-zero
+/// replacements. The source is registered at most once, on first use.
+#[derive(Default)]
+pub(crate) struct IfEvalSourceCache {
+    zero_one: Option<ZeroOne>,
+}
+
+impl IfEvalSourceCache {
+    fn zero_one(&mut self, source_map: &Arc<RwLock<SourceMap>>) -> ZeroOne {
+        if let Some(zero_one) = self.zero_one {
+            return zero_one;
+        }
+        let mut sm = source_map.write().unwrap();
+        let existing = sm
+            .files()
+            .find(|file| {
+                file.name == std::path::Path::new("<#if-eval:01>") && &*file.src == "0 1"
+            })
+            .map(|file| file.id);
+        let id = match existing {
+            Some(id) => id,
+            None => sm.add_file(std::path::PathBuf::from("<#if-eval:01>"), Arc::from("0 1")),
+        };
+        let zero_one = ZeroOne {
+            zero: Span::new(id, BytePos(0), BytePos(1)),
+            one: Span::new(id, BytePos(2), BytePos(3)),
+        };
+        self.zero_one = Some(zero_one);
+        zero_one
+    }
+
+    fn synth(&mut self, source_map: &Arc<RwLock<SourceMap>>, value: bool) -> PpToken {
+        self.zero_one(source_map).synth(value)
+    }
+}
+
 /// Evaluate the controlling expression of a `#if` or `#elif`
 /// directive and return its integer value as `i128`.
 ///
@@ -86,25 +123,43 @@ pub fn eval_if(
     handler: &mut Handler,
     macros: &MacroTable,
     line_map: &LineMap,
-    mut options: EvalOptions<'_, '_>,
+    options: EvalOptions<'_, '_>,
+) -> Result<i128, Diagnostic> {
+    let mut source_cache = IfEvalSourceCache::default();
+    eval_if_with_sources(
+        tokens,
+        source_map,
+        interner,
+        handler,
+        macros,
+        line_map,
+        options,
+        &mut source_cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_if_with_sources(
+    tokens: &[PpToken],
+    source_map: &Arc<RwLock<SourceMap>>,
+    interner: &mut Interner,
+    handler: &mut Handler,
+    macros: &MacroTable,
+    line_map: &LineMap,
+    options: EvalOptions<'_, '_>,
+    source_cache: &mut IfEvalSourceCache,
 ) -> Result<i128, Diagnostic> {
     // Span used for diagnostics pointing at "the whole expression"
     // when no specific token is to blame (e.g. empty condition).
     let whole_span = whole_expression_span(tokens);
 
-    // Synthetic source file holding the literal strings `"0"` and `"1"`.
-    // Every "identifier → 0" substitution and every `defined` answer
-    // reuses spans into this file so downstream passes (including the
-    // integer literal parser below) can read a real source slice.
-    let zero_one = register_zero_one_file(source_map);
+    let EvalOptions { gnu_va_args_elision, has_include, counter } = options;
 
     // Step 1: fold pre-expansion-only operators before expansion.
-    let pre_expansion = resolve_defined(tokens, source_map, macros, interner, zero_one)?;
-    let pre_expansion = match options.has_include.as_mut() {
-        Some(probe) => {
-            resolve_has_include(&pre_expansion, source_map, zero_one, Some(&mut **probe))?
-        }
-        None => resolve_has_include(&pre_expansion, source_map, zero_one, None)?,
+    let pre_expansion = resolve_defined(tokens, source_map, macros, interner, source_cache)?;
+    let pre_expansion = match has_include {
+        Some(probe) => resolve_has_include(&pre_expansion, source_map, source_cache, Some(probe))?,
+        None => resolve_has_include(&pre_expansion, source_map, source_cache, None)?,
     };
 
     // Step 2: run the ordinary macro-expansion pipeline.
@@ -115,31 +170,19 @@ pub fn eval_if(
         macros,
         line_map,
         pre_expansion,
-        options.gnu_va_args_elision,
+        gnu_va_args_elision,
         false,
-        options.counter,
+        counter,
     );
 
     // Step 3: replace any remaining identifier / keyword with `0`.
-    let numeric = identifiers_to_zero(expanded, zero_one);
+    let numeric = identifiers_to_zero(expanded, source_map, source_cache);
 
     // Step 4: parse and evaluate.
     let mut p = Parser::new(&numeric, source_map, whole_span);
     let v = p.parse_expr(true)?;
     p.expect_end()?;
     Ok(v.to_i128())
-}
-
-/// Register a tiny synthetic source file containing the strings
-/// `0` and `1`, separated by a newline. Returns `(file_id, span_of_0,
-/// span_of_1)`.
-fn register_zero_one_file(source_map: &Arc<RwLock<SourceMap>>) -> ZeroOne {
-    let mut sm = source_map.write().unwrap();
-    let id = sm.add_file(std::path::PathBuf::from("<#if-eval:01>"), Arc::from("0 1"));
-    ZeroOne {
-        zero: Span::new(id, BytePos(0), BytePos(1)),
-        one: Span::new(id, BytePos(2), BytePos(3)),
-    }
 }
 
 #[derive(Copy, Clone)]
@@ -180,7 +223,7 @@ fn resolve_defined(
     source_map: &Arc<RwLock<SourceMap>>,
     macros: &MacroTable,
     interner: &mut Interner,
-    zero_one: ZeroOne,
+    zero_one: &mut IfEvalSourceCache,
 ) -> Result<Vec<PpToken>, Diagnostic> {
     let mut out: Vec<PpToken> = Vec::with_capacity(tokens.len());
     let mut i = 0;
@@ -210,7 +253,7 @@ fn resolve_defined(
                 interner.intern(&txt)
             };
             let is_def = macros.is_defined(sym);
-            out.push(zero_one.synth(is_def));
+            out.push(zero_one.synth(source_map, is_def));
             i = end_idx;
         } else {
             out.push(tok);
@@ -228,7 +271,7 @@ fn resolve_defined(
 fn resolve_has_include(
     tokens: &[PpToken],
     source_map: &Arc<RwLock<SourceMap>>,
-    zero_one: ZeroOne,
+    zero_one: &mut IfEvalSourceCache,
     mut probe: Option<&mut HasIncludeProbe<'_>>,
 ) -> Result<Vec<PpToken>, Diagnostic> {
     let mut out = Vec::with_capacity(tokens.len());
@@ -241,7 +284,7 @@ fn resolve_has_include(
                 .as_deref_mut()
                 .map(|p| p(&query.name, query.system, tok.span.to(query.end_span)))
                 .unwrap_or(false);
-            let mut replacement = zero_one.synth(found);
+            let mut replacement = zero_one.synth(source_map, found);
             replacement.leading_ws = tok.leading_ws;
             replacement.at_line_start = tok.at_line_start;
             out.push(replacement);
@@ -362,12 +405,16 @@ fn token_span_text(sm: &SourceMap, span: Span) -> &str {
 /// character constant, arithmetic operator, parentheses, etc."
 /// — any leftover identifier (whether it names an undefined
 /// macro or a C keyword like `sizeof`) is replaced with `0`.
-fn identifiers_to_zero(tokens: Vec<PpToken>, zero_one: ZeroOne) -> Vec<PpToken> {
+fn identifiers_to_zero(
+    tokens: Vec<PpToken>,
+    source_map: &Arc<RwLock<SourceMap>>,
+    zero_one: &mut IfEvalSourceCache,
+) -> Vec<PpToken> {
     tokens
         .into_iter()
         .map(|t| {
             if t.kind == PpTokenKind::Ident {
-                let mut replacement = zero_one.synth(false);
+                let mut replacement = zero_one.synth(source_map, false);
                 replacement.leading_ws = t.leading_ws;
                 replacement.at_line_start = t.at_line_start;
                 replacement
@@ -1424,6 +1471,26 @@ mod tests {
         assert_ne!(run_eval(&mut sess, &cond, &macros).unwrap(), 0);
         let (mut sess, cond, macros, _cap) = seed_if("#if (0xff ^ 0x0f) == 0xf0\n");
         assert_ne!(run_eval(&mut sess, &cond, &macros).unwrap(), 0);
+    }
+
+    #[test]
+    fn direct_evaluations_reuse_one_synthetic_source() {
+        let count = |sess: &Session| sess.source_map.read().unwrap().files().count();
+        let (mut sess, cond, macros, _cap) = seed_if("#if defined FOO || BAR\n");
+        let before = count(&sess);
+        assert_eq!(run_eval(&mut sess, &cond, &macros).unwrap(), 0);
+        assert_eq!(count(&sess), before + 1);
+        assert_eq!(run_eval(&mut sess, &cond, &macros).unwrap(), 0);
+        assert_eq!(count(&sess), before + 1);
+    }
+
+    #[test]
+    fn direct_literal_only_evaluation_adds_no_source() {
+        let count = |sess: &Session| sess.source_map.read().unwrap().files().count();
+        let (mut sess, cond, macros, _cap) = seed_if("#if 1\n");
+        let before = count(&sess);
+        assert_ne!(run_eval(&mut sess, &cond, &macros).unwrap(), 0);
+        assert_eq!(count(&sess), before);
     }
 
     #[test]

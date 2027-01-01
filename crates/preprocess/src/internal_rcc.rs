@@ -633,6 +633,72 @@ int zba;
     }
 
     #[test]
+    fn internal_cpp_many_conditions_keep_branches_and_origins() {
+        const CONDITIONS: usize = 512;
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-internal-conditions-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("conditions.c");
+        let mut source = String::from("#define PRESENT 1\n");
+        for i in 0..CONDITIONS {
+            match i % 4 {
+                0 => source.push_str(&format!(
+                    "#if defined(PRESENT)\nint c{i};\n#else\n#error present macro was missed\n#endif\n"
+                )),
+                1 => source.push_str(&format!(
+                    "#if defined(MISSING)\n#error missing macro was reported defined\n#else\nint c{i};\n#endif\n"
+                )),
+                2 => source.push_str(&format!(
+                    "#if MISSING\n#error undefined identifier was nonzero\n#else\nint c{i};\n#endif\n"
+                )),
+                _ => source.push_str(&format!(
+                    "#if __has_include(<stddef.h>)\nint c{i};\n#else\n#error compiler stddef was not found\n#endif\n"
+                )),
+            }
+        }
+        source.push_str("int sentinel = 7;\n");
+        let sentinel_line = source.lines().count();
+        std::fs::write(&root, source).unwrap();
+        let args = [OsString::from("-E"), OsString::from("-nostdinc")];
+        let batch = file_with_origins(&root, &args);
+        let streamed = stream::start(&root, &args)
+            .expect("start streaming internal CPP")
+            .collect::<Result<Vec<_>, _>>();
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let (output, origins) = batch.expect("batch internal CPP");
+        assert_eq!(
+            output.matches("int c").count(),
+            CONDITIONS,
+            "all active branches must survive batch preprocessing"
+        );
+        let sentinel_offset = output.find("sentinel").expect("sentinel token");
+        let origin = origins.lookup(sentinel_offset).expect("sentinel origin");
+        assert_eq!(origin.line, sentinel_line, "batch logical line mapping");
+        assert_eq!(origin.file.as_ref(), root.to_str().unwrap());
+
+        let streamed = streamed.expect("streaming internal CPP");
+        let markers = streamed
+            .iter()
+            .filter(|token| {
+                token.spelling.strip_prefix('c').is_some_and(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            })
+            .count();
+        assert_eq!(markers, CONDITIONS, "all active branches must survive streaming preprocessing");
+        let sentinel = streamed
+            .iter()
+            .find(|token| token.spelling.as_ref() == "sentinel")
+            .expect("streaming sentinel token");
+        assert_eq!(sentinel.line as usize, sentinel_line, "streaming logical line mapping");
+        assert_eq!(sentinel.file.as_ref(), root.to_str().unwrap());
+    }
+
+    #[test]
     fn internal_adapter_consumes_many_macro_free_chunks_in_order() {
         let dir = std::env::temp_dir().join(format!(
             "mini-c-stream-adapter-{}-{}",
