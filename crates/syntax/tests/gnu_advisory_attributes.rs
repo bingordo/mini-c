@@ -3,7 +3,7 @@
 use mini_c_syntax::{
     ast::Type,
     diag::DiagnosticCode,
-    parser::Parser,
+    parser::{GnuExtensions, Parser},
     stream::{ExternalItem, ItemSource},
 };
 
@@ -49,6 +49,63 @@ fn harmless_optimization_hints_do_not_change_c_function_signature() {
         params: vec![Type::Int],
     });
     assert!(parser.next_item().unwrap().is_none());
+}
+
+#[test]
+fn empty_gnu_attribute_slots_are_accepted_noops() {
+    for source in [
+        "int f(void) __attribute__(());",
+        "int f(void) __attribute__(( ));",
+        "int f(void) __attribute__((,));",
+        "int f(void) __attribute__((,,));",
+        "int f(void) __attribute__((, pure,));",
+        "int f(void) __attribute__((pure,,));",
+        "int f(void) __attribute__((, __nothrow__, , __leaf__,));",
+        "extern int x __attribute__(());",
+        "__attribute__(()) int f(void);",
+        "__attribute__((, pure,)) int f(void);",
+        "typedef int T __attribute__(());",
+    ] {
+        let mut parser = Parser::new(source);
+        assert!(parser.next_item().is_ok(),
+            "empty GNU attribute slot rejected: {source}");
+        while parser.next_item().unwrap().is_some() {}
+    }
+    let mut parser = Parser::new(
+        "extern void fatal(void) __attribute__((, __noreturn__, ,));"
+    );
+    let Some(ExternalItem::Declaration(decl)) = parser.next_item().unwrap() else {
+        panic!("declaration expected");
+    };
+    assert!(decl.symbol_attributes.noreturn);
+    assert!(parser.next_item().unwrap().is_none());
+    let mut parser = Parser::new(
+        "extern int f(int x) __attribute__((, __pure__, ,));"
+    );
+    let Some(ExternalItem::Declaration(decl)) = parser.next_item().unwrap() else {
+        panic!("declaration expected");
+    };
+    assert_eq!(decl.ty, Type::Function {
+        result: Box::new(Type::Int),
+        params: vec![Type::Int],
+    });
+    assert!(parser.next_item().unwrap().is_none());
+
+    assert!(Parser::new("int f(void) __attribute__(());")
+        .with_gnu_extensions(GnuExtensions::Disabled)
+        .next_item().is_err());
+    for source in [
+        "extern int f(void) __attribute__((, unknown_extension,));",
+        "extern int f(int) __attribute__((, __nonnull__(0),));",
+        "extern int f(int) __attribute__((, __nonnull__(1,,2)));",
+        "extern int f(void) __attribute__((, 42));",
+        "extern int f(void) __attribute__((, pure __leaf__));",
+        "extern int f(void) __attribute__((, pure",
+        "extern int f(void) __attribute__((, __noreturn__);",
+    ] {
+        assert!(Parser::new(source).next_item().is_err(),
+            "invalid GNU attribute accepted: {source}");
+    }
 }
 
 #[test]

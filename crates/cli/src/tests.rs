@@ -931,6 +931,58 @@ int f(void) { int side=0; int size=sizeof (a)[side++]; return side != 0 || size 
 }
 
 #[test]
+fn empty_gnu_attribute_slots_check_raw_and_macro_expanded_sources() {
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-empty-attributes-{}.c", std::process::id()));
+    let raw = r#"
+int noop(void) __attribute__(());
+int hinted(void) __attribute__((, pure,));
+int checked(int x) __attribute__((, __nonnull__(1),));
+extern void fatal(void) __attribute__((, __noreturn__, ,));
+"#;
+    std::fs::write(&path, raw).unwrap();
+    let p = path.to_str().unwrap();
+    assert!(check(p, None).is_ok(), "none: {:?}", check(p, None));
+    #[cfg(feature = "internal-cpp")]
+    {
+        let internal = preprocess::Config { executable: "internal".into(), args: Vec::new() };
+        assert!(check(p, Some(&internal)).is_ok(), "internal: {:?}", check(p, Some(&internal)));
+        let stream = preprocess::Config { executable: "internal-stream".into(), args: Vec::new() };
+        assert!(check(p, Some(&stream)).is_ok(), "internal-stream: {:?}", check(p, Some(&stream)));
+    }
+    let cc = preprocess::Config::default();
+    if std::process::Command::new(&cc.executable).arg("--version").output().is_ok() {
+        assert!(check(p, Some(&cc)).is_ok(), "cc: {:?}", check(p, Some(&cc)));
+    }
+
+    let macro_source = r#"
+#define EMPTY
+int noop(void) __attribute__((EMPTY));
+int hinted(void) __attribute__((EMPTY pure EMPTY));
+int checked(int x) __attribute__((, EMPTY, __nonnull__(1), EMPTY,));
+"#;
+    std::fs::write(&path, macro_source).unwrap();
+    #[cfg(feature = "internal-cpp")]
+    {
+        let internal = preprocess::Config { executable: "internal".into(), args: Vec::new() };
+        assert!(check(p, Some(&internal)).is_ok(), "macro internal: {:?}", check(p, Some(&internal)));
+        let stream = preprocess::Config { executable: "internal-stream".into(), args: Vec::new() };
+        assert!(check(p, Some(&stream)).is_ok(), "macro internal-stream: {:?}", check(p, Some(&stream)));
+    }
+    if std::process::Command::new(&cc.executable).arg("--version").output().is_ok() {
+        assert!(check(p, Some(&cc)).is_ok(), "macro cc: {:?}", check(p, Some(&cc)));
+    }
+    assert!(check(p, None).unwrap_err().contains("unsupported GNU attribute 'EMPTY'"));
+
+    std::fs::write(&path, "int bad(void) __attribute__((, unknown_extension,));\n").unwrap();
+    let failure = check(p, None).unwrap_err();
+    assert!(failure.contains("unsupported GNU attribute 'unknown_extension'"), "{failure}");
+    std::fs::write(&path, "int bad(void) __attribute__((, pure;\n").unwrap();
+    assert!(check(p, None).is_err());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn static_assert_checks_block_and_file_scope_conditions() {
     let path = std::env::temp_dir().join(format!("mini-c-static-assert-{}.c", std::process::id()));
     let p = path.to_str().unwrap();
