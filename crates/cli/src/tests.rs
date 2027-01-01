@@ -844,6 +844,44 @@
     }
 
     #[test]
+    fn cli_for_initializer_uses_declaration_grammar_and_rejects_invalid_storage() {
+        let path = std::env::temp_dir().join(format!(
+            "mini-c-for-init-{}.c", std::process::id(),
+        ));
+        let valid = concat!(
+            "typedef int T;\n",
+            "int f(void) {\n",
+            "    int total = 0;\n",
+            "    for (short i = 0; i < 2; ++i) total += i;\n",
+            "    for (double x = 1.0; x > 0.0; x -= 0.5) total += 1;\n",
+            "    for (int i = 0, j = 2; i < j; ++i, --j) total += j;\n",
+            "    for (T *p = 0, *q = 0; p == q; ++p) total += 1;\n",
+            "    return total;\n",
+            "}\n",
+        );
+        std::fs::write(&path, valid).unwrap();
+        let result = check(path.to_str().unwrap(), None);
+        assert!(result.is_ok(), "valid for initializer: {result:?}");
+        for (source, expected) in [
+            ("int f(void){ for (static int i=0; i<2; ++i) {} return 0; }",
+             "static variable 'i' in for-loop initializer"),
+            ("int f(void){ for (extern int i; i<2; ++i) {} return 0; }",
+             "extern variable 'i' in for-loop initializer"),
+            ("int f(void){ for (typedef int T; ; ) {} return 0; }",
+             "for-loop initializer declaration cannot be a typedef"),
+            ("int f(void){ for (struct New *p=0; ; ) {} return 0; }",
+             "for-loop initializer declaration cannot declare a tag"),
+            ("int f(void){ for (int i=0, j=1; i<j; ++i) {} return i; }",
+             "undeclared identifier"),
+        ] {
+            std::fs::write(&path, source).unwrap();
+            let error = check(path.to_str().unwrap(), None).unwrap_err();
+            assert!(error.contains(expected), "{source}: {error}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn cli_rejects_missing_enum_cast_with_type_name_diagnostic() {
         let path = std::env::temp_dir().join(format!(
             "mini-c-enum-cast-invalid-{}.c", std::process::id(),

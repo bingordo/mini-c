@@ -2931,6 +2931,46 @@ fn for_loop_declaration_scopes_and_optional_expressions() {
 
 
 #[test]
+fn for_initializer_uses_full_block_declaration_grammar_and_object_constraints() {
+    check(concat!(
+        "int f(void){ int total=0;",
+        "for (short i=0; i<2; ++i) total+=i;",
+        "for (double x=1; x>0; x-=0.25) total+=1;",
+        "for (float y=0; y<1; y+=0.5f) total+=1;",
+        "for (int i=0, j=1; i<j; ++i) total+=j;",
+        "for (register int r=0, s=2; r<s; ++r) total+=1;",
+        "return total; }",
+    )).unwrap();
+    check(concat!(
+        "struct S { int x; }; typedef int T;",
+        "int f(void){ struct S s={3}; int total=0;",
+        "for (struct S *p=&s, *q=p; p==q; ++p) total+=p->x;",
+        "for (T *a=0, *b=0; a==b; ++a) total+=1;",
+        "return total; }",
+    )).unwrap();
+    check("int f(void){ int i=9; int total=0; for (int i=0, j=i+2; i<j; ++i) total+=1; return total+i; }")
+        .unwrap();
+    reject(
+        "int f(void){ for (int i=0, j=1; i<j; ++i) {} return i+j; }",
+        "undeclared identifier",
+    );
+    for (source, expected) in [
+        ("int f(void){ for (static int i=0; i<2; ++i) {} return 0; }", "static"),
+        ("int f(void){ for (static int i=0, j=1; i<j; ++i) {} return 0; }", "static"),
+        ("int f(void){ for (extern int i; i<2; ++i) {} return 0; }", "extern"),
+        ("int f(void){ for (typedef int T; ; ) {} return 0; }", "typedef"),
+        ("int f(void){ for (int f(void); ; ) {} return 0; }", "objects"),
+        ("int f(void){ for (struct Tag; ; ) {} return 0; }", "declare an object"),
+        ("int f(void){ for (struct New *p=0; ; ) {} return 0; }", "declare a tag"),
+        ("int f(void){ for (struct Def { int x; } *p=0; ; ) {} return 0; }", "declare a tag"),
+        ("int f(void){ for (enum Named { A } *p=0; ; ) {} return 0; }", "declare a tag"),
+        ("int f(void){ for (enum { A } e=0; ; ) {} return 0; }", "objects"),
+    ] {
+        reject(source, expected);
+    }
+}
+
+#[test]
 fn comma_expression_sequence_values_and_lvalue_rules() {
     check("int main(void) { int x=0; int y=0; return (x=2, y=5, x+y); }").unwrap();
     check("void touch(void) { return; } int main(void) { return (touch(), 7); }").unwrap();

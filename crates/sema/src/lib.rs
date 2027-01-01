@@ -278,6 +278,8 @@ pub struct CheckedAsmOperand {
 pub enum CheckedStmt {
     Block(Vec<CheckedStmt>),
     Decl(CheckedDecl),
+    /// Comma-separated declarations in one for-initializer share this scope.
+    DeclGroup(Vec<CheckedStmt>),
     Typedef { name: String, ty: CType, runtime_bounds: RuntimeBounds },
     Tag,
     Expr(Option<CheckedExpr>),
@@ -401,6 +403,7 @@ impl CheckedStmt {
         match self {
             Self::Block(stmts) => stmts.iter().any(|s|s.contains_memory_qualifier(has)),
             Self::Decl(decl) => decl.contains_memory_qualifier(has),
+            Self::DeclGroup(stmts) => stmts.iter().any(|s| s.contains_memory_qualifier(has)),
             Self::Typedef {ty,runtime_bounds,..} => has(ty) || runtime_bounds.iter().any(|(_, e)| e.contains_memory_qualifier(has)),
             Self::Expr(expr) | Self::Return(expr) => expr.as_ref()
                 .is_some_and(|e|e.contains_memory_qualifier(has)),
@@ -2635,6 +2638,199 @@ impl Checker {
         Ok(())
     }
 
+    fn check_auto_local_decl(&mut self, decl: &Decl) -> Result<CheckedStmt, Diagnostic> {
+        // Check before binding: the initializer may refer to an
+        // outer object with this same source name. A private checked
+        // name prevents either backend from capturing that reference
+        // when allocating the new local before initialization.
+        let original = decl.init.as_ref()
+            .ok_or_else(|| type_error(decl.span, "__auto_type requires an initializer"))?;
+        let value = self.check_expr(original, decl.span)?;
+        if matches!(value.kind, CheckedExprKind::BitFieldMember(..)) {
+            return Err(type_error(decl.span, "__auto_type cannot infer from a bit-field"));
+        }
+        let value = value.rvalue();
+        let ty = value.ty.clone();
+        if !ty.is_object() || ty.size_bytes(self.target).is_none() {
+            return Err(type_error(decl.span, "__auto_type requires a complete object value"));
+        }
+        if !matches!(decl.storage, StorageClass::Default | StorageClass::Register) {
+            return Err(type_error(decl.span, "unsupported storage class for __auto_type"));
+        }
+        if decl.storage == StorageClass::Register
+            && !Self::register_object_allowed(&ty)
+        {
+            return Err(type_error(decl.span,
+                "register local currently requires a scalar (integer, floating or pointer) type"));
+        }
+        let backing = if self.lookup(&decl.name).is_some() {
+            let id = self.next_inferred_local_identity;
+            self.next_inferred_local_identity = id.checked_add(1)
+                .ok_or_else(|| type_error(decl.span, "inferred local identity overflow"))?;
+            format!(".Lmini_c_inferred_{id}")
+        } else { decl.name.clone() };
+        self.define_local(&decl.name, ty.clone(), SymbolKind::Object, Linkage::None,
+            decl.storage == StorageClass::Register, decl.name_span.unwrap_or(decl.span))?;
+        if backing != decl.name {
+            self.locals.last_mut().expect("local scope").get_mut(&decl.name)
+                .expect("defined local").local_name = Some(backing.clone());
+        }
+        if ty.is_variably_modified() { self.vm_scopes.enter_declaration(); }
+        Ok(CheckedStmt::Decl(CheckedDecl {
+            symbol_attributes: Default::default(), storage: decl.storage,
+            runtime_bounds: Box::default(), is_inline: false,
+            name: backing, ty, linkage: Linkage::None, asm_label: None,
+            initializer: Some(value), span: decl.span,
+        }))
+    }
+
+    fn check_local_decl(&mut self, decl: &Decl) -> Result<CheckedStmt, Diagnostic> {
+        let (resolved, runtime_bounds) = self.resolve_local_type(&decl.ty, decl.span)?;
+        let ty = self.complete_string_array(
+            self.try_complete_tag_type(resolved)?,
+            decl.init.as_ref(), decl.span)?;
+        if matches!(ty.unqualified(),
+            CType::Function { .. } | CType::VariadicFunction { .. } | CType::UnprototypedFunction { .. })
+        {
+            // C11 6.7.1p7 / 6.2.2p5: block-scope function declarations
+            // declare a function with linkage rather than a local object.
+            if !matches!(decl.storage, StorageClass::Default | StorageClass::Extern) {
+                return Err(type_error(decl.span,
+                    "block-scope function declaration cannot have storage class other than extern"));
+            }
+            if decl.init.is_some() {
+                return Err(type_error(decl.span, "function declaration cannot have an initializer"));
+            }
+            let name_span = decl.name_span.unwrap_or(decl.span);
+            self.declare_global(&decl.name, ty, SymbolKind::Function, false, decl.storage, name_span)?;
+            let global = self.global(&decl.name).expect("registered extern function");
+            let linkage = global.linkage;
+            let composite = global.ty.clone();
+            if let Some(existing) = self.locals.last_mut().expect("local scope").get_mut(&decl.name) {
+                if existing.kind == SymbolKind::Function && existing.linkage != Linkage::None {
+                    existing.ty = composite;
+                    existing.linkage = linkage;
+                    return Ok(CheckedStmt::Tag);
+                }
+            }
+            self.define_local(&decl.name, composite, SymbolKind::Function, linkage, false, name_span)?;
+            return Ok(CheckedStmt::Tag);
+        }
+        if ty.is_variably_modified() {
+            if decl.storage == StorageClass::Extern {
+                return Err(type_error(decl.span, "variably modified object cannot have linkage"));
+            }
+            if ty.is_variable_array() && decl.storage == StorageClass::Static {
+                return Err(type_error(decl.span, "variable length array cannot have static storage duration"));
+            }
+            if ty.is_variable_array() && decl.init.is_some() {
+                return Err(type_error(decl.span, "variable length array cannot have an initializer"));
+            }
+        }
+        if decl.storage != StorageClass::Extern
+            && ty.size_bytes(self.target).is_none()
+            && !ty.is_variable_array()
+        {
+            return Err(type_error(decl.span, "incomplete local object type"));
+        }
+        if !ty.is_object() {
+            return Err(type_error(decl.span, "local variable cannot have void or function type"));
+        }
+        if decl.storage == StorageClass::Static && !ty.is_const_object() {
+            self.note_inline_violation(decl.span, ||
+                format!("inline-only definition cannot define modifiable static object '{}'", decl.name));
+        }
+        // Register is a storage-duration hint, not permission to take
+        // the address of an object. Share scalar eligibility with
+        // parameters; aggregates remain excluded until recursive
+        // addressability can be modeled.
+        if decl.storage == StorageClass::Register
+            && !Self::register_object_allowed(&ty)
+        {
+            return Err(type_error(decl.span,
+                "register local currently requires a scalar (integer, floating or pointer) type"));
+        }
+        if decl.storage == StorageClass::Extern {
+            if decl.init.is_some() {
+                return Err(type_error(decl.span, "block-scope extern cannot have an initializer"));
+            }
+            self.declare_global(&decl.name, ty.clone(), SymbolKind::Object, false, decl.storage,
+                decl.name_span.unwrap_or(decl.span))?;
+        }
+        let (linkage, binding_ty) = if decl.storage == StorageClass::Extern {
+            let global = self.global(&decl.name).expect("registered extern");
+            (global.linkage, global.ty.clone())
+        } else { (Linkage::None, ty.clone()) };
+        if decl.storage == StorageClass::Extern {
+            if let Some(existing) = self.locals.last_mut().expect("local scope").get_mut(&decl.name) {
+                if existing.kind == SymbolKind::Object && existing.linkage != Linkage::None {
+                    existing.ty = binding_ty.clone();
+                    existing.linkage = linkage;
+                    return Ok(CheckedStmt::Decl(CheckedDecl {
+                        symbol_attributes: SymbolAttributes::default(),
+                        storage: decl.storage, runtime_bounds, is_inline: false, name: decl.name.clone(),
+                        ty: binding_ty, linkage, asm_label: None,
+                        initializer: None, span: decl.span,
+                    }));
+                }
+            }
+        }
+        self.define_local(&decl.name, binding_ty.clone(), SymbolKind::Object, linkage,
+            decl.storage == StorageClass::Register,
+            decl.name_span.unwrap_or(decl.span))?;
+        // Static storage duration is independent of C linkage. Assign
+        // a private backing identity before checking the initializer
+        // so a declaration can refer to its own address.
+        let backing = if decl.storage == StorageClass::Static {
+            let id = self.next_block_static_identity;
+            self.next_block_static_identity = id.checked_add(1)
+                .ok_or_else(|| type_error(decl.span, "static object identity overflow"))?;
+            let symbol = format!(".Lmini_c_block_static_{id}");
+            self.locals.last_mut().expect("local scope").get_mut(&decl.name)
+                .expect("registered local").asm_label = Some(symbol.clone());
+            Some(symbol)
+        } else { None };
+        let initializer = decl.init.as_ref()
+            .map(|value| self.check_object_initializer(value, &ty, decl.span,
+                decl.storage == StorageClass::Static))
+            .transpose()?;
+        if ty.is_variably_modified() { self.vm_scopes.enter_declaration(); }
+        Ok(CheckedStmt::Decl(CheckedDecl {
+            symbol_attributes: Default::default(),
+            storage: decl.storage, runtime_bounds, is_inline: false, name: decl.name.clone(), ty: binding_ty,
+            linkage, asm_label: backing,
+            initializer, span: decl.span,
+        }))
+    }
+
+    fn validate_for_init_declaration(stmt: &Stmt, span: Span) -> Result<(), Diagnostic> {
+        let check_decl = |decl: &Decl| -> Result<(), Diagnostic> {
+            match decl.storage {
+                StorageClass::Default | StorageClass::Register => Ok(()),
+                StorageClass::Static => Err(type_error(decl.span,
+                    format!("declaration of static variable '{}' in for-loop initializer", decl.name))),
+                StorageClass::Extern => Err(type_error(decl.span,
+                    format!("declaration of extern variable '{}' in for-loop initializer", decl.name))),
+                _ => Err(type_error(decl.span,
+                    format!("for-loop initializer declaration of '{}' requires automatic or register storage",
+                        decl.name))),
+            }
+        };
+        match stmt {
+            Stmt::Decl(decl) => check_decl(decl),
+            Stmt::DeclGroup(decls) => {
+                for decl in decls { check_decl(decl)?; }
+                Ok(())
+            }
+            Stmt::Typedef(decl) => Err(type_error(decl.span,
+                "for-loop initializer declaration cannot be a typedef")),
+            Stmt::Tag(_) => Err(type_error(span,
+                "for-loop initializer declaration must declare an object")),
+            _ => Err(type_error(span,
+                "for-loop initializer declaration must declare objects with automatic or register storage")),
+        }
+    }
+
     fn check_stmt_inner(&mut self, stmt: &Stmt, span: Span) -> Result<CheckedStmt, Diagnostic> {
         Ok(match stmt {
             Stmt::Block(stmts) => {
@@ -2657,157 +2853,18 @@ impl Checker {
                 self.check_static_assert(assertion)?;
                 CheckedStmt::Tag
             }
-            Stmt::Decl(decl) if decl.ty==Type::AutoType => {
-                // Check before binding: the initializer may refer to an
-                // outer object with this same source name. A private checked
-                // name prevents either backend from capturing that reference
-                // when allocating the new local before initialization.
-                let original=decl.init.as_ref().ok_or_else(||type_error(decl.span,"__auto_type requires an initializer"))?;
-                let value=self.check_expr(original,decl.span)?;
-                if matches!(value.kind,CheckedExprKind::BitFieldMember(..)) {
-                    return Err(type_error(decl.span,"__auto_type cannot infer from a bit-field"));
+            Stmt::Decl(decl) if decl.ty==Type::AutoType => self.check_auto_local_decl(decl)?,
+            Stmt::Decl(decl) => self.check_local_decl(decl)?,
+            Stmt::DeclGroup(declarations) => {
+                let mut checked = Vec::with_capacity(declarations.len());
+                for decl in declarations {
+                    checked.push(if decl.ty == Type::AutoType {
+                        self.check_auto_local_decl(decl)?
+                    } else {
+                        self.check_local_decl(decl)?
+                    });
                 }
-                let value=value.rvalue();
-                let ty=value.ty.clone();
-                if !ty.is_object() || ty.size_bytes(self.target).is_none() {
-                    return Err(type_error(decl.span,"__auto_type requires a complete object value"));
-                }
-                if !matches!(decl.storage,StorageClass::Default|StorageClass::Register) {
-                    return Err(type_error(decl.span,"unsupported storage class for __auto_type"));
-                }
-                if decl.storage == StorageClass::Register
-                    && !Self::register_object_allowed(&ty)
-                {
-                    return Err(type_error(decl.span,
-                        "register local currently requires a scalar (integer, floating or pointer) type"));
-                }
-                let backing=if self.lookup(&decl.name).is_some() {
-                    let id=self.next_inferred_local_identity;
-                    self.next_inferred_local_identity=id.checked_add(1).ok_or_else(||type_error(decl.span,"inferred local identity overflow"))?;
-                    format!(".Lmini_c_inferred_{id}")
-                } else {decl.name.clone()};
-                self.define_local(&decl.name,ty.clone(),SymbolKind::Object,Linkage::None,
-                    decl.storage==StorageClass::Register,decl.name_span.unwrap_or(decl.span))?;
-                if backing!=decl.name {
-                    self.locals.last_mut().expect("local scope").get_mut(&decl.name).expect("defined local").local_name=Some(backing.clone());
-                }
-                if ty.is_variably_modified() { self.vm_scopes.enter_declaration(); }
-                CheckedStmt::Decl(CheckedDecl{symbol_attributes: Default::default(),storage:decl.storage,runtime_bounds:Box::default(),is_inline:false,
-                    name:backing,ty,linkage:Linkage::None,asm_label:None,initializer:Some(value),span:decl.span})
-            }
-            Stmt::Decl(decl) => {
-                let (resolved, runtime_bounds) = self.resolve_local_type(&decl.ty, decl.span)?;
-                let ty = self.complete_string_array(
-                    self.try_complete_tag_type(resolved)?,
-                    decl.init.as_ref(), decl.span)?;
-                if matches!(ty.unqualified(),
-                    CType::Function { .. } | CType::VariadicFunction { .. } | CType::UnprototypedFunction { .. })
-                {
-                    // C11 6.7.1p7 / 6.2.2p5: block-scope function declarations
-                    // declare a function with linkage rather than a local object.
-                    if !matches!(decl.storage, StorageClass::Default | StorageClass::Extern) {
-                        return Err(type_error(decl.span, "block-scope function declaration cannot have storage class other than extern"));
-                    }
-                    if decl.init.is_some() {
-                        return Err(type_error(decl.span, "function declaration cannot have an initializer"));
-                    }
-                    let name_span = decl.name_span.unwrap_or(decl.span);
-                    self.declare_global(&decl.name, ty, SymbolKind::Function, false, decl.storage, name_span)?;
-                    let global = self.global(&decl.name).expect("registered extern function");
-                    let linkage = global.linkage;
-                    let composite = global.ty.clone();
-                    if let Some(existing) = self.locals.last_mut().expect("local scope").get_mut(&decl.name) {
-                        if existing.kind == SymbolKind::Function && existing.linkage != Linkage::None {
-                            existing.ty = composite;
-                            existing.linkage = linkage;
-                            return Ok(CheckedStmt::Tag);
-                        }
-                    }
-                    self.define_local(&decl.name, composite, SymbolKind::Function, linkage, false, name_span)?;
-                    return Ok(CheckedStmt::Tag);
-                }
-                if ty.is_variably_modified() {
-                    if decl.storage == StorageClass::Extern {
-                        return Err(type_error(decl.span, "variably modified object cannot have linkage"));
-                    }
-                    if ty.is_variable_array() && decl.storage == StorageClass::Static {
-                        return Err(type_error(decl.span, "variable length array cannot have static storage duration"));
-                    }
-                    if ty.is_variable_array() && decl.init.is_some() {
-                        return Err(type_error(decl.span, "variable length array cannot have an initializer"));
-                    }
-                }
-                if decl.storage != StorageClass::Extern && ty.size_bytes(self.target).is_none() && !ty.is_variable_array() {
-                    return Err(type_error(decl.span, "incomplete local object type"));
-                }
-                if !ty.is_object() {
-                    return Err(type_error(decl.span, "local variable cannot have void or function type"));
-                }
-                if decl.storage == StorageClass::Static && !ty.is_const_object() {
-                    self.note_inline_violation(decl.span, ||
-                        format!("inline-only definition cannot define modifiable static object '{}'", decl.name));
-                }
-                // Register is a storage-duration hint, not permission to take
-                // the address of an object. Share scalar eligibility with
-                // parameters; aggregates remain excluded until recursive
-                // addressability can be modeled.
-                if decl.storage == StorageClass::Register
-                    && !Self::register_object_allowed(&ty)
-                {
-                    return Err(type_error(decl.span,
-                        "register local currently requires a scalar (integer, floating or pointer) type"));
-                }
-                if decl.storage == StorageClass::Extern {
-                    if decl.init.is_some() {
-                        return Err(type_error(decl.span, "block-scope extern cannot have an initializer"));
-                    }
-                    self.declare_global(&decl.name, ty.clone(), SymbolKind::Object, false, decl.storage,
-                        decl.name_span.unwrap_or(decl.span))?;
-                }
-                let (linkage, binding_ty) = if decl.storage == StorageClass::Extern {
-                    let global = self.global(&decl.name).expect("registered extern");
-                    (global.linkage, global.ty.clone())
-                } else { (Linkage::None, ty.clone()) };
-                if decl.storage == StorageClass::Extern {
-                    if let Some(existing) = self.locals.last_mut().expect("local scope").get_mut(&decl.name) {
-                        if existing.kind == SymbolKind::Object && existing.linkage != Linkage::None {
-                            existing.ty = binding_ty.clone();
-                            existing.linkage = linkage;
-                            return Ok(CheckedStmt::Decl(CheckedDecl {
-                                symbol_attributes: SymbolAttributes::default(),
-                                storage: decl.storage, runtime_bounds, is_inline: false, name: decl.name.clone(),
-                                ty: binding_ty, linkage, asm_label: None,
-                                initializer: None, span: decl.span,
-                            }));
-                        }
-                    }
-                }
-                self.define_local(&decl.name, binding_ty.clone(), SymbolKind::Object, linkage,
-                    decl.storage == StorageClass::Register,
-                    decl.name_span.unwrap_or(decl.span))?;
-                // Static storage duration is independent of C linkage. Assign
-                // a private backing identity before checking the initializer
-                // so a declaration can refer to its own address.
-                let backing = if decl.storage == StorageClass::Static {
-                    let id = self.next_block_static_identity;
-                    self.next_block_static_identity = id.checked_add(1)
-                        .ok_or_else(|| type_error(decl.span, "static object identity overflow"))?;
-                    let symbol = format!(".Lmini_c_block_static_{id}");
-                    self.locals.last_mut().expect("local scope").get_mut(&decl.name)
-                        .expect("registered local").asm_label = Some(symbol.clone());
-                    Some(symbol)
-                } else { None };
-                let initializer = decl.init.as_ref()
-                    .map(|value| self.check_object_initializer(value, &ty, decl.span,
-                        decl.storage == StorageClass::Static))
-                    .transpose()?;
-                if ty.is_variably_modified() { self.vm_scopes.enter_declaration(); }
-                CheckedStmt::Decl(CheckedDecl {
-                    symbol_attributes: SymbolAttributes::default(),
-                    storage: decl.storage, runtime_bounds, is_inline: false, name: decl.name.clone(), ty: binding_ty,
-                    linkage, asm_label: backing,
-                    initializer, span: decl.span,
-                })
+                CheckedStmt::DeclGroup(checked)
             }
             Stmt::Typedef(decl) => {
                 let (ty, runtime_bounds) = self.resolve_local_type(&decl.ty, decl.span)?;
@@ -3202,9 +3259,34 @@ impl Checker {
                 self.push_warning_scope();
                 self.tags.borrow_mut().push(HashMap::new());
                 let checked = (|| -> Result<CheckedStmt, Diagnostic> {
-                    let init = init.as_deref()
-                        .map(|stmt| self.check_stmt(stmt, span).map(Box::new))
-                        .transpose()?;
+                    let init = match init.as_deref() {
+                        None => None,
+                        Some(stmt @ (Stmt::Decl(_) | Stmt::DeclGroup(_))) => {
+                            Self::validate_for_init_declaration(stmt, span)?;
+                            let checked = self.check_stmt(stmt, span)?;
+                            let init_span = match stmt {
+                                Stmt::Decl(decl) => decl.span,
+                                Stmt::DeclGroup(decls) => decls.first().map_or(span, |decl| decl.span),
+                                _ => span,
+                            };
+                            if self.tags.borrow().last().is_some_and(|scope| !scope.is_empty()) {
+                                return Err(type_error(init_span,
+                                    "for-loop initializer declaration cannot declare a tag"));
+                            }
+                            if self.locals.last().is_some_and(|scope|
+                                scope.values().any(|symbol| symbol.kind != SymbolKind::Object))
+                            {
+                                return Err(type_error(init_span,
+                                    "for-loop initializer declaration must declare objects with automatic or register storage"));
+                            }
+                            Some(Box::new(checked))
+                        }
+                        Some(stmt @ Stmt::Expr(_)) => Some(Box::new(self.check_stmt(stmt, span)?)),
+                        Some(other) => {
+                            Self::validate_for_init_declaration(other, span)?;
+                            None
+                        }
+                    };
                     let cond = cond.as_ref()
                         .map(|expr| self.check_condition(expr, span))
                         .transpose()?;
@@ -4405,6 +4487,8 @@ impl Checker {
         match stmt {
             Stmt::Block(stmts) => stmts.iter().all(Self::statement_expression_structured),
             Stmt::Decl(decl) => matches!(decl.storage, StorageClass::Default | StorageClass::Register),
+            Stmt::DeclGroup(decls) => decls.iter().all(|decl|
+                matches!(decl.storage, StorageClass::Default | StorageClass::Register)),
             Stmt::Typedef(_) | Stmt::Tag(_) | Stmt::StaticAssert(_) | Stmt::Expr(_) => true,
             Stmt::If { then, otherwise, .. } => Self::statement_expression_structured(then)
                 && otherwise.as_ref().is_none_or(|s| Self::statement_expression_structured(s)),

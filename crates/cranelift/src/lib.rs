@@ -3321,6 +3321,35 @@ impl Lower<'_> {
         Ok(live)
     }
 
+    fn lower_local_decl(&mut self, b: &mut FunctionBuilder<'_>, decl: &CheckedDecl) -> Result<()> {
+        let CheckedDecl { name, ty, storage, initializer, runtime_bounds, linkage, .. } = decl;
+        if !matches!(*storage, StorageClass::Default | StorageClass::Register | StorageClass::Static | StorageClass::Extern) {
+            return Err(format!("M2.5 does not emit storage-class local '{name}'"));
+        }
+        if ty.is_variable_array() {
+            return Err("automatic VLA storage requires dynamic stack allocation".into());
+        }
+        for (id, bound) in runtime_bounds {
+            let value = self.expression(b, bound)?;
+            self.bind(b, &mini_c_sema::vla_bound_name(*id), &bound.ty, Some(value))?;
+        }
+        // Static storage was initialized in the object file, not
+        // at the declaration's runtime control-flow position.
+        if *storage == StorageClass::Static { return Ok(()); }
+        if *storage == StorageClass::Extern {
+            self.bind_external(name, ty, *linkage, storage.is_thread_local())?;
+            return Ok(());
+        }
+        if let Some(initializer) = initializer {
+            self.bind_storage(b, name, ty)?;
+            let address = self.object_address(b, name)?;
+            self.initialize_object(b, address, ty, initializer)?;
+        } else {
+            self.bind(b, name, ty, None)?;
+        }
+        Ok(())
+    }
+
     /// Returns whether control can fall through to the next statement.
     fn statement(&mut self, b: &mut FunctionBuilder<'_>, stmt: &CheckedStmt) -> Result<bool> {
         match stmt {
@@ -3349,30 +3378,15 @@ impl Lower<'_> {
                 b.switch_to_block(target);
                 self.statement(b, body)
             },
-            CheckedStmt::Decl(CheckedDecl { name, ty, storage, initializer, runtime_bounds, linkage, .. }) => {
-                if !matches!(*storage, StorageClass::Default | StorageClass::Register | StorageClass::Static | StorageClass::Extern) {
-                    return Err(format!("M2.5 does not emit storage-class local '{name}'"));
-                }
-                if ty.is_variable_array() {
-                    return Err("automatic VLA storage requires dynamic stack allocation".into());
-                }
-                for (id, bound) in runtime_bounds {
-                    let value = self.expression(b, bound)?;
-                    self.bind(b, &mini_c_sema::vla_bound_name(*id), &bound.ty, Some(value))?;
-                }
-                // Static storage was initialized in the object file, not
-                // at the declaration's runtime control-flow position.
-                if *storage == StorageClass::Static { return Ok(true); }
-                if *storage == StorageClass::Extern {
-                    self.bind_external(name, ty, *linkage, storage.is_thread_local())?;
-                    return Ok(true);
-                }
-                if let Some(initializer) = initializer {
-                    self.bind_storage(b, name, ty)?;
-                    let address = self.object_address(b, name)?;
-                    self.initialize_object(b, address, ty, initializer)?;
-                } else {
-                    self.bind(b, name, ty, None)?;
+            CheckedStmt::Decl(decl) => {
+                self.lower_local_decl(b, decl)?;
+                Ok(true)
+            }
+            CheckedStmt::DeclGroup(stmts) => {
+                for stmt in stmts {
+                    if !self.statement(b, stmt)? {
+                        return Ok(false);
+                    }
                 }
                 Ok(true)
             }

@@ -1884,9 +1884,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Statement-position and for-initializer tag declarations keep the
-    /// single-declarator rule that parse_decl enforces for every other
-    /// specifier; only block items flatten a whole comma-separated group.
+    /// Statement-position tag declarations keep the single-declarator rule
+    /// that parse_decl enforces for every other specifier; only block items
+    /// and for-initializers carry a whole comma-separated group.
     fn parse_single_tag_or_decl(&mut self) -> Result<Stmt, Diagnostic> {
         let mut statements = self.parse_tag_or_decl()?;
         if statements.len() != 1 {
@@ -2225,25 +2225,40 @@ impl<'a> Parser<'a> {
                 None
             } else {
                 let token = self.peek()?.expect("for initializer token");
-                let stmt = match token.text.as_ref() {
-                    "typedef" => {
-                        self.take()?;
-                        Stmt::Typedef(self.parse_decl(true)?)
+                let stmt = if token.text.as_ref() == "typedef" {
+                    self.take()?;
+                    let mut declarations = self.parse_decl_group(true)?;
+                    if declarations.len() != 1 {
+                        let span = declarations[1].name_span.unwrap_or(declarations[1].span);
+                        return Err(Diagnostic::coded(
+                            span,
+                            DiagnosticCode::SyntaxInvalidDeclaration,
+                            "for-loop initializer declaration cannot be a typedef",
+                        ));
                     }
-                    "struct" | "union" | "enum" => self.parse_single_tag_or_decl()?,
-                    "static" | "extern" | "register" | "__auto_type" | "typeof" | "__typeof" | "__typeof__" | "int" | "_Bool" | "char" | "long"
-                        | "void" | "unsigned" | "signed" | "const" | "volatile" | "restrict" | "__restrict" | "__restrict__"
-                        if token.text.as_ref() != "typeof"
-                            || self.is_keyword("typeof")
-                            || self.extension_scope =>
-                        Stmt::Decl(self.parse_decl(false)?),
-                    _ if token.kind == TokenKind::TypedefName =>
-                        Stmt::Decl(self.parse_decl(false)?),
-                    _ => {
-                        let expr = self.parse_expr()?;
-                        self.expect(";")?;
-                        Stmt::Expr(Some(expr))
+                    Stmt::Typedef(declarations.pop().expect("nonempty typedef declaration"))
+                } else if matches!(token.text.as_ref(), "struct" | "union" | "enum") {
+                    let mut declarations = Vec::new();
+                    let mut tag_only = None;
+                    for statement in self.parse_tag_or_decl()? {
+                        match statement {
+                            Stmt::Decl(decl) => declarations.push(decl),
+                            other => tag_only = Some(other),
+                        }
                     }
+                    if let Some(tag) = tag_only {
+                        tag
+                    } else {
+                        Self::for_declaration_statement(declarations)
+                    }
+                } else if self.is_declaration_start(&token)
+                    && token.text.as_ref() != "_Static_assert"
+                {
+                    Self::for_declaration_statement(self.parse_decl_group(false)?)
+                } else {
+                    let expr = self.parse_expr()?;
+                    self.expect(";")?;
+                    Stmt::Expr(Some(expr))
                 };
                 Some(Box::new(stmt))
             };
@@ -2265,6 +2280,14 @@ impl<'a> Parser<'a> {
         self.scopes.leave();
         parsed
     
+    }
+
+    fn for_declaration_statement(mut declarations: Vec<Decl>) -> Stmt {
+        if declarations.len() == 1 {
+            Stmt::Decl(declarations.pop().expect("nonempty for declaration"))
+        } else {
+            Stmt::DeclGroup(declarations)
+        }
     }
 
     #[inline(never)]
@@ -3796,27 +3819,36 @@ mod tests {
         assert!(matches!(stmts[0], Stmt::Tag(_)));
     }
 
-    /// Statement positions and for-initializers keep the single-declarator
-    /// rule that parse_decl enforces for every other specifier.
+    /// Statement positions keep the single-declarator rule; block items and
+    /// for-initializers carry a declaration group.
     #[test]
     fn tag_declaration_groups_stay_single_outside_block_items() {
-        for source in [
-            "struct S { int a; }; int f(void) { if (1) struct S *x, *y; return 0; }",
-            "struct S { int a; }; int f(void) { for (struct S *x, *y;;) break; return 0; }",
-        ] {
-            let mut p = Parser::new(source);
-            loop {
-                match p.next_item() {
-                    Ok(Some(_)) => {}
-                    Ok(None) => panic!("accepted {source:?}"),
-                    Err(error) => {
-                        assert!(error.message.contains("multiple declarators"),
-                            "unexpected error for {source:?}: {error:?}");
-                        break;
-                    }
+        let source = "struct S { int a; }; int f(void) { if (1) struct S *x, *y; return 0; }";
+        let mut p = Parser::new(source);
+        loop {
+            match p.next_item() {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("accepted {source:?}"),
+                Err(error) => {
+                    assert!(error.message.contains("multiple declarators"),
+                        "unexpected error for {source:?}: {error:?}");
+                    break;
                 }
             }
         }
+        let mut p = Parser::new(
+            "struct S { int a; }; int f(void) { for (struct S *x, *y;;) break; return 0; }"
+        );
+        let mut saw_function = false;
+        while let Some(item) = p.next_item().unwrap() {
+            let ExternalItem::Function(function) = item else { continue; };
+            let Stmt::Block(stmts) = function.body else { panic!("body"); };
+            let Stmt::For { init: Some(init), .. } = &stmts[0] else { panic!("for"); };
+            let Stmt::DeclGroup(decls) = init.as_ref() else { panic!("declaration group"); };
+            assert_eq!(decls.iter().map(|decl| decl.name.as_str()).collect::<Vec<_>>(), ["x", "y"]);
+            saw_function = true;
+        }
+        assert!(saw_function);
     }
 
     #[test]
@@ -4404,7 +4436,7 @@ mod tests {
             "int f(void){ int a=1,b=; return a; }",
             "int f(void){ typedef int A,B=1; return 0; }",
             "int f(void){ int a=1,,b=2; return a; }",
-            "int f(void){ for(int i=0,j=1;i<2;i++) return j; return 0; }",
+            "int f(void){ for(int i=0,;i<2;i++) return 0; return 0; }",
         ] {
             assert!(Parser::new(source).next_item().is_err(), "{source}");
         }
