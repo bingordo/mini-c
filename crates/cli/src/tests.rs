@@ -168,6 +168,45 @@
     }
 
     #[test]
+    fn cli_compare_exchange_weak_flag_accepts_scalars_and_rejects_non_scalar() {
+        let path = std::env::temp_dir().join(format!(
+            "mini-c-atomic-weak-{}.c", std::process::id(),
+        ));
+        std::fs::write(&path, concat!(
+            "int runtime_int(int *p, int *e, int w) { return __atomic_compare_exchange_n(p, e, 1, w, 5, 5); }\n",
+            "int constant_two(int *p, int *e) { return __atomic_compare_exchange_n(p, e, 1, 2, 5, 5); }\n",
+            "int constant_zero(int *p, int *e) { return __atomic_compare_exchange_n(p, e, 1, 0, 5, 5); }\n",
+            "int constant_negative(int *p, int *e) { return __atomic_compare_exchange_n(p, e, 1, -3, 5, 5); }\n",
+            "int runtime_bool(int *p, int *e, _Bool w) { return __atomic_compare_exchange_n(p, e, 1, w, 5, 5); }\n",
+            "int runtime_float(int *p, int *e, double w) { return __atomic_compare_exchange_n(p, e, 1, w, 5, 5); }\n",
+            "int constant_float(int *p, int *e) { return __atomic_compare_exchange_n(p, e, 1, 1.5, 5, 5); }\n",
+            "int runtime_ptr(int *p, int *e, void *w) { return __atomic_compare_exchange_n(p, e, 1, w, 5, 5); }\n",
+            "int by_address(int *p, int *e, int *d, int w) { return __atomic_compare_exchange(p, e, d, w, 5, 5); }\n",
+        )).unwrap();
+        check(path.to_str().unwrap(), None).unwrap_or_else(|error|
+            panic!("scalar weak flags rejected: {error}"));
+        for (source, expected) in [
+            (
+                "typedef struct { int x; } S;\nint f(int *p, int *e, S w) { return __atomic_compare_exchange_n(p, e, 1, w, 5, 5); }\n",
+                "weak compare-exchange flag requires a scalar expression",
+            ),
+            (
+                "int f(int *p, int *e, int w) { return __atomic_compare_exchange_n(p, e, 1, w, 5, 3); }\n",
+                "invalid C11 success/failure memory-order",
+            ),
+            (
+                "int f(int *p, int *e) { return __atomic_compare_exchange_n(p, e, 1, 1/0, 5, 5); }\n",
+                "invalid atomic weak compare-exchange flag",
+            ),
+        ] {
+            std::fs::write(&path, source).unwrap();
+            let error = check(path.to_str().unwrap(), None).unwrap_err();
+            assert!(error.contains(expected), "{source}: {error}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn preprocessor_flags_parse_without_shell_splitting() {
         let options = parse_options([
             "check", "-I", "include dir", "-DNAME=one two;$(touch never)",

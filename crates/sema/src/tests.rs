@@ -5038,8 +5038,7 @@ fn generated_atomic_cas_order_matrix_both_modes_and_negative_types() {
         ("void f(const int *p) { __atomic_store_n(p,7,5); }","requires a writable"),
         ("void f(int *p,const int *e) { __atomic_compare_exchange_n(p,e,7,1,5,2); }","matching writable"),
         ("void f(int *p,short *e) { __atomic_compare_exchange_n(p,e,7,1,5,2); }","matching writable"),
-        ("void f(int *p,int *e) { __atomic_compare_exchange_n(p,e,7,2,5,2); }","weak flag must be"),
-        ("void f(int *p,int *e) { int weak=1; __atomic_compare_exchange_n(p,e,7,weak,5,2); }","integer constant expression"),
+        ("typedef struct { int x; } S; void f(int *p,int *e,S weak) { __atomic_compare_exchange_n(p,e,7,weak,5,2); }","weak compare-exchange flag requires a scalar expression"),
         ("void f(int *p) { __atomic_compare_exchange_n(p); }","expects exactly 6 arguments"),
         ("void f(void) { __atomic_thread_fence(); }","expects exactly one argument"),
         ("void f(int *p) { __atomic_load(p); }","expects exactly 3 arguments"),
@@ -6099,6 +6098,85 @@ fn c11_lock_free_query_checks_atomic_layout_and_preserves_operand() {
     reject("int f(int *p){return __atomic_c11_is_lock_free(p);}","pointer to atomic object");
     reject("int f(void *p){return __atomic_c11_is_lock_free(p);}","pointer to atomic object");
     reject("int f(void){return __atomic_c11_is_lock_free();}","exactly one argument");
+}
+
+#[test]
+fn compare_exchange_weak_flag_uses_c_boolean_conversion_and_evaluates_runtime() {
+    fn operation(expr: &CheckedExpr) -> (&CheckedAtomicBuiltin, Vec<&CheckedExpr>) {
+        let mut current = expr;
+        let mut evaluations = Vec::new();
+        while let CheckedExprKind::Comma(first, second) = &current.kind {
+            evaluations.push(first.as_ref());
+            current = second.as_ref();
+        }
+        let CheckedExprKind::BuiltinAtomic(op) = &current.kind else {
+            panic!("expected checked atomic operation, got {:?}", current.kind);
+        };
+        (op, evaluations)
+    }
+    for (weak, expected) in [
+        ("0", false), ("2", true), ("-3", true), ("0.0", false), ("1.5", true),
+    ] {
+        let source = format!(
+            "void f(int *p, int *e) {{ __atomic_compare_exchange_n(p, e, 1, {weak}, 5, 5); }}"
+        );
+        let items = check(&source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+        let CheckedItem::Function(function) = &items[0] else { panic!("function") };
+        let CheckedStmt::Block(statements) = &function.body else { panic!("block") };
+        let CheckedStmt::Expr(Some(expr)) = &statements[0] else { panic!("atomic expression") };
+        let (op, evaluations) = operation(expr);
+        assert_eq!(op.weak, expected, "{weak}");
+        assert!(evaluations.is_empty(), "constant weak flag must not evaluate at runtime: {weak}");
+    }
+    for (signature, expression) in [
+        ("int w", "w"),
+        ("int w", "w++"),
+        ("_Bool w", "w"),
+        ("double w", "w"),
+        ("void *w", "w"),
+    ] {
+        let source = format!(
+            "void f(int *p, int *e, {signature}) {{ __atomic_compare_exchange_n(p, e, 1, {expression}, 5, 5); }}"
+        );
+        let items = check(&source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+        let CheckedItem::Function(function) = &items[0] else { panic!("function") };
+        let CheckedStmt::Block(statements) = &function.body else { panic!("block") };
+        let CheckedStmt::Expr(Some(expr)) = &statements[0] else { panic!("atomic expression") };
+        let (op, evaluations) = operation(expr);
+        assert!(!op.weak, "runtime weak flag must use a legal strong comparison");
+        assert_eq!(op.success_order, 5);
+        assert_eq!(op.failure_order, Some(5));
+        assert_eq!(evaluations.len(), 1, "{source}: {evaluations:?}");
+        if expression.ends_with("++") {
+            let CheckedExprKind::Convert(inner) = &evaluations[0].kind else {
+                panic!("expected boolean conversion around weak update: {:?}", evaluations[0].kind);
+            };
+            assert!(matches!(inner.kind, CheckedExprKind::Update { .. }));
+        }
+    }
+    let source = "void f(int *p, int *e, int *desired, int w) { \
+        __atomic_compare_exchange(p, e, desired, w, 5, 5); }";
+    let items = check(source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+    let CheckedItem::Function(function) = &items[0] else { panic!("function") };
+    let CheckedStmt::Block(statements) = &function.body else { panic!("block") };
+    let CheckedStmt::Expr(Some(expr)) = &statements[0] else { panic!("atomic expression") };
+    let (op, evaluations) = operation(expr);
+    assert!(!op.weak);
+    assert_eq!(evaluations.len(), 1);
+
+    reject(
+        "typedef struct { int x; } S; void f(int *p, int *e, S w) { \
+         __atomic_compare_exchange_n(p, e, 1, w, 5, 5); }",
+        "weak compare-exchange flag requires a scalar expression",
+    );
+    reject(
+        "void f(int *p, int *e, int w) { __atomic_compare_exchange_n(p, e, 1, w, 5, 3); }",
+        "invalid C11 success/failure memory-order",
+    );
+    reject(
+        "void f(int *p, int *e) { __atomic_compare_exchange_n(p, e, 1, 1/0, 5, 5); }",
+        "invalid atomic weak compare-exchange flag",
+    );
 }
 
 #[test]
