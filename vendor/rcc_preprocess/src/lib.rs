@@ -572,6 +572,7 @@ impl<'a> Preprocessor<'a> {
         self.include_stack.push(root);
         self.self_include_revision_stack.push(Some(0));
         self.local_macro_revision_stack.push(0);
+        self.line_overrides.enter_file(root);
 
         let scanned = Cell::new(0usize);
         let last_span = Cell::new(None);
@@ -800,7 +801,7 @@ impl<'a> Preprocessor<'a> {
         self.self_include_revision_stack.pop();
         self.local_macro_revision_stack.pop();
         self.include_stack.pop();
-
+        self.line_overrides.leave_file();
     }
 
     fn account_stream_bytes(&mut self, file: FileId, observed: usize, accounted: &mut usize) -> bool {

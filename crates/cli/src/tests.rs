@@ -547,6 +547,79 @@
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(feature = "internal-cpp")]
+    #[test]
+    fn line_state_does_not_leak_between_unguarded_header_inclusions() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-line-state-leak-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("repeat_check.h"), concat!(
+            "#ifdef MAP_LINES\n",
+            "#line 1000\n",
+            "#endif\n",
+            "#if defined(MAP_LINES)\n",
+            "#if __LINE__ != 1002\n",
+            "#error wrong mapped line\n",
+            "#endif\n",
+            "#else\n",
+            "#if __LINE__ != 9\n",
+            "#error leaked line state\n",
+            "#endif\n",
+            "#endif\n",
+        )).unwrap();
+        let repeat = dir.join("repeat.c");
+        std::fs::write(&repeat,
+            "#define MAP_LINES\n#include \"repeat_check.h\"\n\
+             #undef MAP_LINES\n#include \"repeat_check.h\"\nint ok;\n"
+        ).unwrap();
+        let diag_header = dir.join("diag.h");
+        std::fs::write(&diag_header, concat!(
+            "#ifdef MAP_LINES\n",
+            "#line 100 \"generated.h\"\n",
+            "#endif\n",
+            "#line 200\n",
+            "#if defined(MAP_LINES)\n",
+            "extern int ok_first;\n",
+            "#else\n",
+            "#error leaked_file\n",
+            "#endif\n",
+        )).unwrap();
+        let diag = dir.join("diag.c");
+        std::fs::write(&diag,
+            "#define MAP_LINES\n#include \"diag.h\"\n\
+             #undef MAP_LINES\n#include \"diag.h\"\n"
+        ).unwrap();
+
+        let args = vec![
+            OsString::from("-E"), OsString::from("-nostdinc"),
+            OsString::from(format!("-I{}", dir.display())),
+        ];
+        let internal = preprocess::Config { executable: "internal".into(), args: args.clone() };
+        let streamed = preprocess::Config {
+            executable: "internal-stream".into(), args: args.clone(),
+        };
+        let cc = preprocess::Config { executable: "cc".into(), args };
+        let host_cc = std::process::Command::new(&cc.executable)
+            .arg("--version").output().is_ok();
+        for (label, config) in [("internal", &internal), ("internal-stream", &streamed)] {
+            let result = check(repeat.to_str().unwrap(), Some(config));
+            assert!(result.is_ok(), "{label} line state: {result:?}");
+            let error = check(diag.to_str().unwrap(), Some(config)).unwrap_err();
+            assert!(error.contains("diag.h:203"), "{label}: {error}");
+            assert!(!error.contains("generated.h"), "{label}: {error}");
+        }
+        if host_cc {
+            assert!(check(repeat.to_str().unwrap(), Some(&cc)).is_ok());
+            let error = check(diag.to_str().unwrap(), Some(&cc)).unwrap_err();
+            assert!(error.contains("diag.h:203"), "host cc: {error}");
+            assert!(!error.contains("generated.h"), "host cc: {error}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn cli_checks_types_and_maps_semantic_locations() {
         let unique = format!("mini-c-sema-check-{}.c", std::process::id());
