@@ -788,6 +788,7 @@ impl<'a> Parser<'a> {
                 let open = self.take()?.expect("peeked sizeof parenthesis");
                 if self.peek()?.is_some_and(|t| t.text.as_ref() == "{") {
                     let operand = self.parse_gnu_statement_expression(open.span)?;
+                    let operand = self.parse_postfix_suffixes(operand)?;
                     let hi = operand.location().map_or(open.span.hi, |span| span.hi);
                     return Ok(self.located(Expr::SizeofExpr(Box::new(operand)),
                         Span { lo: keyword.span.lo, hi }));
@@ -810,18 +811,25 @@ impl<'a> Parser<'a> {
                         // itself remains unevaluated during sizeof.
                         let initializer = self.parse_initializer()?;
                         let hi = initializer.location().map_or(close.span.hi, |s| s.hi);
-                        return Ok(self.located(Expr::SizeofExpr(Box::new(
-                            self.located(Expr::CompoundLiteral(ty, Box::new(initializer)),
-                                Span { lo: close.span.lo, hi }),
-                        )), Span { lo: keyword.span.lo, hi }));
+                        let compound = self.located(
+                            Expr::CompoundLiteral(ty, Box::new(initializer)),
+                            Span { lo: open.span.lo, hi });
+                        let operand = self.parse_postfix_suffixes(compound)?;
+                        let hi = operand.location().map_or(hi, |s| s.hi);
+                        return Ok(self.located(Expr::SizeofExpr(Box::new(operand)),
+                            Span { lo: keyword.span.lo, hi }));
                     }
                     return Ok(self.located(Expr::SizeofType(ty),
                         Span { lo: keyword.span.lo, hi: close.span.hi }));
                 }
                 let operand = self.parse_expr()?;
                 let close = self.expect(")")?;
+                let grouped = self.located(operand,
+                    Span { lo: open.span.lo, hi: close.span.hi });
+                let operand = self.parse_postfix_suffixes(grouped)?;
+                let hi = operand.location().map_or(close.span.hi, |span| span.hi);
                 return Ok(self.located(Expr::SizeofExpr(Box::new(operand)),
-                    Span { lo: keyword.span.lo, hi: close.span.hi }));
+                    Span { lo: keyword.span.lo, hi }));
             }
             // sizeof unary-expression also accepts *p, ++x, string literals,
             // nested sizeof and other non-parenthesized unary expressions.
@@ -841,7 +849,7 @@ impl<'a> Parser<'a> {
                 return Err(Diagnostic::coded(token.span, DiagnosticCode::SyntaxExpectedExpression, "expected expression"));
             }
         }
-        let mut expr = match self.take()? {
+        let expr = match self.take()? {
             Some(t) if t.kind == TokenKind::String => {
                 // C translation phase 6 concatenates adjacent string tokens
                 // into one array with exactly one final implicit NUL. Decode
@@ -909,6 +917,12 @@ impl<'a> Parser<'a> {
             None => return Err(Diagnostic::coded(
                 self.eof_span(), DiagnosticCode::SyntaxExpectedExpression, "expected expression")),
         };
+        self.parse_postfix_suffixes(expr)
+    }
+
+    /// Apply calls, subscripts, member selection and updates to a primary
+    /// expression, including grouped and compound-literal sizeof operands.
+    fn parse_postfix_suffixes(&mut self, mut expr: Expr) -> Result<Expr, Diagnostic> {
         loop {
             match self.peek()?.map(|t| t.text).as_deref() {
                 Some("(") => {
@@ -4215,6 +4229,81 @@ mod tests {
         assert!(matches!(size.init.as_ref(), Some(Expr::SizeofExpr(inner))
             if matches!(inner.as_ref(), Expr::CompoundLiteral(..))));
         assert!(parser.next_item().unwrap().is_none());
+    }
+
+    #[test]
+    fn c99_sizeof_grouped_and_compound_literal_operands_include_postfix() {
+        fn returned(parser: &mut Parser<'_>) -> Expr {
+            let Some(ExternalItem::Function(function)) = parser.next_item().unwrap()
+            else { panic!("function expected"); };
+            let Stmt::Block(statements) = function.body else { panic!("function body"); };
+            let Stmt::Return(Some(expression)) = statements.last().expect("return statement")
+            else { panic!("return expression expected"); };
+            expression.without_location().clone()
+        }
+        fn sizeof_operand(expr: &Expr) -> &Expr {
+            let Expr::SizeofExpr(operand) = expr.without_location() else {
+                panic!("expected sizeof expression, got {expr:?}");
+            };
+            operand.without_location()
+        }
+        let mut parser = Parser::new(concat!(
+            "typedef int T;",
+            "struct S { long a; char c; };",
+            "int grouped(void) { int a[4]; return sizeof (a)[0]; }",
+            "int member(void) { return sizeof (struct S){0}.c; }",
+            "int compound_index(void) { return sizeof (int[2]){3,4}[1]; }",
+            "int chained(void) { int a[2][3]; return sizeof (a)[1][2]; }",
+            "int ungrouped(void) { int a[4]; return sizeof a[0]; }",
+            "int typedef_size(void) { return sizeof (T); }",
+        ));
+        assert!(matches!(parser.next_item().unwrap(), Some(ExternalItem::Typedef(_))));
+        assert!(matches!(parser.next_item().unwrap(), Some(ExternalItem::Tag(_))));
+
+        let grouped = returned(&mut parser);
+        assert!(matches!(sizeof_operand(&grouped), Expr::Index(base, index)
+            if matches!(base.without_location(), Expr::Name(name) if name == "a")
+            && matches!(index.without_location(), Expr::Int(0))));
+        let member = returned(&mut parser);
+        assert!(matches!(sizeof_operand(&member), Expr::Member(base, field, false)
+            if field == "c"
+            && matches!(base.without_location(), Expr::CompoundLiteral(..))));
+        let compound_index = returned(&mut parser);
+        assert!(matches!(sizeof_operand(&compound_index), Expr::Index(base, index)
+            if matches!(base.without_location(), Expr::CompoundLiteral(..))
+            && matches!(index.without_location(), Expr::Int(1))));
+        let chained = returned(&mut parser);
+        assert!(matches!(sizeof_operand(&chained), Expr::Index(inner, outer)
+            if matches!(inner.without_location(), Expr::Index(base, first)
+                if matches!(base.without_location(), Expr::Name(name) if name == "a")
+                && matches!(first.without_location(), Expr::Int(1)))
+            && matches!(outer.without_location(), Expr::Int(2))));
+        let ungrouped = returned(&mut parser);
+        assert!(matches!(sizeof_operand(&ungrouped), Expr::Index(base, index)
+            if matches!(base.without_location(), Expr::Name(name) if name == "a")
+            && matches!(index.without_location(), Expr::Int(0))));
+        let typedef_size = returned(&mut parser);
+        assert!(matches!(typedef_size.without_location(), Expr::SizeofType(_)));
+        assert!(parser.next_item().unwrap().is_none());
+
+        fn parse_fails(source: &str) -> bool {
+            let mut parser = Parser::new(source);
+            loop {
+                match parser.next_item() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return false,
+                    Err(_) => return true,
+                }
+            }
+        }
+        for source in [
+            "int f(void){int a[4]; return sizeof (a)[0;}",
+            "int f(void){return sizeof (struct {int x;}){0}.;}",
+            "int f(void){return sizeof (int)[0];}",
+            "typedef int T; int f(void){return sizeof (T)[0];}",
+        ] {
+            assert!(parse_fails(source), "invalid sizeof operand accepted: {source}");
+        }
     }
 
     #[test]

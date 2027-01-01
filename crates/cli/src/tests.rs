@@ -893,6 +893,44 @@ _Static_assert(sizeof(union P2_named)==4 && _Alignof(union P2_named)==2, "packed
 }
 
 #[test]
+fn sizeof_grouped_and_compound_literal_postfix_checks_across_modes() {
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-sizeof-postfix-{}.c", std::process::id()));
+    let source = r#"
+struct S { long a; char c; };
+int a[4];
+_Static_assert(sizeof (a)[0] == 4, "grouped subscript");
+_Static_assert(sizeof (struct S){0}.c == 1, "compound member");
+_Static_assert(sizeof (struct S){0}.a == 8, "compound long member");
+_Static_assert(sizeof (int[3]){0}[1] == 4, "compound element");
+int f(void) { int side=0; int size=sizeof (a)[side++]; return side != 0 || size != 4; }
+"#;
+    std::fs::write(&path, source).unwrap();
+    let p = path.to_str().unwrap();
+    assert!(check(p, None).is_ok(), "none: {:?}", check(p, None));
+    #[cfg(feature = "internal-cpp")]
+    {
+        let internal = preprocess::Config { executable: "internal".into(), args: Vec::new() };
+        assert!(check(p, Some(&internal)).is_ok(), "internal: {:?}", check(p, Some(&internal)));
+        let stream = preprocess::Config { executable: "internal-stream".into(), args: Vec::new() };
+        assert!(check(p, Some(&stream)).is_ok(), "internal-stream: {:?}", check(p, Some(&stream)));
+    }
+    let cc = preprocess::Config::default();
+    if std::process::Command::new(&cc.executable).arg("--version").output().is_ok() {
+        assert!(check(p, Some(&cc)).is_ok(), "cc: {:?}", check(p, Some(&cc)));
+    }
+    std::fs::write(&path, "int a[4]; int f(void){return sizeof (a)[0;}\n").unwrap();
+    let failure = check(p, None).unwrap_err();
+    assert!(failure.contains("expected ']'"), "{failure}");
+    std::fs::write(&path,
+        "struct S { long a; }; int f(void){return sizeof (struct S){0}.missing;}\n"
+    ).unwrap();
+    let failure = check(p, None).unwrap_err();
+    assert!(failure.contains("unknown struct member 'missing'"), "{failure}");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn static_assert_checks_block_and_file_scope_conditions() {
     let path = std::env::temp_dir().join(format!("mini-c-static-assert-{}.c", std::process::id()));
     let p = path.to_str().unwrap();

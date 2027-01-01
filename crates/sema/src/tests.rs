@@ -3627,6 +3627,27 @@ fn c99_sizeof_expression_typedef_disambiguation_and_constraints() {
 }
 
 #[test]
+fn c99_sizeof_grouped_and_compound_literal_postfix_uses_full_operand() {
+    check(concat!(
+        "struct S { long a; char c; };",
+        "int a[4];",
+        "_Static_assert(sizeof (a)[0] == 4, \"grouped subscript\");",
+        "_Static_assert(sizeof (struct S){0}.c == 1, \"compound member\");",
+        "_Static_assert(sizeof (struct S){0}.a == 8, \"compound long member\");",
+        "_Static_assert(sizeof (int[3]){0}[1] == 4, \"compound element\");",
+        "int f(void) { int side=0; int size=sizeof (a)[side++]; return size != 4 || side != 0; }"
+    )).expect("sizeof grouped and compound-literal postfix expressions");
+    reject("struct S { long a; }; int f(void){return sizeof (struct S){0}.missing;}",
+        "unknown struct member 'missing'");
+    reject("struct S { long a; }; int f(void){return sizeof (struct S){0}[0];}",
+        "subscript requires pointer and integer operands");
+    reject("int a; int f(void){return sizeof (a)[0];}",
+        "subscript requires pointer and integer operands");
+    reject("int f(void){return sizeof (int){0}.x;}",
+        "member access requires a struct or union");
+}
+
+#[test]
 fn c99_f0_feature_matrix_checked_shapes_are_not_only_exit_codes() {
     use mini_c_syntax::ast::{BinOp, FloatRank};
     // tools/c99_features.json:sizeof-array. The checked representation must
