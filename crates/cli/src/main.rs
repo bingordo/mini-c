@@ -27,6 +27,10 @@ fn check_with_policy(
 }
 
 fn check_with_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&WarningPolicy,mode:GnuExtensions)->Result<(),String>{
+    check_with_target_mode(path,cpp,warnings,mode,Target::default())
+}
+
+fn check_with_target_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&WarningPolicy,mode:GnuExtensions,target:Target)->Result<(),String>{
     if let Some(config) = cpp {
         if config.executable == std::ffi::OsStr::new("internal-stream") {
             if warnings.any_enabled() {
@@ -50,7 +54,7 @@ fn check_with_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&WarningPo
     let file = SourceFile::new(path, &source);
     let map = cpp.map(|_| SourceMap::from_preprocessed(&source, path));
     let mut parser = Parser::new_with_spans(&source).with_gnu_extensions(mode);
-    let mut checker = Checker::new(Target::default()).expect("valid default target");
+    let mut checker = Checker::new(target).expect("valid target");
     checker.set_warning_policy(source_warnings.producer_policy(warnings));
     checker.set_pack_policy(mini_c_syntax::pack::SourcePackPolicy::from_preprocessed(&source));
     let mut warning_failed = false;

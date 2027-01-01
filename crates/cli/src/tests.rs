@@ -1183,6 +1183,42 @@ int f(void) { int side=0; int size=sizeof (a)[side++]; return side != 0 || size 
 }
 
 #[test]
+fn cli_rejects_wasm32_oversized_sizeof_and_preserves_lp64() {
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-wasm32-sizeof-{}.c", std::process::id()));
+    std::fs::write(&path,
+        "unsigned long f(void) { return sizeof(int [1073741824]); }\n").unwrap();
+    let p = path.to_str().unwrap();
+    assert!(check(p, None).is_ok(), "LP64 type-name: {:?}", check(p, None));
+    std::fs::write(&path,
+        "int huge[1073741824]; unsigned long f(void) { return sizeof huge; }\n").unwrap();
+    assert!(check(p, None).is_ok(), "LP64 declared array: {:?}", check(p, None));
+    for (source, expected) in [
+        ("unsigned long f(void) { return sizeof(int [1073741824]); }\n",
+         "object size exceeds target size limit"),
+        ("int huge[1073741824];\n",
+         "object size exceeds target size limit"),
+        ("int huge[4294967296];\n",
+         "array bound exceeds target size limit"),
+    ] {
+        std::fs::write(&path, source).unwrap();
+        let error = check_with_target_mode(
+            p, None, &WarningPolicy::default(), GnuExtensions::Enabled, Target::wasm32()
+        ).unwrap_err();
+        assert!(error.contains(expected), "{source}: {error}");
+    }
+    std::fs::write(&path, concat!(
+        "unsigned long f(void) { return sizeof(int[4]); }\n",
+        "_Static_assert(sizeof(int[4]) == 16UL, \"small type-name\");\n",
+        "_Static_assert(sizeof(void *) == 4UL, \"pointer width\");\n"
+    )).unwrap();
+    assert!(check_with_target_mode(
+        p, None, &WarningPolicy::default(), GnuExtensions::Enabled, Target::wasm32()
+    ).is_ok());
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn empty_gnu_attribute_slots_check_raw_and_macro_expanded_sources() {
     let path = std::env::temp_dir().join(format!(
         "mini-c-empty-attributes-{}.c", std::process::id()));

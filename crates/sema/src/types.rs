@@ -522,6 +522,7 @@ pub fn layout_struct_with_pack(
     }
     if members.is_empty() { return Err("empty structures are unsupported"); }
     size = align_up(size, align).ok_or("structure size overflow")?;
+    if size > target.max_size_bytes() { return Err("object size exceeds target size limit"); }
     Ok(CType::Struct { identity: 0, tag, members: std::sync::Arc::from(members), size, align })
 }
 
@@ -605,6 +606,7 @@ pub fn layout_union_with_pack(
     }
     if members.is_empty() { return Err("empty unions are unsupported"); }
     size = align_up(size, align).ok_or("union size overflow")?;
+    if size > target.max_size_bytes() { return Err("object size exceeds target size limit"); }
     Ok(CType::Union { identity: 0, tag, members: std::sync::Arc::from(members), size, align })
 }
 
@@ -644,6 +646,12 @@ impl Target {
 
     pub fn bits(self, rank: IntRank) -> u16 {
         match rank { IntRank::Bool | IntRank::Char => 8, IntRank::Short => 16, IntRank::Int => self.int_bits, IntRank::Long => self.long_bits, IntRank::LongLong => 64 }
+    }
+
+    /// Maximum byte extent representable by this target's unsigned-long size_t.
+    pub fn max_size_bytes(self) -> u64 {
+        let bits = self.bits(IntRank::Long);
+        if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 }
     }
 
     /// Select the default GNU C enum representation from its complete range.

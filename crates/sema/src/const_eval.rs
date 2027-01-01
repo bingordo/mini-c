@@ -205,7 +205,25 @@ pub fn evaluate_float(expr: &CheckedExpr, target: Target) -> Result<f64, &'stati
 
 pub fn evaluate(expr: &CheckedExpr, target: Target) -> Result<i128, &'static str> {
     match &expr.kind {
-        CheckedExprKind::Literal(value) => Ok(i128::from(*value)),
+        CheckedExprKind::Literal(value) => {
+            let CType::Integer { rank, unsigned } = expr.ty.unqualified() else {
+                return Err("integer literal requires an integer type");
+            };
+            if *rank == IntRank::Bool {
+                if *value > 1 { return Err("integer literal exceeds its checked type"); }
+            } else {
+                let bits = target.bits(*rank);
+                let max = if *unsigned {
+                    (1u128 << bits) - 1
+                } else {
+                    (1u128 << (bits - 1)) - 1
+                };
+                if u128::from(*value) > max {
+                    return Err("integer literal exceeds its checked type");
+                }
+            }
+            Ok(i128::from(*value))
+        }
         CheckedExprKind::FloatLiteral(_) => Err("not an integer constant expression"),
         CheckedExprKind::EnumConstant(value) => Ok(*value),
         CheckedExprKind::BuiltinBitCount(kind,inner) => {
@@ -352,6 +370,19 @@ mod tests {
         let expr = E::value(CType::int(), K::Binary(BinOp::Div, Box::new(lit(3)), Box::new(lit(0))));
         assert!(evaluate(&expr, t).is_err());
     }
+    #[test]
+    fn literal_must_fit_its_target_integer_type() {
+        let wasm = Target::wasm32().validate().unwrap();
+        let unsigned_long = CType::Integer { rank: IntRank::Long, unsigned: true };
+        let too_wide = E::value(unsigned_long.clone(), K::Literal(1u64 << 32));
+        assert_eq!(evaluate(&too_wide, wasm), Err("integer literal exceeds its checked type"));
+        let max = E::value(unsigned_long, K::Literal((1u64 << 32) - 1));
+        assert_eq!(evaluate(&max, wasm), Ok(i128::from(u32::MAX)));
+        let lp64_long = CType::Integer { rank: IntRank::Long, unsigned: true };
+        let four_gib = E::value(lp64_long, K::Literal(1u64 << 32));
+        assert_eq!(evaluate(&four_gib, Target::default()), Ok(1i128 << 32));
+    }
+
     #[test]
     fn unsigned_wrap_and_short_circuit() {
         let t = Target::default();
