@@ -406,6 +406,67 @@ fn c99_brace_elision_uses_common_checked_leaf_paths() {
 }
 
 #[test]
+fn c99_incomplete_array_bounds_follow_deep_initializer_cursor() {
+    let checked = check(concat!(
+        "int matrix[][2]={1,2,3,4};",
+        "struct P{int x;int y;};",
+        "struct P points[]={1,2,3,4};",
+        "struct S{char name[5];int tail;};",
+        "struct S records[]={\"abc\",7};",
+        "int mixed[][2]={{1,2},3,4};",
+        "int designated[][2]={[1][0]=8,9,10};",
+        "int nested_designated[][2]={{1,2},[1][0]=3,4};",
+        "int sparse[][2]={[5][1]=3,[1][0]=8};",
+        "int nested[][2][3]={1,2,3,4};",
+        "int copies_local(void){struct P src={5,6};",
+        "struct P copies[]={src,7,8};",
+        "return sizeof(copies)+(src.x+copies[1].y);}"
+    )).expect("deep brace-elision cursor should infer exact outer bounds");
+    let declaration = |name: &str| {
+        checked.iter().find_map(|item| match item {
+            CheckedItem::Declaration(decl) if decl.name == name => Some(decl),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing declaration {name}"))
+    };
+    let int_matrix = CType::Array(Box::new(CType::Array(Box::new(CType::int()), Some(2))), Some(2));
+    assert_eq!(declaration("matrix").ty, int_matrix);
+    assert_eq!(declaration("mixed").ty, int_matrix);
+    assert_eq!(declaration("nested_designated").ty, int_matrix);
+    assert_eq!(declaration("designated").ty,
+        CType::Array(Box::new(CType::Array(Box::new(CType::int()), Some(2))), Some(3)));
+    assert_eq!(declaration("sparse").ty,
+        CType::Array(Box::new(CType::Array(Box::new(CType::int()), Some(2))), Some(6)));
+    assert_eq!(declaration("nested").ty, CType::Array(Box::new(CType::Array(
+        Box::new(CType::Array(Box::new(CType::int()), Some(3))), Some(2))), Some(1)));
+    assert!(matches!(declaration("points").ty, CType::Array(_, Some(2))));
+    assert!(matches!(declaration("records").ty, CType::Array(_, Some(1))));
+
+    let paths = |name: &str| {
+        let Some(CheckedExpr { kind: CheckedExprKind::DeepInitializer(entries), .. }) =
+            &declaration(name).initializer else {
+            panic!("expected deep initializer for {name}");
+        };
+        entries.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(paths("matrix"),
+        vec![vec![0,0], vec![0,1], vec![1,0], vec![1,1]]);
+    assert_eq!(paths("points"),
+        vec![vec![0,0], vec![0,1], vec![1,0], vec![1,1]]);
+    assert_eq!(paths("records"), vec![vec![0,0], vec![0,1]]);
+    assert_eq!(paths("designated"),
+        vec![vec![1,0], vec![1,1], vec![2,0]]);
+
+    let CheckedItem::Function(function) = checked.iter().find(|item| matches!(
+        item, CheckedItem::Function(function) if function.name == "copies_local"
+    )).expect("copies_local function") else { unreachable!() };
+    let CheckedStmt::Block(statements) = &function.body else { panic!("body") };
+    let CheckedStmt::Decl(copies) = &statements[1] else { panic!("copies declaration") };
+    assert!(matches!(copies.ty, CType::Array(_, Some(2))));
+
+    reject("int a[][2]={[1][2]=4};", "exceeds bound");
+}
+
+#[test]
 fn c99_nested_designator_positional_continuation_walks_subobject_paths() {
     let checked = check(concat!(
         "struct N {int first;int second;};",
