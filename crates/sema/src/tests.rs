@@ -3763,7 +3763,33 @@ fn c99_sizeof_named_aggregate_type_name_uses_visible_tag() {
     reject("struct Forward; int f(void) { return sizeof(struct Forward); }",
         "incomplete struct, union or enum tag");
     reject("int f(void) { return sizeof(struct Missing); }",
-        "unknown aggregate tag");
+        "incomplete struct, union or enum tag");
+}
+
+#[test]
+fn c99_sizeof_type_name_declares_forward_pointer_tag() {
+    check(concat!(
+        "enum { pointer_bytes = sizeof(struct Future *) };",
+        "_Static_assert(sizeof(struct Future *[2]) == 2*sizeof(void *), \"array\");",
+        "_Static_assert(_Alignof(struct AlignFuture *) == _Alignof(void *), \"align\");",
+        "struct Future { int n; };",
+        "_Static_assert(pointer_bytes == sizeof(void *), \"size\");",
+        "_Static_assert(sizeof(struct Future) == sizeof(int), \"defined\");",
+        "_Static_assert(sizeof(void (*)(struct Param)) == sizeof(void *), \"param\");",
+        "int local(void){ int n = sizeof(struct Local *); ",
+        "struct Local { int x; }; struct Local value = {3}; return n + value.x; }",
+        "int cast_local(void){ struct Inner *p = (struct Inner *)0; ",
+        "struct Inner { int x; }; p = &(struct Inner){1}; return p->x; }",
+        "struct OuterX { int x; }; ",
+        "int no_shadow(void){ int n = sizeof(struct OuterX *); ",
+        "struct OuterX value = {5}; return n + value.x; }"
+    )).expect("pointer type-name should declare/use visible forward tags");
+    reject("int a = sizeof(struct Future);",
+        "incomplete struct, union or enum tag");
+    reject("struct S; int a = sizeof(union S *);", "conflicting tag kind");
+    reject("int a = sizeof(enum Missing *);", "unknown aggregate tag");
+    reject("int a = sizeof(struct Future (*)[2]);",
+        "array element requires a complete object type");
 }
 
 #[test]

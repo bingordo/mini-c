@@ -4260,6 +4260,21 @@ mod tests {
     }
 
     #[test]
+    fn sizeof_pointer_type_name_preserves_undeclared_tag_reference() {
+        let ExternalItem::Function(function) = Parser::new(
+            "int f(void) { return sizeof(struct Future *); }"
+        ).next_item().unwrap().unwrap() else {
+            panic!("expected function");
+        };
+        let Stmt::Block(statements) = function.body else { panic!("expected block") };
+        let Stmt::Return(Some(Expr::SizeofType(ty))) = &statements[0] else {
+            panic!("expected sizeof(type-name)");
+        };
+        assert_eq!(ty,
+            &Type::Pointer(Box::new(Type::TagRef(TagKind::Struct, "Future".into()))));
+    }
+
+    #[test]
     fn c99_sizeof_grouped_and_compound_literal_operands_include_postfix() {
         fn returned(parser: &mut Parser<'_>) -> Expr {
             let Some(ExternalItem::Function(function)) = parser.next_item().unwrap()
