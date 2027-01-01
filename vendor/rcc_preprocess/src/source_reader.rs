@@ -74,6 +74,14 @@ impl<R: BufRead> SourceReader<R> {
                 target = bytes.len().saturating_mul(2);
                 continue;
             }
+            // Every later window starts immediately after a newline; give
+            // its first token the same leading-whitespace state a contiguous
+            // tokenizer would have carried across the window boundary.
+            if self.offset != 0 {
+                if let Some(first) = tokens.first_mut() {
+                    first.leading_ws = true;
+                }
+            }
             if self.first_invalid_ucn.is_none() {
                 self.first_invalid_ucn = lexer.first_invalid_ucn().map(|span| self.adjust(span));
             }

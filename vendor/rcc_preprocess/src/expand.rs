@@ -81,12 +81,67 @@ struct ExpToken {
     /// Location of the outermost macro invocation, distinct from spelling span.
     expansion_site: Option<Span>,
     trace: Option<Arc<ExpansionFrame>>,
+    /// Whitespace follows this token at the end of its replacement sequence.
+    /// Carries a trailing empty-slot boundary until the next token arrives.
+    trailing_ws: bool,
 }
 
 impl ExpToken {
     fn raw(tok: PpToken) -> Self {
-        Self { tok, hide: FxHashSet::default(), expansion_site: None, trace: None }
+        Self { tok, hide: FxHashSet::default(), expansion_site: None, trace: None, trailing_ws: false }
     }
+}
+
+/// Append a literal token to the current batch, carrying any trailing
+/// whitespace boundary forward to the next token consumed.
+fn emit_token(out: &mut Vec<ExpToken>, mut et: ExpToken, pending_ws: &mut bool) {
+    if std::mem::take(&mut et.trailing_ws) {
+        *pending_ws = true;
+    }
+    out.push(et);
+}
+
+/// Queue a macro replacement ahead of remaining work. Trailing whitespace
+/// attaches to the replacement's final token so it moves past rescanning.
+fn push_expansion(
+    work: &mut VecDeque<ExpToken>,
+    mut replaced: Vec<ExpToken>,
+    trailing_ws: bool,
+    pending_ws: &mut bool,
+) {
+    if let Some(last) = replaced.last_mut() {
+        last.trailing_ws |= trailing_ws;
+        push_front_all(work, replaced);
+    } else {
+        *pending_ws |= trailing_ws;
+    }
+}
+
+/// At the end of a complete expansion sequence, preserve a final pending
+/// boundary on the last output token for callers such as argument prescans.
+fn finish_expansion(out: &mut [ExpToken], pending_ws: &mut bool) {
+    if *pending_ws {
+        if let Some(last) = out.last_mut() {
+            last.trailing_ws = true;
+        }
+        *pending_ws = false;
+    }
+}
+
+/// Boundary whitespace before one replacement-list slot. The first slot
+/// takes the invocation's leading whitespace (definition-list indentation
+/// after the macro name is not part of the expansion); later slots take
+/// the replacement token's own `leading_ws`. Pending whitespace from an
+/// empty slot or argument is merged in and cleared.
+fn slot_boundary(
+    index: usize,
+    tok: &PpToken,
+    invocation_ws: bool,
+    pending_ws: &mut bool,
+) -> bool {
+    let boundary = (if index == 0 { invocation_ws } else { tok.leading_ws }) || *pending_ws;
+    *pending_ws = false;
+    boundary
 }
 
 /// Resumable replacement queue. Raw source tokens are fetched on demand,
@@ -95,6 +150,9 @@ impl ExpToken {
 pub(crate) struct ExpansionCursor {
     work: VecDeque<ExpToken>,
     done: bool,
+    /// Whether the last consumed token's expansion ended with whitespace
+    /// that must attach to the next token produced or read.
+    pending_ws: bool,
 }
 
 impl ExpansionCursor {
@@ -274,7 +332,7 @@ fn expand_cursor_impl(
         expansion_budget, synthetic_budget, track,
     };
     let (expanded, done) = exp.expand_batch(&mut cursor.work,
-        &mut input.map(ExpToken::raw), output_limit);
+        &mut input.map(ExpToken::raw), output_limit, &mut cursor.pending_ws);
     cursor.done = done;
     if let Some(traces) = traces {
         traces.extend(expanded.iter().map(|et| et.trace.clone()));
@@ -317,7 +375,8 @@ impl Expander<'_> {
     /// iteration.
     fn expand(&mut self, input: Vec<ExpToken>) -> Vec<ExpToken> {
         let mut work = VecDeque::new();
-        self.expand_batch(&mut work, &mut input.into_iter(), usize::MAX).0
+        let mut pending_ws = false;
+        self.expand_batch(&mut work, &mut input.into_iter(), usize::MAX, &mut pending_ws).0
     }
 
     /// Return a batch and whether the region is exhausted. A batch boundary
@@ -328,6 +387,7 @@ impl Expander<'_> {
         work: &mut VecDeque<ExpToken>,
         input: &mut impl Iterator<Item = ExpToken>,
         output_limit: usize,
+        pending_ws: &mut bool,
     ) -> (Vec<ExpToken>, bool) {
         debug_assert!(output_limit > 0);
         let mut out: Vec<ExpToken> = Vec::new();
@@ -341,9 +401,14 @@ impl Expander<'_> {
             if out.len() >= output_limit && !pragma_open {
                 return (out, false);
             }
-            let Some(et) = work.pop_front().or_else(|| input.next()) else {
+            let Some(mut et) = work.pop_front().or_else(|| input.next()) else {
+                finish_expansion(&mut out, pending_ws);
                 return (out, true);
             };
+            if *pending_ws {
+                et.tok.leading_ws = true;
+                *pending_ws = false;
+            }
             // Account for every pp-token visit, including argument prescans
             // and rescanning replacement lists. A single source-level macro
             // can multiply into exponentially many tokens; checking only the
@@ -375,6 +440,7 @@ impl Expander<'_> {
                         });
                     }
                     work.clear();
+                    finish_expansion(&mut out, pending_ws);
                     return (out, true);
                 }
                 steps.set(used + 1);
@@ -382,7 +448,7 @@ impl Expander<'_> {
             // Only identifiers can name macros.
             if et.tok.kind != PpTokenKind::Ident {
                 let pragma_end = pragma_open && et.tok.kind == PpTokenKind::Punct(Punct::RParen);
-                out.push(et);
+                emit_token(&mut out, et, pending_ws);
                 if pragma_end { return (out, false); }
                 continue;
             }
@@ -390,12 +456,12 @@ impl Expander<'_> {
             // Hide-set blocks self/mutual recursion (Prosser 1986).
             if et.hide.contains(&name) {
                 pragma_open |= pragma_name == Some(name);
-                out.push(et);
+                emit_token(&mut out, et, pending_ws);
                 continue;
             }
             let Some(def) = self.macros.get(name) else {
                 pragma_open |= pragma_name == Some(name);
-                out.push(et);
+                emit_token(&mut out, et, pending_ws);
                 continue;
             };
 
@@ -404,6 +470,7 @@ impl Expander<'_> {
             let kind = def.kind.clone();
             let body = def.body.clone();
             let definition = def.def_span;
+            let invocation_ws = et.tok.leading_ws;
             let frame = self.track.then(|| Arc::new(ExpansionFrame {
                 name, definition, invocation: et.tok.span, parent: et.trace.clone(),
             }));
@@ -420,16 +487,18 @@ impl Expander<'_> {
                     for token in &mut replaced {
                         if token.trace.is_none() { token.trace = frame.clone(); }
                     }
-                    push_front_all(work, replaced);
+                    let trailing = et.trailing_ws || (replaced.is_empty() && invocation_ws);
+                    push_expansion(work, replaced, trailing, pending_ws);
                 }
                 MacroKind::ObjectLike => {
                     let mut hide = et.hide.clone();
                     hide.insert(name);
-                    let mut replaced = self.subst(&body, &[], &[], &hide, false, false, None, et.expansion_site.unwrap_or(et.tok.span));
+                    let (mut replaced, subst_trailing) = self.subst(&body, &[], &[], &hide, false, false, None, et.expansion_site.unwrap_or(et.tok.span), invocation_ws);
                     for token in &mut replaced {
                         if token.trace.is_none() { token.trace = frame.clone(); }
                     }
-                    push_front_all(work, replaced);
+                    let trailing = subst_trailing || et.trailing_ws || (replaced.is_empty() && invocation_ws);
+                    push_expansion(work, replaced, trailing, pending_ws);
                 }
                 MacroKind::FunctionLike { params, variadic, named_variadic } => {
                     // Peek for the invocation `(`. Per C99 §6.10.3p10,
@@ -444,7 +513,7 @@ impl Expander<'_> {
                         Some(PpTokenKind::Punct(Punct::LParen))
                     ) {
                         pragma_open |= pragma_name == Some(name);
-                        out.push(et);
+                        emit_token(&mut out, et, pending_ws);
                         continue;
                     }
                     // Consume the `(`.
@@ -465,7 +534,7 @@ impl Expander<'_> {
                         );
                         // Recovery output is not a successful expansion.
                         pragma_open |= pragma_name == Some(name);
-                        out.push(et);
+                        emit_token(&mut out, et, pending_ws);
                         continue;
                     };
 
@@ -484,7 +553,7 @@ impl Expander<'_> {
                             format!("macro invocation has {} argument slots; expected {expected}", args.len()),
                         );
                         pragma_open |= pragma_name == Some(name);
-                        out.push(et);
+                        emit_token(&mut out, et, pending_ws);
                         continue;
                     }
 
@@ -496,12 +565,13 @@ impl Expander<'_> {
                     let mut hide: HideSet = et.hide.intersection(&close_hide).copied().collect();
                     hide.insert(name);
 
-                    let mut replaced =
-                        self.subst(&body, &params, &args, &hide, true, variadic, named_variadic, et.expansion_site.unwrap_or(et.tok.span));
+                    let (mut replaced, subst_trailing) =
+                        self.subst(&body, &params, &args, &hide, true, variadic, named_variadic, et.expansion_site.unwrap_or(et.tok.span), invocation_ws);
                     for token in &mut replaced {
                         if token.trace.is_none() { token.trace = frame.clone(); }
                     }
-                    push_front_all(work, replaced);
+                    let trailing = subst_trailing || et.trailing_ws || (replaced.is_empty() && invocation_ws);
+                    push_expansion(work, replaced, trailing, pending_ws);
                 }
             }
         }
@@ -552,14 +622,15 @@ impl Expander<'_> {
         variadic: bool,
         named_variadic: Option<Symbol>,
         invocation_site: Span,
-    ) -> Vec<ExpToken> {
+        invocation_ws: bool,
+    ) -> (Vec<ExpToken>, bool) {
         // Refuse a large single replacement BEFORE reserving its output
         // vector. The visit counter normally stops *later*, after the
         // replacement has already been materialized and put on the work
         // deque. Keep the same translation-unit resource ceiling.
         let span = body.first().map_or(invocation_site, |token| token.span);
         if !self.substitution_room(0, body.len(), span) {
-            return Vec::new();
+            return (Vec::new(), false);
         }
 
         // C99 §6.10.3.3p1: `##` must not appear at the beginning or
@@ -574,6 +645,7 @@ impl Expander<'_> {
         // empty-operand rule: a `##` whose LHS slot vanished pastes as
         // if the LHS were absent, yielding the RHS unchanged.
         let mut prev_empty = true;
+        let mut pending_ws = false;
 
         let mut i = 0;
         while i < body.len() {
@@ -583,7 +655,7 @@ impl Expander<'_> {
             // pre-append checks below. Avoid allocating even one more
             // element once the substitution temporary reaches its cap.
             if !self.substitution_room(out.len(), 1, tok.span) {
-                return Vec::new();
+                return (Vec::new(), false);
             }
 
             // Stringize `#param` — only applies inside function-like
@@ -592,6 +664,7 @@ impl Expander<'_> {
             // when the enclosing macro is variadic; in a non-variadic
             // function-like macro it is a constraint violation (E0026).
             if is_fn_like && tok.kind == PpTokenKind::Punct(Punct::Hash) {
+                let boundary = slot_boundary(i, &tok, invocation_ws, &mut pending_ws);
                 let next = body.get(i + 1).copied();
                 let lookup = next.and_then(|nxt| {
                     if nxt.kind != PpTokenKind::Ident {
@@ -603,8 +676,9 @@ impl Expander<'_> {
                 if let Some((nxt, sym)) = lookup {
                     if let Some(idx) = params.iter().position(|p| *p == sym) {
                         let hash_span = tok.span;
-                        let Some(stringized) = self.stringize(&args[idx], hash_span, nxt.span)
-                        else { return Vec::new(); };
+                        let Some(mut stringized) = self.stringize(&args[idx], hash_span, nxt.span)
+                        else { return (Vec::new(), false); };
+                        stringized.tok.leading_ws = boundary;
                         out.push(stringized);
                         prev_empty = false;
                         i += 2;
@@ -613,9 +687,10 @@ impl Expander<'_> {
                     if sym == self.va_args_sym {
                         if variadic {
                             let hash_span = tok.span;
-                            let Some(stringized) =
+                            let Some(mut stringized) =
                                 self.stringize(&args[params.len()], hash_span, nxt.span)
-                            else { return Vec::new(); };
+                            else { return (Vec::new(), false); };
+                            stringized.tok.leading_ws = boundary;
                             out.push(stringized);
                         } else {
                             self.emit_e0026(nxt.span);
@@ -623,8 +698,9 @@ impl Expander<'_> {
                             // output shape still has one token where
                             // the stringize was expected.
                             let hash_span = tok.span;
-                            let Some(stringized) = self.stringize(&[], hash_span, nxt.span)
-                            else { return Vec::new(); };
+                            let Some(mut stringized) = self.stringize(&[], hash_span, nxt.span)
+                            else { return (Vec::new(), false); };
+                            stringized.tok.leading_ws = boundary;
                             out.push(stringized);
                         }
                         prev_empty = false;
@@ -635,8 +711,9 @@ impl Expander<'_> {
                     // named variadic parameter.
                     if named_variadic.is_some_and(|nv| nv == sym) {
                         let hash_span = tok.span;
-                        let Some(stringized) = self.stringize(&args[params.len()], hash_span, nxt.span)
-                        else { return Vec::new(); };
+                        let Some(mut stringized) = self.stringize(&args[params.len()], hash_span, nxt.span)
+                        else { return (Vec::new(), false); };
+                        stringized.tok.leading_ws = boundary;
                         out.push(stringized);
                         prev_empty = false;
                         i += 2;
@@ -646,7 +723,9 @@ impl Expander<'_> {
                 // `#` not followed by a parameter name — C99
                 // §6.10.3.2p1 constraint violation.
                 self.emit_e0024(tok.span, next);
-                out.push(ExpToken { tok, hide: FxHashSet::default(), expansion_site: Some(invocation_site), trace: None });
+                let mut invalid = tok;
+                invalid.leading_ws = boundary;
+                out.push(ExpToken { tok: invalid, hide: FxHashSet::default(), expansion_site: Some(invocation_site), trace: None, trailing_ws: false });
                 prev_empty = false;
                 i += 1;
                 continue;
@@ -663,7 +742,7 @@ impl Expander<'_> {
                     i += 1;
                     continue;
                 };
-                let rhs_tokens = self.resolve_paste_operand(&rhs_body_tok, params, args, variadic, invocation_site);
+                let mut rhs_tokens = self.resolve_paste_operand(&rhs_body_tok, params, args, variadic, invocation_site);
                 // GNU extension: `, ## __VA_ARGS__` reinterprets the
                 // entire three-token sequence rather than performing
                 // a literal paste. When `__VA_ARGS__` is empty the
@@ -687,7 +766,7 @@ impl Expander<'_> {
                         // tokens in place of the `## __VA_ARGS__`
                         // pair. This matches GCC / Clang behaviour.
                         if !self.substitution_room(out.len(), rhs_tokens.len(), tok.span) {
-                            return Vec::new();
+                            return (Vec::new(), false);
                         }
                         out.extend(rhs_tokens);
                         prev_empty = false;
@@ -702,7 +781,18 @@ impl Expander<'_> {
                 if !self.substitution_room(
                     out.len(), rhs_tokens.len().saturating_add(2), tok.span,
                 ) {
-                    return Vec::new();
+                    return (Vec::new(), false);
+                }
+                if prev_empty {
+                    let boundary_before = pending_ws || (out.is_empty() && invocation_ws);
+                    if rhs_tokens.is_empty() {
+                        pending_ws = boundary_before;
+                    } else {
+                        pending_ws = false;
+                        rhs_tokens[0].tok.leading_ws = boundary_before;
+                    }
+                } else {
+                    pending_ws = false;
                 }
                 self.apply_paste(&mut out, &mut prev_empty, tok.span, rhs_tokens, invocation_site);
                 i += 2;
@@ -742,7 +832,7 @@ impl Expander<'_> {
                     let next_is_paste = body
                         .get(i + 1)
                         .is_some_and(|t| t.kind == PpTokenKind::Punct(Punct::HashHash));
-                    let toks = if next_is_paste {
+                    let mut toks = if next_is_paste {
                         // Paste-adjacent: splice raw tokens in so
                         // they can be concatenated verbatim.
                         args[idx].clone()
@@ -754,8 +844,18 @@ impl Expander<'_> {
                         // them.
                         self.expand(args[idx].clone())
                     };
+                    let boundary = slot_boundary(i, &tok, invocation_ws, &mut pending_ws);
                     if !self.substitution_room(out.len(), toks.len(), tok.span) {
-                        return Vec::new();
+                        return (Vec::new(), false);
+                    }
+                    if toks.is_empty() {
+                        pending_ws |= boundary;
+                    } else {
+                        let arg_trailing = std::mem::take(
+                            &mut toks.last_mut().expect("non-empty arg").trailing_ws,
+                        );
+                        toks[0].tok.leading_ws = boundary;
+                        pending_ws |= arg_trailing;
                     }
                     prev_empty = toks.is_empty();
                     out.extend(toks);
@@ -764,7 +864,10 @@ impl Expander<'_> {
                 }
             }
 
-            out.push(ExpToken { tok, hide: FxHashSet::default(), expansion_site: Some(invocation_site), trace: None });
+            let boundary = slot_boundary(i, &tok, invocation_ws, &mut pending_ws);
+            let mut emitted = tok;
+            emitted.leading_ws = boundary;
+            out.push(ExpToken { tok: emitted, hide: FxHashSet::default(), expansion_site: Some(invocation_site), trace: None, trailing_ws: false });
             prev_empty = false;
             i += 1;
         }
@@ -778,7 +881,7 @@ impl Expander<'_> {
             }
         }
 
-        out
+        (out, pending_ws)
     }
 
     /// Bound the intermediate output of a *single* macro replacement.
@@ -915,7 +1018,7 @@ impl Expander<'_> {
                 return Vec::new();
             }
         }
-        vec![ExpToken { tok: *rhs_body_tok, hide: FxHashSet::default(), expansion_site: Some(invocation_site), trace: None }]
+        vec![ExpToken { tok: *rhs_body_tok, hide: FxHashSet::default(), expansion_site: Some(invocation_site), trace: None, trailing_ws: false }]
     }
 
     /// Splice a resolved paste RHS into `out`, popping the previously
@@ -955,10 +1058,14 @@ impl Expander<'_> {
         // first RHS token in verbatim, and paste the LHS-tail with
         // the RHS-head.
         let lhs_et = out.pop().expect("lhs_empty=false implies non-empty out");
+        let lhs_ws = lhs_et.tok.leading_ws;
         let mut rhs_iter = rhs_tokens.into_iter();
         let rhs_first = rhs_iter.next().expect("rhs_empty=false implies a first token");
 
-        let pasted = self.paste_two(&lhs_et, &rhs_first, hh_span, invocation_site);
+        let mut pasted = self.paste_two(&lhs_et, &rhs_first, hh_span, invocation_site);
+        if let Some(first) = pasted.first_mut() {
+            first.tok.leading_ws = lhs_ws;
+        }
         out.extend(pasted);
         out.extend(rhs_iter);
         *prev_empty = false;
@@ -1002,7 +1109,7 @@ impl Expander<'_> {
         let hide: HideSet = lhs.hide.intersection(&rhs.hide).copied().collect();
 
         if tokens.len() == 1 {
-            return vec![ExpToken { tok: tokens[0], hide, expansion_site: Some(invocation_site), trace: None }];
+            return vec![ExpToken { tok: tokens[0], hide, expansion_site: Some(invocation_site), trace: None, trailing_ws: false }];
         }
 
         // GNU permissive paste: if all re-lexed tokens together form
@@ -1018,13 +1125,13 @@ impl Expander<'_> {
             // The most common case: `4` + `.57` = `4.57` which should
             // be a single pp-number. If it isn't, it means our lexer
             // split it. Accept multi-token results silently.
-            return tokens.into_iter().map(|tok| ExpToken { tok, hide: hide.clone(), expansion_site: Some(invocation_site), trace: None }).collect();
+            return tokens.into_iter().map(|tok| ExpToken { tok, hide: hide.clone(), expansion_site: Some(invocation_site), trace: None, trailing_ws: false }).collect();
         }
 
         // Ill-formed: emit E0025 and still surface the raw re-lex so
         // later stages don't silently lose the operand texts.
         self.emit_e0025_invalid(lhs.tok.span, rhs.tok.span, hh_span);
-        tokens.into_iter().map(|tok| ExpToken { tok, hide: hide.clone(), expansion_site: Some(invocation_site), trace: None }).collect()
+        tokens.into_iter().map(|tok| ExpToken { tok, hide: hide.clone(), expansion_site: Some(invocation_site), trace: None, trailing_ws: false }).collect()
     }
 
     /// Read the source bytes covered by `tok`'s span. Used to
@@ -1113,7 +1220,7 @@ impl Expander<'_> {
             leading_ws: false,
             at_line_start: false,
         };
-        Some(ExpToken { tok, hide: FxHashSet::default(), expansion_site: None, trace: None })
+        Some(ExpToken { tok, hide: FxHashSet::default(), expansion_site: None, trace: None, trailing_ws: false })
     }
 
     /// Expand a dynamic predefined macro (C99 §6.10.8p1) at the
@@ -1203,7 +1310,7 @@ impl Expander<'_> {
             leading_ws: origin.tok.leading_ws,
             at_line_start: origin.tok.at_line_start,
         };
-        vec![ExpToken { tok, hide, expansion_site: Some(origin_span), trace: None }]
+        vec![ExpToken { tok, hide, expansion_site: Some(origin_span), trace: None, trailing_ws: false }]
     }
 
     /// Report C99 function-like macro invocation constraints without
@@ -1903,6 +2010,64 @@ mod tests {
         assert_eq!(out.len(), 3, "expected `a`, `\"hello\"`, `b`, got {out:?}");
         assert!(matches!(out[1].kind, PpTokenKind::StringLit { enc: StringEncoding::None }));
         assert_eq!(pp(&sess, &out), "a \"hello\" b");
+    }
+
+    #[test]
+    fn stringize_preserves_logical_newline_whitespace() {
+        let mut sess = fresh_session();
+        let mut macros = MacroTable::default();
+        install_fn(&mut sess, &mut macros, "S", &["x"], "#x");
+
+        for (source, expected) in [
+            ("S(a\nb)\n", "\"a b\""),
+            ("S(a\n   b)\n", "\"a b\""),
+            ("S(a\n\n\n  b)\n", "\"a b\""),
+            ("S(a\\\nb)\n", "\"ab\""),
+            ("S(a\\\n b)\n", "\"a b\""),
+            ("S(a\\\n\nb)\n", "\"a b\""),
+            ("S(\na)\n", "\"a\""),
+            ("S(a\n)\n", "\"a\""),
+            ("S(a\n+b)\n", "\"a +b\""),
+            ("S(a+\nb)\n", "\"a+ b\""),
+            ("S((\na))\n", "\"( a)\""),
+        ] {
+            let (_file, line) = tok_line(&mut sess, "call", source);
+            let out = run_expand(&mut sess, &macros, line);
+            assert_eq!(expect_single_string(&sess, &out), expected, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn stringize_preserves_newline_whitespace_through_macro_prescan() {
+        let mut sess = fresh_session();
+        let mut macros = MacroTable::default();
+        install_fn(&mut sess, &mut macros, "S", &["x"], "#x");
+        install_fn(&mut sess, &mut macros, "W", &["x"], "S(x)");
+        install_fn(&mut sess, &mut macros, "ID", &["x"], "x");
+        install_fn(&mut sess, &mut macros, "F", &["x"], "a x b");
+        install_fn(&mut sess, &mut macros, "TRAIL", &["x"], "a x");
+        install_object(&mut sess, &mut macros, "EMPTY", "");
+
+        for (source, expected) in [
+            ("W(a\nb)\n", "\"a b\""),
+            ("W(a\n    b)\n", "\"a b\""),
+            ("W(a\nID(b))\n", "\"a b\""),
+            ("W(a\n    ID(b))\n", "\"a b\""),
+            ("W(a\nID(\nb))\n", "\"a b\""),
+            ("W(a\nEMPTY+b)\n", "\"a +b\""),
+            ("W(a\nEMPTY+)\n", "\"a +\""),
+            ("W((ID( b)))\n", "\"(b)\""),
+            ("W(( ID( b)))\n", "\"( b)\""),
+            ("W((F(c)))\n", "\"(a c b)\""),
+            ("W(( F(c)))\n", "\"( a c b)\""),
+            ("W(x\nF(c))\n", "\"x a c b\""),
+            ("W(TRAIL()b)\n", "\"a b\""),
+            ("W(TRAIL()+)\n", "\"a +\""),
+        ] {
+            let (_file, line) = tok_line(&mut sess, "call", source);
+            let out = run_expand(&mut sess, &macros, line);
+            assert_eq!(expect_single_string(&sess, &out), expected, "{source:?}");
+        }
     }
 
     #[test]

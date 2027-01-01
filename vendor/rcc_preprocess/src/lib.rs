@@ -3545,6 +3545,89 @@ A _Pragma("pop_macro(\"A\")") A
     }
 
     #[test]
+    fn stringification_preserves_multiline_argument_whitespace_in_batch_and_sink() {
+        let source = r#"#define STR(x) #x
+#define WRAP(x) STR(x)
+#define ID(x) x
+#define EMPTY
+const char *unindented = STR(alpha
+beta);
+const char *indented = STR(alpha
+   beta);
+const char *multiple = STR(alpha
+
+
+   beta);
+const char *spliced = STR(alpha\
+beta);
+const char *splice_space = STR(alpha\
+ beta);
+const char *punct_after = STR(alpha
++beta);
+const char *punct_before = STR(alpha+
+beta);
+const char *paren_lead = STR((
+alpha));
+const char *wrapped = WRAP(alpha
+ID(beta));
+const char *wrapped_indent = WRAP(alpha
+    ID(beta));
+const char *wrapped_empty = WRAP(alpha
+EMPTY+beta);
+const char *trailing_empty = WRAP(alpha
+EMPTY+);
+const char *leading_nl = STR(
+alpha);
+const char *trailing_nl = STR(alpha
+);
+const char *wrapped_space_arg = WRAP(alpha
+ID( beta));
+"#;
+        let expected = [
+            "\"alpha beta\"",
+            "\"alpha beta\"",
+            "\"alpha beta\"",
+            "\"alphabeta\"",
+            "\"alpha beta\"",
+            "\"alpha +beta\"",
+            "\"alpha+ beta\"",
+            "\"( alpha)\"",
+            "\"alpha beta\"",
+            "\"alpha beta\"",
+            "\"alpha +beta\"",
+            "\"alpha +\"",
+            "\"alpha\"",
+            "\"alpha\"",
+            "\"alpha beta\"",
+        ];
+        let literal_spellings = |pp: &Preprocessor<'_>, tokens: &[PpToken]| -> Vec<String> {
+            let sm = pp.session.source_map.read().unwrap();
+            tokens
+                .iter()
+                .filter(|t| matches!(t.kind, PpTokenKind::StringLit { .. }))
+                .map(|t| {
+                    let src = &sm.file(t.span.file).src;
+                    src[t.span.lo.0 as usize..t.span.hi.0 as usize].to_string()
+                })
+                .collect()
+        };
+
+        let (mut batch_session, batch_root, batch_cap) = seed(source);
+        let mut batch = Preprocessor::new(&mut batch_session);
+        let batch_out = batch.run(batch_root);
+        assert!(batch_cap.diagnostics().is_empty(), "{:?}", batch_cap.diagnostics());
+        assert_eq!(literal_spellings(&batch, &batch_out), expected);
+
+        let (mut sink_session, sink_root, sink_cap) = seed(source);
+        let mut sink = Preprocessor::new(&mut sink_session);
+        let mut sink_out = Vec::new();
+        sink.run_with_sink(sink_root, &mut |chunk| sink_out.extend(chunk));
+        assert!(!sink.halted);
+        assert!(sink_cap.diagnostics().is_empty(), "{:?}", sink_cap.diagnostics());
+        assert_eq!(literal_spellings(&sink, &sink_out), expected);
+    }
+
+    #[test]
     fn stringification_respects_shared_synthetic_byte_budget() {
         let source = "#define STR(x) #x\nconst char *a = STR(abcdefghijk);\n";
         let (mut sess, id, cap) = seed(source);

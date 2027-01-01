@@ -706,6 +706,103 @@ int bad = ;
 
     #[cfg(feature = "internal-cpp")]
     #[test]
+    fn internal_cpp_multiline_stringify_whitespace_matches_gcc_in_batch_and_stream() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-cli-stringify-newline-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("stringify.c");
+        std::fs::write(&root, r#"#define STR(x) #x
+#define WRAP(x) STR(x)
+#define ID(x) x
+#define EMPTY
+const char *unindented = STR(alpha
+beta);
+const char *indented = STR(alpha
+   beta);
+const char *multiple = STR(alpha
+
+
+   beta);
+const char *spliced = STR(alpha\
+beta);
+const char *splice_space = STR(alpha\
+ beta);
+const char *punct_after = STR(alpha
++beta);
+const char *punct_before = STR(alpha+
+beta);
+const char *paren_lead = STR((
+alpha));
+const char *wrapped = WRAP(alpha
+ID(beta));
+const char *wrapped_indent = WRAP(alpha
+    ID(beta));
+const char *wrapped_empty = WRAP(alpha
+EMPTY+beta);
+const char *trailing_empty = WRAP(alpha
+EMPTY+);
+const char *leading_nl = STR(
+alpha);
+const char *trailing_nl = STR(alpha
+);
+const char *wrapped_space_arg = WRAP(alpha
+ID( beta));
+"#).unwrap();
+        let expected = [
+            "\"alpha beta\"",
+            "\"alpha beta\"",
+            "\"alpha beta\"",
+            "\"alphabeta\"",
+            "\"alpha beta\"",
+            "\"alpha +beta\"",
+            "\"alpha+ beta\"",
+            "\"( alpha)\"",
+            "\"alpha beta\"",
+            "\"alpha beta\"",
+            "\"alpha +beta\"",
+            "\"alpha +\"",
+            "\"alpha\"",
+            "\"alpha\"",
+            "\"alpha beta\"",
+        ];
+        let batch = preprocess::Config {
+            executable: "internal".into(),
+            args: vec!["-E".into(), "-nostdinc".into()],
+        };
+        let stream = preprocess::Config {
+            executable: "internal-stream".into(),
+            args: batch.args.clone(),
+        };
+        let output = preprocess::file(&root, &batch).expect("batch internal preprocessing");
+        for literal in [
+            "\"alpha beta\"", "\"alphabeta\"", "\"alpha +beta\"", "\"alpha+ beta\"",
+            "\"( alpha)\"", "\"alpha +\"", "\"alpha\"",
+        ] {
+            let occurrences = expected.iter().filter(|item| **item == literal).count();
+            assert_eq!(output.matches(literal).count(), occurrences, "{literal} in {output}");
+        }
+        let streamed: Vec<_> = preprocess::internal_rcc::stream::start(&root, &batch.args)
+            .expect("start CLI stream")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect CLI stream");
+        let literals: Vec<&str> = streamed.iter()
+            .map(|token| token.spelling.as_ref())
+            .filter(|spelling| spelling.starts_with('"'))
+            .collect();
+        assert_eq!(literals.as_slice(), &expected[..]);
+        for (label, config) in [("internal", &batch), ("internal-stream", &stream)] {
+            check(root.to_str().unwrap(), Some(config))
+                .unwrap_or_else(|error| panic!("{label} check failed: {error}"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "internal-cpp")]
+    #[test]
     fn line_marker_path_does_not_shadow_real_header_across_cpp_modes() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let dir = std::env::temp_dir().join(format!(
