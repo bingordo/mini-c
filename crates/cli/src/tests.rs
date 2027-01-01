@@ -207,6 +207,39 @@
     }
 
     #[test]
+    fn cli_accepts_gnu_malloc_default_and_equivalent_deallocator_indexes() {
+        let path = std::env::temp_dir().join(format!(
+            "mini-c-malloc-deallocator-{}.c", std::process::id(),
+        ));
+        std::fs::write(&path, concat!(
+            "void drop(void *);\n",
+            "void *default_index(void) __attribute__((malloc(drop)));\n",
+            "void *decimal_index(void) __attribute__((malloc(drop, 1)));\n",
+            "void *unsigned_index(void) __attribute__((malloc(drop, 1U)));\n",
+            "void *hex_index(void) __attribute__((malloc(drop, 0x1)));\n",
+            "void *octal_index(void) __attribute__((malloc(drop, 01)));\n",
+            "void *signed_index(void) __attribute__((malloc(drop, +1)));\n",
+            "void *alias_index(void) __attribute__((__malloc__(drop, 1UL)));\n",
+            "int use(void) { return default_index() != 0 && decimal_index() != 0",
+            " && unsigned_index() != 0 && hex_index() != 0 && octal_index() != 0",
+            " && signed_index() != 0 && alias_index() != 0; }\n",
+        )).unwrap();
+        check(path.to_str().unwrap(), None).unwrap_or_else(|error|
+            panic!("valid malloc deallocator indexes rejected: {error}"));
+        for source in [
+            "void drop(void *); void *f(void) __attribute__((malloc(drop, 0)));\n",
+            "void drop(void *); void *f(void) __attribute__((malloc(drop, 0x0)));\n",
+            "void drop(void *); void *f(void) __attribute__((malloc(drop, -1)));\n",
+            "void drop(void *); void *f(void) __attribute__((malloc(drop, 1UU)));\n",
+            "void drop(void *); int x __attribute__((malloc(drop, 1)));\n",
+        ] {
+            std::fs::write(&path, source).unwrap();
+            assert!(check(path.to_str().unwrap(), None).is_err(), "accepted {source}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn preprocessor_flags_parse_without_shell_splitting() {
         let options = parse_options([
             "check", "-I", "include dir", "-DNAME=one two;$(touch never)",

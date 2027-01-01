@@ -3569,6 +3569,39 @@ fn gnu_empty_attribute_slots_preserve_checked_signatures_and_noreturn() {
 }
 
 #[test]
+fn gnu_malloc_deallocator_attribute_accepts_default_and_equivalent_indexes() {
+    for attr in [
+        "malloc(drop)", "malloc(drop, 1)", "malloc(drop, 1U)", "malloc(drop, 0x1)",
+        "malloc(drop, 01)", "malloc(drop, 1L)", "malloc(drop, +1)", "__malloc__(drop)",
+        "__malloc__(drop, 1UL)",
+    ] {
+        let source = format!(
+            "void drop(void *); void *f(void) __attribute__(({attr}));"
+        );
+        let items = check(&source).unwrap_or_else(|error| panic!("{attr}: {error:?}"));
+        let CheckedItem::Declaration(f) = &items[1] else { panic!("function declaration") };
+        assert_eq!(f.name, "f");
+        assert!(matches!(f.ty, CType::Function { .. }));
+    }
+    for (attr, expected) in [
+        ("malloc(drop, 0)", "malloc deallocator position must be a positive decimal integer"),
+        ("malloc(drop, 00)", "malloc deallocator position must be a positive decimal integer"),
+        ("malloc(drop, 0x0)", "malloc deallocator position must be a positive decimal integer"),
+        ("malloc(drop, -1)", "malloc deallocator position must be a positive decimal integer"),
+        ("malloc(drop, 1UU)", "unsupported numeric literal or suffix"),
+        ("malloc(drop, x)", "malloc deallocator position must be a positive decimal integer"),
+        ("malloc(drop, 1, 2)", "expected ')'"),
+    ] {
+        let source = format!("void drop(void *); void *f(void) __attribute__(({attr}));");
+        let error = check(&source).expect_err(&format!("accepted invalid malloc attribute: {attr}"));
+        assert!(error.message.contains(expected), "{attr}: {error:?}");
+    }
+    let error = check("void drop(void *); int x __attribute__((malloc(drop, 1)));")
+        .expect_err("malloc attribute on an object must reject");
+    assert!(error.message.contains("malloc attribute requires a function declaration"), "{error:?}");
+}
+
+#[test]
 fn gnu_unused_object_attribute_preserves_checked_metadata() {
     let items = check(concat!(
         "static int x __attribute__((unused));",
