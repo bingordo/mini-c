@@ -1146,9 +1146,9 @@ impl<'a> Parser<'a> {
                 // These are optional compiler optimization or diagnostic
                 // promises. Ignoring them is conservative for generated code.
                 "malloc" => {
-                    // GNU malloc(deallocator, ptr-index) is a declaration-only
+                    // GNU malloc(deallocator[, ptr-index]) is a declaration-only
                     // allocation/deallocation annotation, not an ABI change.
-                    // Accept only its documented, explicitly validated form.
+                    // The index defaults to the first parameter when omitted.
                     if !function {
                         return Err(Diagnostic::coded(token.span,
                             DiagnosticCode::SyntaxInvalidDeclaration,
@@ -1165,18 +1165,28 @@ impl<'a> Parser<'a> {
                                 DiagnosticCode::SyntaxInvalidDeclaration,
                                 "malloc deallocator must be a function identifier"));
                         }
-                        self.expect(",")?;
-                        let arg = self.take()?.ok_or_else(|| Diagnostic::coded(
-                            self.eof_span(), DiagnosticCode::SyntaxInvalidDeclaration,
-                            "expected malloc deallocator argument position"
-                        ))?;
-                        if arg.kind != TokenKind::Number ||
-                            !arg.text.bytes().all(|b| b.is_ascii_digit()) ||
-                            arg.text.parse::<usize>().ok().filter(|p| *p > 0).is_none()
-                        {
-                            return Err(Diagnostic::coded(arg.span,
-                                DiagnosticCode::SyntaxInvalidDeclaration,
-                                "malloc deallocator position must be a positive decimal integer"));
+                        if self.peek()?.is_some_and(|t| t.text.as_ref() == ",") {
+                            self.take()?;
+                            if self.peek()?.is_some_and(|t| t.text.as_ref() == "+") {
+                                self.take()?;
+                            }
+                            let arg = self.take()?.ok_or_else(|| Diagnostic::coded(
+                                self.eof_span(), DiagnosticCode::SyntaxInvalidDeclaration,
+                                "expected malloc deallocator argument position"
+                            ))?;
+                            let index = if arg.kind == TokenKind::Number {
+                                crate::integer_literal::decode_integer_literal(arg.text.as_ref())
+                                    .ok()
+                                    .and_then(|literal| usize::try_from(literal.value).ok())
+                                    .filter(|index| *index > 0)
+                            } else {
+                                None
+                            };
+                            if index.is_none() {
+                                return Err(Diagnostic::coded(arg.span,
+                                    DiagnosticCode::SyntaxInvalidDeclaration,
+                                    "malloc deallocator position must be a positive decimal integer"));
+                            }
                         }
                         self.expect(")")?;
                     }
