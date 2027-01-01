@@ -395,4 +395,38 @@ mod tests {
         let and = E::value(CType::int(), K::Binary(BinOp::And, Box::new(lit(0)), Box::new(div)));
         assert_eq!(evaluate(&and, t), Ok(0));
     }
+
+    #[test]
+    fn shift_overflow_wrap_and_invalid_counts() {
+        let t = Target::default();
+        let int = CType::int();
+        let unsigned = CType::Integer { rank: IntRank::Int, unsigned: true };
+        let binary = |op, ty: &CType, lhs: E, rhs: E| {
+            E::value(ty.clone(), K::Binary(op, Box::new(lhs), Box::new(rhs)))
+        };
+        assert_eq!(evaluate(&binary(BinOp::Shl, &int, lit(1), lit(30)), t),
+            Ok(1i128 << 30));
+        assert_eq!(evaluate(&binary(BinOp::Shl, &int, lit(0), lit(31)), t), Ok(0));
+        assert_eq!(evaluate(&binary(BinOp::Shl, &int, lit(1 << 30), lit(2)), t),
+            Err("signed integer overflow in constant expression"));
+        assert_eq!(evaluate(&binary(BinOp::Shl, &int, lit(1), lit(31)), t),
+            Err("signed integer overflow in constant expression"));
+        assert_eq!(evaluate(&binary(BinOp::Shl, &int, lit(1), lit(32)), t),
+            Err("shift count out of range in constant expression"));
+        let negative = E::value(int.clone(), K::Unary(UnOp::Neg, Box::new(lit(1))));
+        assert_eq!(evaluate(&binary(BinOp::Shl, &int, lit(1), negative), t),
+            Err("shift count out of range in constant expression"));
+        let negative_lhs = E::value(int.clone(), K::Unary(UnOp::Neg, Box::new(lit(1))));
+        assert_eq!(evaluate(&binary(BinOp::Shl, &int, negative_lhs, lit(1)), t),
+            Err("left shift of negative signed integer"));
+
+        let unsigned_lhs = |value| E::value(unsigned.clone(), K::Literal(value));
+        assert_eq!(evaluate(&binary(BinOp::Shl, &unsigned,
+            unsigned_lhs(0x40000000), lit(2)), t), Ok(0));
+        assert_eq!(evaluate(&binary(BinOp::Shl, &unsigned,
+            unsigned_lhs(0x40000000), lit(1)), t), Ok(0x80000000));
+        assert_eq!(evaluate(&binary(BinOp::Shl, &unsigned,
+            unsigned_lhs(1), lit(32)), t),
+            Err("shift count out of range in constant expression"));
+    }
 }

@@ -2062,6 +2062,55 @@ int external_only(void) { extern int external; return external; }
 }
 
 #[test]
+fn constant_shift_static_asserts_match_gcc_oracle() {
+    use std::process::Command;
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-shift-const-{}-{}.c", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()));
+    let object = path.with_extension("o");
+    let p = path.to_str().unwrap();
+    let cases = [
+        ("_Static_assert((1 << 30) == 1073741824, \"valid\");\n", true, None),
+        ("_Static_assert((0 << 31) == 0, \"zero high shift\");\n", true, None),
+        ("_Static_assert((0x40000000u << 2) == 0, \"unsigned wrap\");\n", true, None),
+        ("_Static_assert((0x40000000u << 1) == 0x80000000u, \"unsigned\");\n", true, None),
+        ("_Static_assert((1073741824 << 2) == 0, \"overflow\");\n", false,
+         Some("signed integer overflow")),
+        ("_Static_assert((1 << 31) == 0, \"sign\");\n", false,
+         Some("signed integer overflow")),
+        ("_Static_assert((-1 << 1) == -2, \"negative\");\n", false,
+         Some("left shift of negative")),
+        ("_Static_assert((1 << 32) == 0, \"count\");\n", false,
+         Some("shift count out of range")),
+        ("_Static_assert((1 >> -1) == 0, \"negative count\");\n", false,
+         Some("shift count out of range")),
+        ("_Static_assert((1u << 32) == 0, \"unsigned count\");\n", false,
+         Some("shift count out of range")),
+    ];
+    let gcc_available = Command::new("cc").arg("--version").output().is_ok();
+    for (source, valid, message) in cases {
+        std::fs::write(&path, source).unwrap();
+        let actual = check(p, None);
+        assert_eq!(actual.is_ok(), valid, "{source}: {actual:?}");
+        if let Some(message) = message {
+            let failure = actual.unwrap_err();
+            assert!(failure.contains(message), "expected '{message}', got: {failure}");
+        }
+        if gcc_available {
+            let compiled = Command::new("cc")
+                .args(["-std=c11", "-pedantic-errors", "-c", p, "-o"])
+                .arg(&object).output().unwrap();
+            assert_eq!(compiled.status.success(), valid,
+                "GCC diverged for {source}: {}",
+                String::from_utf8_lossy(&compiled.stderr));
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&object);
+}
+
+#[test]
 fn static_assert_checks_block_and_file_scope_conditions() {
     let path = std::env::temp_dir().join(format!("mini-c-static-assert-{}.c", std::process::id()));
     let p = path.to_str().unwrap();

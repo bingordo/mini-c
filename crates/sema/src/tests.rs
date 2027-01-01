@@ -3019,6 +3019,30 @@ fn shift_operators_promote_independently_and_reject_pointer_operands() {
     reject("int a = 1 << 31;", "signed integer overflow");
 }
 
+#[test]
+fn constant_signed_left_shift_overflow_and_counts_match_gcc() {
+    for source in [
+        "_Static_assert((1 << 30) == 1073741824, \"max signed\");",
+        "_Static_assert((0 << 31) == 0, \"max count zero\");",
+        "_Static_assert((0x40000000u << 2) == 0, \"unsigned wraps to zero\");",
+        "_Static_assert((0x40000000u << 1) == 0x80000000u, \"unsigned valid\");",
+        "int a = (1 << 30);",
+        "unsigned b = (0x40000000u << 2);",
+    ] {
+        check(source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+    }
+    for (source, message) in [
+        ("int a = (1073741824 << 2);", "signed integer overflow in constant expression"),
+        ("int a = (1 << 31);", "signed integer overflow in constant expression"),
+        ("int a = (-1 << 1);", "left shift of negative signed integer"),
+        ("int a = (1 << 32);", "shift count out of range in constant expression"),
+        ("int a = (1 >> -1);", "shift count out of range in constant expression"),
+        ("unsigned a = (1u << 32);", "shift count out of range in constant expression"),
+    ] {
+        reject(source, message);
+    }
+}
+
 
 #[test]
 fn compound_bitwise_assignments_validate_lvalues_and_integer_promotions() {
