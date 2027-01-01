@@ -587,9 +587,15 @@ pub fn layout_union_with_pack(
                 return Err("unsupported bit-field type or width");
             }
         }
-        // Unnamed bit-fields carry neither size/alignment nor an initializer
-        // slot in a union, even when their declared type is unsigned int.
-        if unnamed { continue; }
+        // An unnamed bit-field reserves ceil(width/CHAR_BIT) bytes of union
+        // storage, but no initializer slot or alignment requirement, even when
+        // its declared type is wider than the field.
+        if unnamed {
+            if let Some(width) = bit_width {
+                size = size.max((u64::from(width) + 7) / 8);
+            }
+            continue;
+        }
         align = align.max(field_align);
         size = size.max(field_size);
         members.push(StructMember {
@@ -781,6 +787,49 @@ mod tests {
             ("part".into(), union),
         ], Target::default()).unwrap();
         assert_eq!(structure.size_bytes(Target::default()), Some(16));
+    }
+    #[test]
+    fn unnamed_union_bitfields_reserve_storage_extent_without_alignment() {
+        let target = Target::default();
+        let char_ty = CType::Integer { rank: IntRank::Char, unsigned: false };
+        let uint = CType::Integer { rank: IntRank::Int, unsigned: true };
+        let ulong = CType::Integer { rank: IntRank::Long, unsigned: true };
+        for (width, base, pack, expected_size) in [
+            (0u8, uint.clone(), None, 1u64),
+            (9, uint.clone(), None, 2),
+            (17, uint.clone(), None, 3),
+            (32, uint.clone(), None, 4),
+            (33, ulong.clone(), None, 5),
+            (0, uint.clone(), Some(1), 1),
+            (9, uint.clone(), Some(1), 2),
+            (17, uint.clone(), Some(1), 3),
+            (17, uint.clone(), Some(2), 3),
+            (33, ulong.clone(), Some(1), 5),
+        ] {
+            let union = layout_union_with_pack(None, vec![
+                (String::new(), base, Some(width), 1),
+                ("c".into(), char_ty.clone(), None, 1),
+            ], target, pack).unwrap();
+            let CType::Union { members, size, align, .. } = &union else {
+                panic!("union expected");
+            };
+            assert_eq!((*size, *align), (expected_size, 1),
+                "width {width}, pack {pack:?}");
+            assert_eq!(members.len(), 1,
+                "unnamed field must not create an initializer slot");
+            assert_eq!((members[0].name.as_str(), members[0].offset), ("c", 0));
+        }
+        for (pack, expected_align) in [(None, 4), (Some(1), 1), (Some(2), 2)] {
+            let union = layout_union_with_pack(None, vec![
+                (String::new(), uint.clone(), Some(17), 1),
+                ("i".into(), CType::int(), None, 1),
+            ], target, pack).unwrap();
+            let CType::Union { size, align, .. } = &union else {
+                panic!("union expected");
+            };
+            assert_eq!((*size, *align), (4, expected_align),
+                "unnamed width must not raise alignment, pack {pack:?}");
+        }
     }
     #[test]
     fn x86_64_structure_layout_and_tail_padding() {
