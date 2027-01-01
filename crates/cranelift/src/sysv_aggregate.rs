@@ -32,7 +32,7 @@ pub fn classify_aggregate(ty: &CType) -> Result<AggregateAbi, String> {
 fn visit(ty: &CType, offset: u64, slots: &mut [Option<EightbyteClass>]) -> Result<bool, String> {
     match ty.unqualified() {
         CType::Struct { members, .. } | CType::Union { members, .. } => {
-            for member in members {
+            for member in members.iter() {
                 if visit(&member.ty, offset.checked_add(member.offset)
                     .ok_or("aggregate offset overflow")?, slots)? { return Ok(true); }
             }

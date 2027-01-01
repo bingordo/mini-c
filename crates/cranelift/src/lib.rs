@@ -481,7 +481,7 @@ fn static_initializer_bytes(
         match (&init.kind, ty.unqualified()) {
             (CheckedExprKind::Initializer(values), CType::Struct { members, .. }) |
             (CheckedExprKind::Initializer(values), CType::Union { members, .. }) => {
-                for (value, member) in values.iter().zip(members) {
+                for (value, member) in values.iter().zip(members.iter()) {
                     let displacement = usize::try_from(member.offset)
                         .map_err(|_| "oversized struct member offset")?;
                     let at = offset.checked_add(displacement)

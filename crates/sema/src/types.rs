@@ -29,14 +29,14 @@ pub enum CType {
         /// Nominal identity; distinct inline definitions are distinct C types.
         identity: u64,
         tag: Option<String>,
-        members: Vec<StructMember>,
+        members: std::sync::Arc<[StructMember]>,
         size: u64,
         align: u64,
     },
     Union {
         identity: u64,
         tag: Option<String>,
-        members: Vec<StructMember>,
+        members: std::sync::Arc<[StructMember]>,
         size: u64,
         align: u64,
     },
@@ -522,7 +522,7 @@ pub fn layout_struct_with_pack(
     }
     if members.is_empty() { return Err("empty structures are unsupported"); }
     size = align_up(size, align).ok_or("structure size overflow")?;
-    Ok(CType::Struct { identity: 0, tag, members, size, align })
+    Ok(CType::Struct { identity: 0, tag, members: std::sync::Arc::from(members), size, align })
 }
 
 /// C union members all start at byte zero and share the maximum size
@@ -599,7 +599,7 @@ pub fn layout_union_with_pack(
     }
     if members.is_empty() { return Err("empty unions are unsupported"); }
     size = align_up(size, align).ok_or("union size overflow")?;
-    Ok(CType::Union { identity: 0, tag, members, size, align })
+    Ok(CType::Union { identity: 0, tag, members: std::sync::Arc::from(members), size, align })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -881,7 +881,7 @@ mod tests {
     fn recursive_composite_canonicalizes_completed_tag_types() {
         let incomplete = CType::TagRef { kind: TagKind::Struct, name: "Node".into(), identity: 42 };
         let complete = CType::Struct { identity: 42, tag: Some("Node".into()),
-            members: vec![], size: 8, align: 8 };
+            members: std::sync::Arc::from([]), size: 8, align: 8 };
         let old = CType::Pointer(Box::new(incomplete.clone()));
         let new = CType::Pointer(Box::new(complete.clone()));
         assert_eq!(old.composite(&new), Some(new.clone()));
