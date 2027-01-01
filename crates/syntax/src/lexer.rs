@@ -201,9 +201,11 @@ impl<'a> Scanner<'a> {
                 continue;
             }
             if rest.starts_with("/*") {
-                match rest.find("*/") {
+                // The terminator must start after both opener bytes, so the
+                // `*` of `/*/` cannot pair with the opener's `/`.
+                match rest[2..].find("*/") {
                     Some(end) => {
-                        offset += end + 2;
+                        offset += 2 + end + 2;
                         continue;
                     }
                     None => {
@@ -511,6 +513,29 @@ mod tests {
             .unwrap_err()
             .message
             .contains("unterminated"));
+    }
+    #[test]
+    fn comment_terminator_cannot_overlap_opener() {
+        let source = "int before; /*/ not C at all; */ /**/ int actual;";
+        let tokens = scan(source).unwrap();
+        assert_eq!(
+            tokens.iter().map(|t| t.text).collect::<Vec<_>>(),
+            ["int", "before", ";", "int", "actual", ";"]
+        );
+        let int_lo = source.find("int actual").unwrap();
+        assert_eq!(tokens[3].span, Span { lo: int_lo, hi: int_lo + 3 });
+        assert_eq!(tokens[4].span, Span { lo: int_lo + 4, hi: int_lo + 10 });
+
+        let unterminated = "int before; /*/ int actual;";
+        let error = scan(unterminated).unwrap_err();
+        assert_eq!(
+            error.code,
+            crate::diag::DiagnosticCode::LexicalUnterminatedComment
+        );
+        assert_eq!(
+            error.span,
+            Span { lo: 12, hi: unterminated.len() }
+        );
     }
     #[test]
     fn string_tokens_preserve_escapes_and_spans() {
