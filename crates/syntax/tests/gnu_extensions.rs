@@ -49,6 +49,31 @@ fn statement_expression_permissions_and_scope() {
 }
 
 #[test]
+fn standard_flags_select_expected_parser_mode_and_gnu_policy() {
+    use GnuExtensions::*;
+    let extension = "int f(void){__auto_type x=1; return x;}";
+    let marked = "int f(void){return __extension__ ({1;});}";
+    for (flag, expected) in [
+        ("-std=c99", Disabled),
+        ("-std=c11", Disabled),
+        ("-std=c17", Disabled),
+        ("-std=c18", Disabled),
+        ("-std=gnu99", Enabled),
+        ("-std=gnu11", Enabled),
+        ("-std=gnu17", Enabled),
+        ("-std=gnu18", Enabled),
+    ] {
+        let mode = GnuExtensions::from_std_flag(flag).unwrap();
+        assert_eq!(mode, expected, "{flag}");
+        assert_eq!(parse(extension, mode).is_ok(), expected == Enabled, "{flag}");
+        assert!(parse(marked, mode).is_ok(), "{flag}");
+    }
+    for flag in ["-std=c23", "-std=gnu23", "c11", "-std="] {
+        assert!(GnuExtensions::from_std_flag(flag).is_err(), "{flag}");
+    }
+}
+
+#[test]
 fn statement_expression_ast_preserves_scope_and_result() {
     use mini_c_syntax::{ast::{Expr, Stmt}, stream::ExternalItem};
     let src = "int f(void){return ({int x=1; x+=2; ({x;});});}";

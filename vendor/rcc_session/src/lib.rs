@@ -63,6 +63,8 @@ pub enum LanguageStandard {
     C99,
     /// ISO C11 (`__STDC_VERSION__ == 201112L`).
     C11,
+    /// ISO C17/C18 (`__STDC_VERSION__ == 201710L`).
+    C17,
 }
 
 impl LanguageStandard {
@@ -72,6 +74,7 @@ impl LanguageStandard {
         match self {
             Self::C99 => "199901L",
             Self::C11 => "201112L",
+            Self::C17 => "201710L",
         }
     }
 }

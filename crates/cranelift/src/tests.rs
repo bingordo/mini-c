@@ -63,6 +63,88 @@
     }
 
     #[test]
+    fn native_driver_forwards_language_standard_to_shared_cpp_config() {
+        for executable in ["internal", "cc"] {
+            for (flag, expected) in [
+                (None, "-std=c11"),
+                (Some("-std=c11"), "-std=c11"),
+                (Some("-std=gnu11"), "-std=gnu11"),
+                (Some("-std=c99"), "-std=c99"),
+                (Some("-std=gnu99"), "-std=gnu99"),
+                (Some("-std=c17"), "-std=c17"),
+            ] {
+                let mut args = vec![
+                    "--emit-obj".to_owned(), "out.o".to_owned(),
+                    format!("--cpp={executable}"),
+                ];
+                if let Some(flag) = flag { args.push(flag.to_owned()); }
+                args.push("main.c".to_owned());
+                let options = parse_options(args).unwrap();
+                let config = options.cpp.unwrap();
+                assert_eq!(config.executable, std::ffi::OsString::from(executable));
+                assert_eq!(config.args.last(), Some(&std::ffi::OsString::from(expected)),
+                    "{executable} {flag:?}");
+                assert_eq!(options.mode, GnuExtensions::from_std_flag(expected).unwrap(),
+                    "{executable} {flag:?}");
+            }
+        }
+    }
+
+    #[cfg(all(feature = "internal-cpp", target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn native_driver_internal_cpp_uses_selected_standard_predefines() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-native-standard-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c11_path = dir.join("c11.c");
+        let c99_path = dir.join("c99.c");
+        std::fs::write(&c11_path, concat!(
+            "#if __STDC_VERSION__ < 201112L\n",
+            "#error requested C11 not active\n",
+            "#endif\n",
+            "int c11_ok = __STDC_VERSION__ == 201112L;\n",
+        )).unwrap();
+        std::fs::write(&c99_path, concat!(
+            "#if __STDC_VERSION__ != 199901L\n",
+            "#error requested C99 not active\n",
+            "#endif\n",
+            "int c99_ok = __STDC_VERSION__ == 199901L;\n",
+        )).unwrap();
+        for (path, flag, expected_version) in [
+            (&c11_path, None, "201112L"),
+            (&c11_path, Some("-std=c11"), "201112L"),
+            (&c11_path, Some("-std=gnu11"), "201112L"),
+            (&c99_path, Some("-std=c99"), "199901L"),
+        ] {
+            let mut args = vec![
+                "--emit-obj".to_owned(), dir.join("out.o").to_string_lossy().into_owned(),
+                "--cpp=internal".to_owned(), "-nostdinc".to_owned(),
+            ];
+            if let Some(flag) = flag { args.push(flag.to_owned()); }
+            args.push(path.to_string_lossy().into_owned());
+            let options = parse_options(args).unwrap();
+            let config = options.cpp.as_ref().unwrap();
+            assert_eq!(config.args.last(),
+                Some(&std::ffi::OsString::from(flag.unwrap_or("-std=c11"))));
+            let output = preprocess::file(Path::new(&options.source), config).unwrap();
+            assert!(output.contains(expected_version), "{flag:?}: {output}");
+        }
+        let rejected = parse_options([
+            "--emit-obj".to_owned(), dir.join("out.o").to_string_lossy().into_owned(),
+            "--cpp=internal".to_owned(), "-nostdinc".to_owned(),
+            "-std=c99".to_owned(), c11_path.to_string_lossy().into_owned(),
+        ]).unwrap();
+        let error = preprocess::file(
+            Path::new(&rejected.source), rejected.cpp.as_ref().unwrap(),
+        ).unwrap_err();
+        assert!(format!("{error}").contains("requested C11 not active"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn common_cpp_flags_parse_for_object_emitter() {
         let opts = parse_options([
             "--emit-obj", "output with spaces.o",

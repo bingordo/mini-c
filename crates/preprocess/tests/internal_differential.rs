@@ -19,6 +19,10 @@ enum ReferenceMode {
     StrictC99,
     CommandLineRedefinition,
     Gnu99,
+    StrictC11,
+    Gnu11,
+    StrictC17,
+    Gnu17,
 }
 
 fn compare(fixture: &str, flags: &[&str]) {
@@ -44,21 +48,29 @@ fn compare_mode(fixture: &str, flags: &[&str], mode: ReferenceMode) {
             format!("-I{}", dir.join("inc folder").display()))))
         .chain(flags.iter().map(OsString::from)).collect();
     // Keep ISO C99 fixtures strict. Explicit GNU compatibility fixtures use
-    // GNU99 instead. Only the reference compilers receive dialect switches.
+    // GNU99 instead. Only the reference compilers receive dialect switches
+    // unless the fixture already selects its standard explicitly.
     let mut reference_args = args.clone();
-    reference_args.push(OsString::from(match mode {
-        ReferenceMode::Gnu99 => "-std=gnu99",
-        _ => "-std=c99",
-    }));
+    if !flags.iter().any(|flag| flag.starts_with("-std=")) {
+        reference_args.push(OsString::from(match mode {
+            ReferenceMode::Gnu99 => "-std=gnu99",
+            ReferenceMode::Gnu11 => "-std=gnu11",
+            ReferenceMode::StrictC11 => "-std=c11",
+            ReferenceMode::Gnu17 => "-std=gnu17",
+            ReferenceMode::StrictC17 => "-std=c17",
+            _ => "-std=c99",
+        }));
+    }
     // Both GCC and Clang diagnose consecutive non-identical -DNAME
     // definitions under -pedantic-errors, even though they still produce
     // a final expanded token stream. That deliberately non-normative
     // driver-compatibility fixture uses -pedantic (warnings only), while
-    // every ISO C99 source conformance fixture stays fail-on-diagnostics.
+    // every ISO C source conformance fixture stays fail-on-diagnostics.
     match mode {
-        ReferenceMode::StrictC99 => reference_args.push(OsString::from("-pedantic-errors")),
+        ReferenceMode::StrictC99 | ReferenceMode::StrictC11 | ReferenceMode::StrictC17 =>
+            reference_args.push(OsString::from("-pedantic-errors")),
         ReferenceMode::CommandLineRedefinition => reference_args.push(OsString::from("-pedantic")),
-        ReferenceMode::Gnu99 => {},
+        ReferenceMode::Gnu99 | ReferenceMode::Gnu11 | ReferenceMode::Gnu17 => {},
     }
     let external = file(Path::new(&path), &Config {
         executable: OsString::from("cc"), args: reference_args.clone(),
@@ -86,6 +98,36 @@ fn compare_mode(fixture: &str, flags: &[&str], mode: ReferenceMode) {
             if e.kind() == std::io::ErrorKind::NotFound => {},
         Err(error) => panic!("Clang rejected fixture: {error:?}\n{fixture}"),
     }
+}
+
+#[test]
+fn language_standard_predefines_match_reference_compilers() {
+    let c11_probe = concat!(
+        "#if __STDC_VERSION__ < 201112L\n",
+        "#error requested C11 not active\n",
+        "#endif\n",
+        "int c11_ok = __STDC_VERSION__ == 201112L;\n",
+    );
+    compare_mode(c11_probe, &["-std=c11"], ReferenceMode::StrictC11);
+    compare_mode(c11_probe, &["-std=gnu11"], ReferenceMode::Gnu11);
+
+    let c99_probe = concat!(
+        "#if __STDC_VERSION__ != 199901L\n",
+        "#error requested C99 not active\n",
+        "#endif\n",
+        "int c99_ok = __STDC_VERSION__ == 199901L;\n",
+    );
+    compare_mode(c99_probe, &["-std=c99"], ReferenceMode::StrictC99);
+    compare_mode(c99_probe, &["-std=gnu99"], ReferenceMode::Gnu99);
+
+    let c17_probe = concat!(
+        "#if __STDC_VERSION__ != 201710L\n",
+        "#error requested C17 not active\n",
+        "#endif\n",
+        "int c17_ok = __STDC_VERSION__ == 201710L;\n",
+    );
+    compare_mode(c17_probe, &["-std=c17"], ReferenceMode::StrictC17);
+    compare_mode(c17_probe, &["-std=gnu17"], ReferenceMode::Gnu17);
 }
 
 #[test]

@@ -208,7 +208,7 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options, Stri
     if paths.is_empty() { return Err("no input files provided".into()); }
     let mut cpp = cpp.finish()?;
     if let Some(config)=&mut cpp {
-        if config.executable!="internal" && config.executable!="internal-stream" {config.args.push(std_flag.into());}
+        config.args.push(std_flag.into());
     }
     Ok(Options { cpp, max_errors, warnings, mode, paths })
 }
