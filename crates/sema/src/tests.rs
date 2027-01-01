@@ -2208,6 +2208,59 @@ fn named_tags_have_separate_block_scopes() {
 }
 
 #[test]
+fn prototype_and_definition_parameter_tags_have_correct_scope() {
+    reject(
+        "int f(struct Hidden *); int f(struct Hidden *);",
+        "conflicting declaration",
+    );
+    check("struct Hidden; int f(struct Hidden *); int f(struct Hidden *);").unwrap();
+    check("int f(struct Same *, struct Same *);").unwrap();
+    check("int f(struct Separate *); int g(union Separate *);").unwrap();
+    check("enum E { A }; int fe(enum E *); int fe(enum E *);").unwrap();
+    check("typedef struct S S; struct S { int x; }; int fs(S *); int fs(S *);").unwrap();
+    check("struct T; int ft(struct T *); struct T { int x; }; int ft(struct T *);").unwrap();
+    check("int f(struct R *, struct R { int x; } *);").unwrap();
+    check("int f(struct R { int x; } *, struct R *);").unwrap();
+    reject(
+        "int f(struct R { int x; } *, struct R { int y; } *);",
+        "redefinition of aggregate tag",
+    );
+    reject(
+        "typedef int TF(struct P *); typedef int TF(struct P *);",
+        "conflicting declaration",
+    );
+    reject(
+        "int (*fp)(struct P *); int (*fp)(struct P *);",
+        "conflicting declaration",
+    );
+    check("int (*fp)(struct P *, struct P *);").unwrap();
+    reject(
+        "int (*nested(struct A *))(struct B *); int (*nested(struct A *))(struct B *);",
+        "conflicting declaration",
+    );
+    check("int (*nested(struct A *))(struct B *); int other(union A *, union B *);").unwrap();
+    check(
+        "int f(void){ struct L { int x; }; int (*p)(struct L *) = 0; int (*q)(struct L *) = 0; p = q; return 0; }",
+    ).unwrap();
+    reject(
+        "int f(void){ int (*p)(struct L *) = 0; int (*q)(struct L *) = 0; p = q; return 0; }",
+        "incompatible assignment",
+    );
+    check(
+        "_Static_assert(sizeof(int (*)(struct Q *)) == sizeof(void *), \"q\"); union Q { int y; };",
+    ).unwrap();
+    check("int f(struct A { int x; } *p) { return p->x; }").unwrap();
+    check("int f(struct B *p) { struct B { int x; }; struct B v = {1}; return p->x + v.x; }")
+        .unwrap();
+    check("int f(struct C *p) { return 0; } int g(union C *p);").unwrap();
+    reject(
+        "int f(struct D *p) { return 0; } int f(struct D *p);",
+        "conflicting declaration",
+    );
+    check("struct D; int f(struct D *p) { return 0; } int f(struct D *p);").unwrap();
+}
+
+#[test]
 fn enumerators_constant_expressions_and_scope() {
     let items=check("enum Kind { First, Second=7, Third=Second+2, Negative=-1 }; enum Kind value=Third;").unwrap();
     assert!(matches!(items[0], CheckedItem::Tag));

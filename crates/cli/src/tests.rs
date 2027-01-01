@@ -814,6 +814,36 @@
     }
 
     #[test]
+    fn cli_prototype_tag_scopes_reject_conflicting_and_accept_visible_tags() {
+        let path = std::env::temp_dir().join(format!(
+            "mini-c-prototype-tags-{}.c", std::process::id(),
+        ));
+        let cases = [
+            ("int f(struct Hidden *);\nint f(struct Hidden *);\n", Some(":2:5:")),
+            ("struct Hidden;\nint f(struct Hidden *);\nint f(struct Hidden *);\n", None),
+            ("int f(struct Same *, struct Same *);\n", None),
+            ("int f(struct C *p) { return 0; }\nint g(union C *p);\n", None),
+            (
+                "int f(struct D *p) { return 0; }\nint f(struct D *p);\n",
+                Some("conflicting declaration"),
+            ),
+        ];
+        for (source, expected) in cases {
+            std::fs::write(&path, source).unwrap();
+            let result = check(path.to_str().unwrap(), None);
+            match expected {
+                Some(fragment) => {
+                    let error = result.unwrap_err();
+                    assert!(error.contains(fragment), "{source}: {error}");
+                    assert!(error.contains("conflicting declaration of 'f'"), "{source}: {error}");
+                }
+                None => assert!(result.is_ok(), "{source}: {result:?}"),
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn cli_rejects_missing_enum_cast_with_type_name_diagnostic() {
         let path = std::env::temp_dir().join(format!(
             "mini-c-enum-cast-invalid-{}.c", std::process::id(),

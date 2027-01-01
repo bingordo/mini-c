@@ -2,7 +2,7 @@
 //! Definitions returning a function pointer use the params of the declared
 //! function, not the nested function pointer's abstract prototype.
 use mini_c_syntax::{
-    ast::{Type, Stmt},
+    ast::{TagKind, Type, Stmt},
     parser::Parser,
     stream::{ExternalItem, ItemSource},
 };
@@ -65,6 +65,41 @@ fn abstract_prototype_and_typedef_callback_declarators_remain_legal() {
         else { panic!("definition"); };
     assert_eq!(def.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["x", "cb"]);
     assert_eq!(def.result, Type::Alias("Callback".into()));
+    assert!(parser.next_item().unwrap().is_none());
+}
+
+#[test]
+fn prototype_tag_parameters_preserve_issue_witness_and_nested_shapes() {
+    let mut parser = Parser::new(concat!(
+        "int f(struct Hidden *); int f(struct Hidden *);",
+        "int (*g(struct Outer *))(struct Inner *);",
+    ));
+    let hidden = Type::Pointer(Box::new(Type::TagRef(TagKind::Struct, "Hidden".into())));
+    for _ in 0..2 {
+        let ExternalItem::Declaration(proto) = parser.next_item().unwrap().expect("prototype")
+            else { panic!("prototype"); };
+        assert_eq!(proto.name, "f");
+        assert_eq!(proto.ty, Type::Function {
+            result: Box::new(Type::Int),
+            params: vec![hidden.clone()],
+        });
+    }
+    let ExternalItem::Declaration(nested) = parser.next_item().unwrap().expect("nested prototype")
+        else { panic!("nested prototype"); };
+    assert_eq!(nested.name, "g");
+    assert_eq!(nested.ty, Type::Function {
+        result: Box::new(Type::Pointer(Box::new(Type::Function {
+            result: Box::new(Type::Int),
+            params: vec![Type::Pointer(Box::new(Type::TagRef(
+                TagKind::Struct,
+                "Inner".into(),
+            )))],
+        }))),
+        params: vec![Type::Pointer(Box::new(Type::TagRef(
+            TagKind::Struct,
+            "Outer".into(),
+        )))],
+    });
     assert!(parser.next_item().unwrap().is_none());
 }
 
