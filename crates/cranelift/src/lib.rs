@@ -1119,6 +1119,17 @@ impl Compiler {
     }
 
     fn define(&mut self, function: CheckedFunction) -> Result<()> {
+        let name = function.name.clone();
+        let (id, mut ctx) = self.compile_function(function)?;
+        self.module.define_function(id, &mut ctx)
+            .map_err(|e| format!("compiling '{name}': {e}"))?;
+        Ok(())
+    }
+
+    /// Lower one checked function to finalized CLIF and declare its module id.
+    fn compile_function(
+        &mut self, function: CheckedFunction,
+    ) -> Result<(FuncId, cranelift_codegen::Context)> {
         // C99 __func__ is a separately addressable, function-scope
         // static const char array, not an interned string literal. Reserve
         // exactly one private data object per function before lowering
@@ -1269,9 +1280,7 @@ impl Compiler {
             builder.seal_all_blocks();
             builder.finalize(config);
         }
-        self.module.define_function(id, &mut ctx)
-            .map_err(|e| format!("compiling '{}': {e}", function.name))?;
-        Ok(())
+        Ok((id, ctx))
     }
 
     /// Resolve late-completed file-scope tags before final ELF data layout.
@@ -3287,10 +3296,12 @@ impl Lower<'_> {
                 // Static storage was initialized in the object file, not
                 // at the declaration's runtime control-flow position.
                 if *storage == StorageClass::Static { return Ok(true); }
-                self.bind(b, name, ty, None)?;
                 if let Some(initializer) = initializer {
+                    self.bind_storage(b, name, ty)?;
                     let address = self.object_address(b, name)?;
                     self.initialize_object(b, address, ty, initializer)?;
+                } else {
+                    self.bind(b, name, ty, None)?;
                 }
                 Ok(true)
             }
@@ -3464,6 +3475,58 @@ impl Lower<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn clif_for_first_function(source: &str) -> String {
+        let mut parser = Parser::new(source);
+        let mut checker = Checker::new(Target::default()).expect("checker");
+        let function = loop {
+            let item = parser.next_item().expect("parse").expect("function item");
+            if let CheckedItem::Function(function) = checker.check_item(item).expect("check") {
+                break function;
+            }
+        };
+        checker.finish_translation_unit().expect("finish check");
+        let mut compiler = Compiler::new().expect("compiler");
+        let (_, ctx) = compiler.compile_function(function).expect("lower function");
+        ctx.func.to_string()
+    }
+
+    fn clif_opcode_count(clif: &str, opcode: &str) -> usize {
+        clif.lines().filter(|line| {
+            let line = line.split(';').next().unwrap_or("").trim();
+            let text = line.split_once('=').map_or(line, |(_, rhs)| rhs.trim());
+            let operation = text.split_whitespace().next().unwrap_or("");
+            operation == opcode
+                || operation.strip_prefix(opcode)
+                    .is_some_and(|suffix| suffix.starts_with('.'))
+        }).count()
+    }
+
+    #[test]
+    fn initialized_scalar_locals_do_not_emit_redundant_zero_stores() {
+        let clif = clif_for_first_function(
+            "int f(int x){ int a=x; int b=x; int c=x; int d=x; return a+b+c+d; }",
+        );
+        assert_eq!(clif_opcode_count(&clif, "store"), 5, "{clif}");
+        assert_eq!(clif_opcode_count(&clif, "stack_addr"), 13, "{clif}");
+
+        let mixed = clif_for_first_function(
+            "int f(int x){ int a=x; int *p=&a; double d=1.5; float q=2.0f; \
+             return a+*p+(int)d+(int)q; }",
+        );
+        assert_eq!(clif_opcode_count(&mixed, "store"), 5, "{mixed}");
+    }
+
+    #[test]
+    fn uninitialized_scalar_keeps_deterministic_zero_store() {
+        let uninitialized = clif_for_first_function("int f(void){ int a; return a; }");
+        assert_eq!(clif_opcode_count(&uninitialized, "store"), 1, "{uninitialized}");
+
+        let mixed = clif_for_first_function(
+            "int f(int x){ int a; int b=x; return a+b; }",
+        );
+        assert_eq!(clif_opcode_count(&mixed, "store"), 3, "{mixed}");
+    }
 
     #[test]
     fn gnu_overaligned_static_objects_preserve_elf_alignment() {
