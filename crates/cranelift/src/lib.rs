@@ -329,6 +329,7 @@ struct KnownData {
     id: DataId,
     ty: CType,
     linkage: Linkage,
+    writable: bool,
     thread_local: bool,
     initialized: Option<Vec<u8>>,
     address_of: Option<(String, i64)>,
@@ -809,6 +810,7 @@ impl Compiler {
             Some(bytes[..usize::try_from(size).map_err(|_| "oversized global object")?].to_vec())
             }
         } else { None };
+        let writable = !decl.ty.is_const_object();
         let thread_local = decl.storage.is_thread_local();
         let tentative = decl.storage.linkage_storage() != StorageClass::Extern && initialized.is_none();
         if let Some(data) = self.data.get_mut(&name) {
@@ -817,6 +819,9 @@ impl Compiler {
             };
             if data.linkage != decl.linkage || data.thread_local != thread_local {
                 return Err(format!("conflicting global object linkage '{name}'"));
+            }
+            if data.writable != writable {
+                return Err(format!("conflicting global object qualification '{name}'"));
             }
             data.ty = composite;
             if initialized.is_some() && data.initialized.is_some() {
@@ -835,7 +840,7 @@ impl Compiler {
                 } else {
                     ClLinkage::Export
                 };
-                self.module.declare_data(&name, linkage, true, thread_local)
+                self.module.declare_data(&name, linkage, data.writable, thread_local)
                     .map_err(|e| format!("upgrading global '{name}': {e}"))?;
             }
             return Ok(());
@@ -849,10 +854,11 @@ impl Compiler {
         } else {
             ClLinkage::Import
         };
-        let id = self.module.declare_data(decl.asm_label.as_deref().unwrap_or(&name), linkage, true, thread_local)
-            .map_err(|e| format!("declaring global '{name}': {e}"))?;
+        let id = self.module.declare_data(
+            decl.asm_label.as_deref().unwrap_or(&name), linkage, writable, thread_local,
+        ).map_err(|e| format!("declaring global '{name}': {e}"))?;
         self.data.insert(name, KnownData {
-            id, ty: decl.ty, linkage: decl.linkage, thread_local, initialized,
+            id, ty: decl.ty, linkage: decl.linkage, writable, thread_local, initialized,
             address_of, string_address, aggregate_relocations, tentative,
         });
         Ok(())
@@ -1311,7 +1317,13 @@ impl Compiler {
                 let size = completed.size_bytes(Target::default())
                     .ok_or_else(|| format!("incomplete global object '{name}'"))?;
                 let size = usize::try_from(size).map_err(|_| format!("oversized global object '{name}'"))?;
-                desc.define_zeroinit(size);
+                if data.writable || data.thread_local {
+                    desc.define_zeroinit(size);
+                } else {
+                    // cranelift-object always puts define_zeroinit in .bss;
+                    // read-only zero objects belong in .rodata like GCC.
+                    desc.define(vec![0u8; size].into_boxed_slice());
+                }
             }
             // Keep global object alignment consistent with stack-object layout.
             // Cranelift expects alignment in bytes, unlike stack-slot log2 alignment.

@@ -557,3 +557,147 @@ fn enum_tag_and_atomic_casts_match_typedef_codegen_and_gcc() {
     fs::remove_dir_all(dir).unwrap();
     assert!(run.success());
 }
+
+const CONST_DATA_FIXTURE: &str = r#"
+    const int k = 7;
+    int rw = 8;
+    const int *ptr = &k;
+    int * const cptr = &rw;
+    const int arr[3] = {1, 2, 3};
+    const char msg[] = "hello";
+    const char * const cstr = msg;
+    const char * const lit = "world";
+    struct Pair { int x; int y; };
+    const struct Pair pair = {4, 5};
+    struct MutablePair { int x; const int y; };
+    struct MutablePair mpair = {6, 7};
+    struct TextRecord { const char *text; int count; };
+    const struct TextRecord trec = {"world", 5};
+    const char * const names[2] = {"alpha", "beta"};
+    const char * mutable_names[2] = {"gamma", "delta"};
+    int mrw[2] = {8, 9};
+    const int kz;
+    int bss;
+    volatile int vol = 10;
+    const volatile int cvol = 11;
+    _Thread_local int tls_rw = 12;
+    _Thread_local const int tls_ro = 13;
+    _Thread_local int tls_bss;
+    _Thread_local const int tls_ro_bss;
+    extern const int deferred_const;
+    const int deferred_const = 14;
+    extern int * const deferred_cptr;
+    int * const deferred_cptr = &rw;
+    int main(void) {
+        if (k != 7 || rw != 8 || *ptr != 7 || *cptr != 8) return 1;
+        if (arr[2] != 3 || msg[4] != 'o' || cstr[0] != 'h' || lit[4] != 'd') return 2;
+        if (pair.x + pair.y != 9 || mpair.x + mpair.y != 13) return 3;
+        if (trec.text[4] != 'd' || trec.count != 5) return 4;
+        if (names[1][0] != 'b' || mutable_names[1][0] != 'd') return 5;
+        if (mrw[1] != 9 || kz != 0 || bss != 0 || vol != 10 || cvol != 11) return 6;
+        if (tls_rw != 12 || tls_ro != 13 || tls_bss != 0 || tls_ro_bss != 0) return 7;
+        if (deferred_const != 14 || *deferred_cptr != 8) return 8;
+        rw = 10;
+        if (*cptr != 10) return 9;
+        ptr = &rw;
+        if (*ptr != 10) return 10;
+        mutable_names[0] = msg;
+        if (mutable_names[0][0] != 'h') return 11;
+        vol = 15;
+        if (vol != 15) return 12;
+        bss = 16;
+        if (bss != 16) return 13;
+        return 0;
+    }
+"#;
+
+#[test]
+fn const_objects_use_readonly_sections_and_mutable_objects_stay_writable() {
+    use object::{Object, ObjectSection, ObjectSymbol};
+    let bytes = compile_source(CONST_DATA_FIXTURE).expect("compile const-section fixture");
+    let elf = object::File::parse(bytes.as_slice()).expect("valid ELF");
+    let check = |name: &str, expected_section: &str, expected_write: Option<bool>| {
+        let symbol = elf.symbols()
+            .find(|symbol| symbol.name().ok() == Some(name))
+            .unwrap_or_else(|| panic!("missing symbol '{name}'"));
+        let section = elf.section_by_index(symbol.section_index().unwrap())
+            .unwrap_or_else(|_| panic!("missing section for '{name}'"));
+        assert_eq!(section.name().unwrap(), expected_section, "symbol '{name}'");
+        if let Some(expected_write) = expected_write {
+            let flags = match section.flags() {
+                object::SectionFlags::Elf { sh_flags, .. } => sh_flags.0,
+                other => panic!("unexpected section flags for '{name}': {other:?}"),
+            };
+            assert_eq!(
+                flags & object::elf::SHF_WRITE.0 != 0, expected_write,
+                "writability of section for '{name}'"
+            );
+        }
+    };
+    for (name, section) in [
+        ("k", ".rodata"),
+        ("arr", ".rodata"),
+        ("msg", ".rodata"),
+        ("pair", ".rodata"),
+        ("kz", ".rodata"),
+        ("cvol", ".rodata"),
+        ("deferred_const", ".rodata"),
+    ] {
+        check(name, section, Some(false));
+    }
+    for (name, section) in [
+        ("rw", ".data"),
+        ("ptr", ".data"),
+        ("mpair", ".data"),
+        ("mrw", ".data"),
+        ("mutable_names", ".data"),
+        ("vol", ".data"),
+    ] {
+        check(name, section, Some(true));
+    }
+    check("bss", ".bss", Some(true));
+    for (name, section) in [
+        ("cptr", ".data.rel.ro"),
+        ("cstr", ".data.rel.ro"),
+        ("lit", ".data.rel.ro"),
+        ("trec", ".data.rel.ro"),
+        ("names", ".data.rel.ro"),
+        ("deferred_cptr", ".data.rel.ro"),
+    ] {
+        check(name, section, None);
+    }
+    for (name, section) in [
+        ("tls_rw", ".tdata"),
+        ("tls_ro", ".tdata"),
+        ("tls_bss", ".tbss"),
+        ("tls_ro_bss", ".tbss"),
+    ] {
+        check(name, section, None);
+    }
+    assert!(elf.section_by_name(".rela.data").expect(".rela.data").size() > 0);
+    assert!(elf.section_by_name(".rela.data.rel.ro").expect(".rela.data.rel.ro").size() > 0);
+}
+
+#[test]
+fn const_objects_link_and_run_with_readonly_relocations() {
+    use std::process::Command;
+    let object = compile_source(CONST_DATA_FIXTURE).expect("compile const-section fixture");
+    let dir = std::env::temp_dir().join(format!(
+        "minic-const-sections-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("native.o"), object).unwrap();
+    let link = Command::new("cc").current_dir(&dir)
+        .args(["native.o", "-o", "native"])
+        .output().unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(dir.join("native")).output().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(
+        run.status.success(),
+        "const fixture runtime check failed: {:?} {}",
+        run.status, String::from_utf8_lossy(&run.stderr)
+    );
+}
