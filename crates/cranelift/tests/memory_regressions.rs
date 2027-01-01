@@ -701,3 +701,44 @@ fn const_objects_link_and_run_with_readonly_relocations() {
         run.status, String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn initialized_local_initializers_and_self_addresses_run_correctly() {
+    use std::process::Command;
+    let source = r#"
+        struct Node { struct Node *self; int value; };
+        struct Pair { int a; int b; };
+        int check(int x) {
+            int a = x;
+            int *p = &a;
+            struct Node node = { &node, x + 1 };
+            struct Pair pair = { .a = x };
+            const char *s = "ok";
+            float f = 2.5f;
+            volatile int v = x;
+            return a == x && *p == x && node.self == &node
+                && node.value == x + 1 && pair.a == x && pair.b == 0
+                && s[1] == 'k' && f == 2.5f && v == x;
+        }
+        int main(void) { return check(5) ? 0 : 1; }
+    "#;
+    let object = compile_source(source).expect("compile initialized-local fixture");
+    let dir = std::env::temp_dir().join(format!(
+        "minic-initialized-locals-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("native.o"), object).unwrap();
+    let link = Command::new("cc").current_dir(&dir)
+        .args(["native.o", "-o", "native"])
+        .output().unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(dir.join("native")).output().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(
+        run.status.success(),
+        "initialized-local runtime check failed: {:?} {}",
+        run.status, String::from_utf8_lossy(&run.stderr)
+    );
+}
