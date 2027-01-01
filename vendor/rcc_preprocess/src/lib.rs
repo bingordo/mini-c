@@ -207,6 +207,8 @@ pub struct Preprocessor<'a> {
     pack_events: Vec<(usize, PackPragmaEvent)>,
     /// Expansion state for the `__COUNTER__` predefined extension.
     pub counter: Cell<u32>,
+    /// Per-compilation-unit cache for `#if` evaluator synthetic sources.
+    if_eval_sources: if_eval::IfEvalSourceCache,
     /// Cumulative preprocessing token-visits, shared across nested macro
     /// rescans, argument expansion and included headers.
     expansion_steps: Cell<usize>,
@@ -289,6 +291,7 @@ impl<'a> Preprocessor<'a> {
             track_pack_events: false,
             pack_events: Vec::new(),
             counter: Cell::new(0),
+            if_eval_sources: if_eval::IfEvalSourceCache::default(),
             expansion_steps: Cell::new(0),
             expansion_step_limit: 64_000_000,
             synthetic_bytes: Cell::new(0),
@@ -2247,11 +2250,26 @@ impl<'a> Preprocessor<'a> {
                 .map(std::path::Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."))
         };
-        let include_paths = include::include_search_paths_for_options(&self.session.opts);
+        let gnu_va_args_elision = self.session.opts.gnu_va_args_elision;
+        let opts = &self.session.opts;
+        let mut include_paths: Option<Vec<PathBuf>> = None;
         let mut has_include = |name: &str, system: bool, _span: Span| {
-            include::resolve_header(name, system, &current_dir, &include_paths).is_some()
+            let include_paths = include_paths
+                .get_or_insert_with(|| include::include_search_paths_for_options(opts));
+            include::resolve_header(name, system, &current_dir, include_paths).is_some()
         };
-        let raw = self.eval_conditional_with_has_include(tail, Some(&mut has_include))?;
+        let raw = Self::eval_conditional_fields(
+            &self.session.source_map,
+            &mut self.session.interner,
+            &mut self.session.handler,
+            &self.macros,
+            &self.line_overrides,
+            &self.counter,
+            &mut self.if_eval_sources,
+            gnu_va_args_elision,
+            tail,
+            Some(&mut has_include),
+        )?;
         Some(raw != 0)
     }
 
@@ -2300,20 +2318,51 @@ impl<'a> Preprocessor<'a> {
     ) -> Option<i128> {
         let sm_arc = Arc::clone(&self.session.source_map);
         let gnu_va_args_elision = self.session.opts.gnu_va_args_elision;
-        let options =
-            if_eval::EvalOptions { gnu_va_args_elision, has_include, counter: Some(&self.counter) };
-        match if_eval::eval_if(
-            condition,
+        Self::eval_conditional_fields(
             &sm_arc,
             &mut self.session.interner,
             &mut self.session.handler,
             &self.macros,
             &self.line_overrides,
+            &self.counter,
+            &mut self.if_eval_sources,
+            gnu_va_args_elision,
+            condition,
+            has_include,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_conditional_fields<'probe>(
+        source_map: &Arc<std::sync::RwLock<rcc_span::SourceMap>>,
+        interner: &mut rcc_span::Interner,
+        handler: &mut rcc_errors::Handler,
+        macros: &macros::MacroTable,
+        line_overrides: &LineMap,
+        counter: &Cell<u32>,
+        if_eval_sources: &mut if_eval::IfEvalSourceCache,
+        gnu_va_args_elision: bool,
+        condition: &[PpToken],
+        has_include: Option<&'probe mut if_eval::HasIncludeProbe<'probe>>,
+    ) -> Option<i128> {
+        let options = if_eval::EvalOptions {
+            gnu_va_args_elision,
+            has_include,
+            counter: Some(counter),
+        };
+        match if_eval::eval_if_with_sources(
+            condition,
+            source_map,
+            interner,
+            handler,
+            macros,
+            line_overrides,
             options,
+            if_eval_sources,
         ) {
             Ok(v) => Some(v),
             Err(diag) => {
-                self.session.handler.emit(&diag);
+                handler.emit(&diag);
                 None
             }
         }
@@ -4417,6 +4466,116 @@ dead1
             "`__has_include` probes must not record include dependencies"
         );
         assert!(cap.diagnostics().is_empty(), "unexpected diagnostics: {:?}", cap.diagnostics());
+    }
+
+    #[test]
+    fn literal_only_conditions_do_not_register_synthetic_sources() {
+        const CONDITIONS: usize = 4_096;
+        let mut src = String::new();
+        for _ in 0..CONDITIONS {
+            src.push_str("#if 1\nok\n#endif\n");
+        }
+        let invalid_line = src.lines().count() + 1;
+        src.push_str("#if 1 2\n#endif\n");
+        let baseline = {
+            let (mut sess, id, cap) = seed("int base;\n");
+            let mut pp = Preprocessor::new(&mut sess);
+            let out = pp.run(id);
+            assert!(cap.diagnostics().is_empty());
+            assert!(!out.is_empty());
+            let count = pp.session.source_map.read().unwrap().files().count();
+            count
+        };
+        let (mut sess, id, cap) = seed(&src);
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        let after = pp.session.source_map.read().unwrap().files().count();
+
+        assert_eq!(
+            after, baseline,
+            "literal-only #if conditions must not add source-file entries"
+        );
+        assert_eq!(
+            out.iter().filter(|tok| matches!(tok.kind, PpTokenKind::Ident)).count(),
+            CONDITIONS,
+            "literal conditions must keep their active branches"
+        );
+        let diags = cap.diagnostics();
+        assert_eq!(diags.len(), 1, "expected one malformed-condition diagnostic: {diags:?}");
+        let span = diags[0].labels[0].span;
+        assert_eq!(span.file, id, "diagnostic must stay in the real source");
+        let map = pp.session.source_map.read().unwrap();
+        assert_eq!(
+            map.lookup_line_col(span.file, span.lo).line as usize,
+            invalid_line,
+            "diagnostic line mapping must survive repeated conditions"
+        );
+    }
+
+    #[test]
+    fn computed_conditions_share_one_synthetic_source_and_keep_locations() {
+        const CONDITIONS: usize = 512;
+        let mut src = String::from("#define PRESENT 1\n");
+        for i in 0..CONDITIONS {
+            match i % 4 {
+                0 => src.push_str(
+                    "#if defined(PRESENT)\nA\n#else\n#error present macro was missed\n#endif\n",
+                ),
+                1 => src.push_str(
+                    "#if defined(MISSING)\n#error missing macro was reported defined\n#else\nB\n#endif\n",
+                ),
+                2 => src.push_str(
+                    "#if MISSING\n#error undefined identifier was nonzero\n#else\nC\n#endif\n",
+                ),
+                _ => src.push_str(
+                    "#if __has_include(<stddef.h>)\nD\n#else\n#error compiler stddef was not found\n#endif\n",
+                ),
+            }
+        }
+        let invalid_line = src.lines().count() + 1;
+        src.push_str("#if 1 2\n#endif\n");
+        let baseline = {
+            let (mut sess, id, cap) = seed("int base;\n");
+            let mut pp = Preprocessor::new(&mut sess);
+            let out = pp.run(id);
+            assert!(cap.diagnostics().is_empty());
+            assert!(!out.is_empty());
+            let count = pp.session.source_map.read().unwrap().files().count();
+            count
+        };
+        let (mut sess, id, cap) = seed(&src);
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        let after = pp.session.source_map.read().unwrap().files().count();
+
+        assert_eq!(
+            after,
+            baseline + 1,
+            "all evaluated conditions must share one synthetic source file"
+        );
+        let map = pp.session.source_map.read().unwrap();
+        let synthetic: Vec<_> = map
+            .files()
+            .filter(|file| file.name == std::path::Path::new("<#if-eval:01>"))
+            .collect();
+        assert_eq!(synthetic.len(), 1);
+        assert_eq!(&*synthetic[0].src, "0 1");
+        drop(map);
+        assert_eq!(
+            out.iter().filter(|tok| matches!(tok.kind, PpTokenKind::Ident)).count(),
+            CONDITIONS,
+            "defined, undefined, identifier, and __has_include branches must match"
+        );
+        let diags = cap.diagnostics();
+        assert_eq!(diags.len(), 1, "expected one malformed-condition diagnostic: {diags:?}");
+        let span = diags[0].labels[0].span;
+        assert_eq!(span.file, id, "diagnostic must stay in the real source");
+        let map = pp.session.source_map.read().unwrap();
+        assert_eq!(
+            map.lookup_line_col(span.file, span.lo).line as usize,
+            invalid_line,
+            "diagnostic line mapping must survive computed conditions"
+        );
     }
 
     #[test]
