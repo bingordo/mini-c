@@ -252,7 +252,11 @@ pub struct Preprocessor<'a> {
     cancelled: Cell<bool>,
     track_expansions: bool,
     compact_completed_headers: bool,
-    reloaded_headers: FxHashMap<PathBuf, FileId>,
+    /// Resolved paths backed by real loaded source bytes, including the root
+    /// and session virtual files. Logical `#line` destinations and synthetic
+    /// macro/pragma files are deliberately absent so they can never shadow an
+    /// includable header with an empty source entry.
+    loaded_headers: FxHashMap<PathBuf, FileId>,
     output_traces: Vec<Option<Arc<expand::ExpansionFrame>>>,
 }
 
@@ -300,7 +304,7 @@ impl<'a> Preprocessor<'a> {
             cancelled: Cell::new(false),
             track_expansions: false,
             compact_completed_headers: false,
-            reloaded_headers: FxHashMap::default(),
+            loaded_headers: FxHashMap::default(),
             output_traces: Vec::new(),
         }
     }
@@ -549,6 +553,7 @@ impl<'a> Preprocessor<'a> {
             let file = map.file(root);
             (file.src.clone(), file.is_streaming(), file.name.clone())
         };
+        self.loaded_headers.entry(path.clone()).or_insert(root);
         let source_map = self.session.source_map.clone();
         let mut raw = if streaming {
             match std::fs::File::open(&path) {
