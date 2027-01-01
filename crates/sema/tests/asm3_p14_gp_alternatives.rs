@@ -45,6 +45,10 @@ fn constraint_counts_and_unsupported_tied_input_alternatives_fail_closed() {
         (["=r,r","=r,r"],"r,r,"),
         (["=r,r","=r,r"],"r,,r"),
         (["=r,r","=r,r"],"r\tr"),
+        (["=r","=&r"],"+0"),
+        (["=r","=&r"],"+1"),
+        (["=m,r","=m,r"],"r,+0"),
+        (["=m,r","=m,r"],"r,+1"),
     ];
     for (outputs,input) in invalid {
         assert!(plan_dual_gp(&outputs,&[input]).is_none(),
@@ -69,5 +73,11 @@ fn numeric_ties_select_the_named_non_early_output() {
         assert_eq!(plan.input_constraint(),match input_tie {
             Some(0)=>"0",Some(1)=>"1",None=>"r",_=>unreachable!(),
         });
+    }
+    for (input,expected) in [("00",0u8),("01",1u8)] {
+        let outputs=["=r","=r"];
+        let plan=plan_dual_gp(&outputs,&[input]).expect("decimal digit tie");
+        assert_eq!(plan.input_tie,Some(expected));
+        assert_eq!(plan.input_constraint(),expected.to_string());
     }
 }

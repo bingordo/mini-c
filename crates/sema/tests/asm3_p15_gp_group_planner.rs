@@ -35,10 +35,34 @@ fn incompatible_alternatives_or_invalid_matching_are_rejected() {
         (vec!["=m,m","=m,m","=m,m"],"r,r"),
         (vec!["=r","=rm","=r"],"r"),
         (vec!["=r","=r","=r"],"r,0"),
+        (vec!["=r","=r","=r"],"+0"),
+        (vec!["=r","=r","=r"],"+1"),
+        (vec!["=r","=r","=r"],"+00"),
+        (vec!["=r","=r","=r"],"-0"),
+        (vec!["=r","=r","=r"]," 1"),
+        (vec!["=r","=r","=r"],"1 "),
+        (vec!["=r","=r","=r"],"0x1"),
+        (vec!["=m,r","=m,r","=m,r"],"r,+0"),
     ]{
         assert!(plan_gp_output_group(&outputs,&[input]).is_none(),
             "invalid source group admitted: {outputs:?}/{input}");
     }
     assert!(plan_gp_output_group(&["=r","=r"],&["r"]).is_none());
     assert!(plan_gp_output_group(&["=r","=r","=r"],&["r","r"]).is_none());
+}
+
+#[test]
+fn decimal_digit_matching_spellings_normalize_without_accepting_signs() {
+    for input in ["0","00","2","02","127"] {
+        let n=128;
+        let outputs=(0..n).map(|_|"=r").collect::<Vec<_>>();
+        let plan=plan_gp_output_group(&outputs,&[input]).unwrap();
+        let expected=input.parse::<usize>().unwrap();
+        assert_eq!(plan.input_tie,Some(expected));
+        assert_eq!(plan.input_constraint(),expected.to_string());
+    }
+    for input in ["+0","+1","+2","+00","-0"," 0","0 ","0x0","0_0"] {
+        let plan=plan_gp_output_group(&["=r","=r","=r"],&[input]);
+        assert!(plan.is_none(),"signed or non-decimal matching tie admitted: {input}");
+    }
 }

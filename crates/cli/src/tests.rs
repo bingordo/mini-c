@@ -2144,6 +2144,43 @@ fn constant_shift_static_asserts_match_gcc_oracle() {
 }
 
 #[test]
+fn asm_group_matching_constraints_match_gcc_oracle() {
+    use std::process::Command;
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-asm-matching-{}-{}.c", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()));
+    let object = path.with_extension("o");
+    let p = path.to_str().unwrap();
+    let cases = [
+        (r#"int f(int v) { int a,b,c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "+0"(v)); return a+b+c; }"#, false),
+        (r#"int f(int v) { int a,b,c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "+1"(v)); return a+b+c; }"#, false),
+        (r#"int f(int v) { int a,b,c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "+00"(v)); return a+b+c; }"#, false),
+        (r#"int f(int v) { int a,b,c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "0"(v)); return a+b+c; }"#, true),
+        (r#"int f(int v) { int a,b,c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "2"(v)); return a+b+c; }"#, true),
+        (r#"int f(int v) { int a,b,c; __asm__("" : "=r"(a), "=r"(b), "=r"(c) : "02"(v)); return a+b+c; }"#, true),
+        (r#"int f(int x){ __asm__ volatile("addl $7,%0" : "+r"(x) : : "cc"); return x; }"#, true),
+        (r#"int f(int *p,int v){ __asm__ volatile("addl %1,%0" : "+m"(*p) : "r"(v) : "cc"); return *p; }"#, true),
+    ];
+    let gcc_available = Command::new("cc").arg("--version").output().is_ok();
+    for (source, valid) in cases {
+        std::fs::write(&path, source).unwrap();
+        let actual = check(p, None);
+        assert_eq!(actual.is_ok(), valid, "{source}: {actual:?}");
+        if gcc_available {
+            let compiled = Command::new("cc")
+                .args(["-std=gnu11", "-S", p, "-o"])
+                .arg(&object).output().unwrap();
+            assert_eq!(compiled.status.success(), valid,
+                "GCC diverged for {source}: {}",
+                String::from_utf8_lossy(&compiled.stderr));
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&object);
+}
+
+#[test]
 fn static_assert_checks_block_and_file_scope_conditions() {
     let path = std::env::temp_dir().join(format!("mini-c-static-assert-{}.c", std::process::id()));
     let p = path.to_str().unwrap();

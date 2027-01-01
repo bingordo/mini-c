@@ -3055,7 +3055,7 @@ impl Checker {
                     if !cpuid_contract && !xgetbv_contract
                         && !matches!(effective_constraint,"r"|"0"|"1"|"m")
                         && !(group_gp_results
-                            && effective_constraint.parse::<usize>().is_ok())
+                            && asm_output_roles::matching_constraint_index(effective_constraint).is_some())
                     {
                         return Err(type_error(input.span,"extended asm input requires r, matching 0 or reviewed m"));
                     }
