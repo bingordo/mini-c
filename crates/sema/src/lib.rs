@@ -2250,6 +2250,13 @@ impl Checker {
         Ok(())
     }
 
+    /// C register objects must be scalars; aggregate addressability is not
+    /// modeled recursively, while direct address-of-register is rejected
+    /// independently for every register object.
+    fn register_object_allowed(ty: &CType) -> bool {
+        ty.is_scalar()
+    }
+
     /// A definition's parameter declarations can reference earlier parameters.
     /// Use a temporary lookup scope while capturing bounds; the ordinary
     /// body scope subsequently registers the checked parameters and warnings.
@@ -2267,7 +2274,9 @@ impl Checker {
                 if !ty.is_object() {
                     return Err(type_error(param.span, "function parameter cannot have void or function type"));
                 }
-                if param.storage == StorageClass::Register && !ty.is_scalar() {
+                if param.storage == StorageClass::Register
+                    && !Self::register_object_allowed(&ty)
+                {
                     return Err(type_error(param.span, "register parameter requires a scalar type"));
                 }
                 if !param.name.is_empty() {
@@ -2617,8 +2626,11 @@ impl Checker {
                 if !matches!(decl.storage,StorageClass::Default|StorageClass::Register) {
                     return Err(type_error(decl.span,"unsupported storage class for __auto_type"));
                 }
-                if decl.storage==StorageClass::Register && !ty.is_integer() && !matches!(ty.unqualified(),CType::Pointer(_)) {
-                    return Err(type_error(decl.span,"register local currently requires an integer or pointer type"));
+                if decl.storage == StorageClass::Register
+                    && !Self::register_object_allowed(&ty)
+                {
+                    return Err(type_error(decl.span,
+                        "register local currently requires a scalar (integer, floating or pointer) type"));
                 }
                 let backing=if self.lookup(&decl.name).is_some() {
                     let id=self.next_inferred_local_identity;
@@ -2687,12 +2699,14 @@ impl Checker {
                         format!("inline-only definition cannot define modifiable static object '{}'", decl.name));
                 }
                 // Register is a storage-duration hint, not permission to take
-                // the address of an object. Until aggregate handling can
-                // enforce this recursively, limit it to integer/pointer scalars.
-                if decl.storage == StorageClass::Register && !ty.is_integer()
-                    && !matches!(ty.unqualified(), CType::Pointer(_))
+                // the address of an object. Share scalar eligibility with
+                // parameters; aggregates remain excluded until recursive
+                // addressability can be modeled.
+                if decl.storage == StorageClass::Register
+                    && !Self::register_object_allowed(&ty)
                 {
-                    return Err(type_error(decl.span, "register local currently requires an integer or pointer type"));
+                    return Err(type_error(decl.span,
+                        "register local currently requires a scalar (integer, floating or pointer) type"));
                 }
                 if decl.storage == StorageClass::Extern {
                     if decl.init.is_some() {

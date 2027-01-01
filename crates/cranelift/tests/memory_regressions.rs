@@ -409,6 +409,59 @@ fn inferred_incomplete_array_bounds_execute_with_deep_leaf_paths() {
 }
 
 #[test]
+fn register_float_and_double_scalars_execute_like_automatic_locals() {
+    let source = r#"
+        double add_one(register double x) {
+            register double y = x + 1.0;
+            for (register double step = 0.0; step < 1.0; step += 0.5) {
+                y += step;
+            }
+            return y;
+        }
+        float scale(register float x) {
+            register float y = x * 2.0f;
+            return y;
+        }
+        double inferred(register double x) {
+            register __auto_type y = x * 3.0;
+            return y;
+        }
+        int main(void) {
+            register double value = add_one(1.5);
+            register float scaled = scale(1.5f);
+            if (value != 3.0) return 1;
+            if (scaled != 3.0f) return 2;
+            if (inferred(2.0) != 6.0) return 3;
+            for (register double i = 0.0; i < 1.0; i += 0.5) {
+                value += i;
+            }
+            return value == 3.5 ? 0 : 4;
+        }
+    "#;
+    let object = compile_source(source).expect("register floating locals emit ELF");
+    let dir = std::env::temp_dir().join(format!(
+        "minic-register-float-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("native.o"), object).unwrap();
+    let link = Command::new("cc").current_dir(&dir)
+        .args(["native.o", "-o", "oracle"]).output().unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(dir.join("oracle")).status().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(run.success());
+    for source in [
+        "double f(register double x) { return *&x; }",
+        "int f(void) { register double a[2]; return 0; }",
+        "struct S { int x; }; int f(void) { register struct S s; return s.x; }",
+    ] {
+        assert!(compile_source(source).is_err(), "{source}");
+    }
+}
+
+#[test]
 fn enum_tag_and_atomic_casts_match_typedef_codegen_and_gcc() {
     let source = r#"
         enum E { A = 0, B = 1 };

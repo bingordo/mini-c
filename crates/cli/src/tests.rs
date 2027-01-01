@@ -315,6 +315,34 @@
     }
 
     #[test]
+    fn cli_accepts_register_floating_parameters_and_locals() {
+        let path = std::env::temp_dir().join(format!(
+            "mini-c-register-float-{}.c", std::process::id(),
+        ));
+        std::fs::write(&path, concat!(
+            "double f(register double x) { register double y = x + 1.0; return y; }\n",
+            "float g(register float x) { register float y = x + 1.0f; return y; }\n",
+            "long double h(register long double x) { ",
+            "register long double y = x + 1.0L; return y; }\n",
+            "int main(void) { double f(register double); ",
+            "return f(1.0) == 2.0 ? 0 : 1; }\n"
+        )).unwrap();
+        let result = check(path.to_str().unwrap(), None);
+        assert!(result.is_ok(), "{result:?}");
+        for (source, expected) in [
+            ("double f(register double x) { return *&x; }\n",
+             "cannot take address of register"),
+            ("int g(void) { register double a[2]; return 0; }\n",
+             "register local currently requires"),
+        ] {
+            std::fs::write(&path, source).unwrap();
+            let error = check(path.to_str().unwrap(), None).unwrap_err();
+            assert!(error.contains(expected), "{source}: {error}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn shadow_warning_is_promoted_to_error_only_when_requested() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let path = std::env::temp_dir().join(format!("mini-c-shadow-{}-{}.c",
