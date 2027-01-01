@@ -430,7 +430,8 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
                 if last_origin != Some(location) {
                     if !output.is_empty() && !output.ends_with('\n') { output.push('\n'); }
                     let filename = map.file(logical_file).name.to_string_lossy()
-                        .replace('\\', "\\\\").replace('"', "\\\"");
+                        .replace('\\', "\\\\").replace('"', "\\\"")
+                        .replace('\n', "\\n").replace('\r', "\\r");
                     output.push_str(&format!("# {} \"{}\"\n", logical_line, filename));
                     last_origin = Some(location);
                 }
@@ -1033,6 +1034,62 @@ int zba;
         let _ = std::fs::remove_dir_all(&dir);
         let error = result.unwrap_err();
         assert!(error.contains("deliberately-invalid"), "{error}");
+    }
+
+    #[test]
+    fn line_directive_filename_escapes_match_gcc_in_batch_and_stream() {
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-line-escapes-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("escaped.c");
+        std::fs::write(&root, r#"#line 10 "a\\b.h"
+const char *path = __FILE__;
+#line 12 "a\"b.h"
+const char *quoted = __FILE__;
+#line 14 "tail\""
+const char *tail = __FILE__;
+#define FNAME "macro\\name.h"
+#line 16 FNAME
+const char *macro = __FILE__;
+"#).unwrap();
+        let args = [OsString::from("-E"), OsString::from("-nostdinc")];
+        let batch = file(&root, &args);
+        let streamed = stream::start(&root, &args)
+            .expect("start streaming internal CPP")
+            .collect::<Result<Vec<_>, _>>();
+        std::fs::remove_dir_all(dir).unwrap();
+        let output = batch.expect("batch internal CPP");
+        for (marker, literal) in [
+            ("# 10 \"a\\\\b.h\"\n", "\"a\\\\b.h\""),
+            ("# 12 \"a\\\"b.h\"\n", "\"a\\\"b.h\""),
+            ("# 14 \"tail\\\"\"\n", "\"tail\\\"\""),
+            ("# 16 \"macro\\\\name.h\"\n", "\"macro\\\\name.h\""),
+        ] {
+            assert!(output.contains(marker), "missing marker {marker:?} in {output}");
+            assert!(output.contains(literal), "missing literal {literal:?} in {output}");
+        }
+        assert!(!output.contains("\"a\\\\\\\\b.h\""), "double-escaped batch filename: {output}");
+
+        let streamed = streamed.expect("streaming internal CPP");
+        let spellings: Vec<&str> = streamed.iter().map(|tok| tok.spelling.as_ref()).collect();
+        for expected in ["\"a\\\\b.h\"", "\"a\\\"b.h\"", "\"tail\\\"\"", "\"macro\\\\name.h\""] {
+            assert!(spellings.contains(&expected), "missing streaming token {expected:?}: {spellings:?}");
+        }
+        assert!(!spellings.contains(&"\"a\\\\\\\\b.h\""), "double-escaped streaming filename");
+        for (name, file, line) in [
+            ("path", "a\\b.h", 10),
+            ("quoted", "a\"b.h", 12),
+            ("tail", "tail\"", 14),
+            ("macro", "macro\\name.h", 16),
+        ] {
+            let token = streamed.iter().find(|tok| tok.spelling.as_ref() == name)
+                .unwrap_or_else(|| panic!("missing token {name}"));
+            assert_eq!(token.file.as_ref(), file, "logical file for {name}");
+            assert_eq!(token.line as usize, line, "logical line for {name}");
+        }
     }
 
     #[test]

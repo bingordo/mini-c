@@ -590,6 +590,65 @@
 
     #[cfg(feature = "internal-cpp")]
     #[test]
+    fn internal_cpp_line_filename_escapes_preserve_file_builtin_and_diagnostics() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-line-escapes-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("escaped.c");
+        std::fs::write(&root, r#"#line 10 "a\\b.h"
+const char *path = __FILE__;
+#line 12 "a\"b.h"
+const char *quoted = __FILE__;
+#line 14 "tail\""
+const char *tail = __FILE__;
+"#).unwrap();
+        let batch = preprocess::Config {
+            executable: "internal".into(),
+            args: vec!["-E".into(), "-nostdinc".into()],
+        };
+        let stream = preprocess::Config {
+            executable: "internal-stream".into(),
+            args: batch.args.clone(),
+        };
+        let output = preprocess::file(&root, &batch).expect("batch internal preprocessing");
+        for expected in ["\"a\\\\b.h\"", "\"a\\\"b.h\"", "\"tail\\\"\""] {
+            assert!(output.contains(expected), "missing CLI literal {expected:?} in {output}");
+        }
+        let streamed: Vec<_> = preprocess::internal_rcc::stream::start(&root, &batch.args)
+            .expect("start CLI stream")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect CLI stream");
+        for expected in ["\"a\\\\b.h\"", "\"a\\\"b.h\"", "\"tail\\\"\""] {
+            assert!(
+                streamed.iter().any(|token| token.spelling.as_ref() == expected),
+                "missing streaming CLI token {expected:?}"
+            );
+        }
+
+        std::fs::write(&root, r#"#line 10 "a\\b.h"
+int bad = ;
+"#).unwrap();
+        for (label, config) in [("internal", &batch), ("internal-stream", &stream)] {
+            let error = check(root.to_str().unwrap(), Some(config)).unwrap_err();
+            assert!(error.contains("a\\b.h:10:"), "{label}: {error}");
+            assert!(!error.contains("a\\\\b.h"), "{label} double-escaped path: {error}");
+        }
+        std::fs::write(&root, r#"#line 12 "a\"b.h"
+int bad = ;
+"#).unwrap();
+        for (label, config) in [("internal", &batch), ("internal-stream", &stream)] {
+            let error = check(root.to_str().unwrap(), Some(config)).unwrap_err();
+            assert!(error.contains("a\"b.h:12:"), "{label}: {error}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "internal-cpp")]
+    #[test]
     fn line_marker_path_does_not_shadow_real_header_across_cpp_modes() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let dir = std::env::temp_dir().join(format!(

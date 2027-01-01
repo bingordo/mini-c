@@ -1155,6 +1155,8 @@ impl Expander<'_> {
                     match ch {
                         '\\' => body.push_str("\\\\"),
                         '"' => body.push_str("\\\""),
+                        '\n' => body.push_str("\\n"),
+                        '\r' => body.push_str("\\r"),
                         _ => body.push(ch),
                     }
                 }

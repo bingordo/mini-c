@@ -84,6 +84,8 @@ pub(crate) fn parse_marker(segment: &str) -> Option<(usize, Option<String>)> {
             '\\' => match chars.next()? {
                 '"' => file.push('"'),
                 '\\' => file.push('\\'),
+                'n' => file.push('\n'),
+                'r' => file.push('\r'),
                 // Unknown escapes are retained rather than silently
                 // deleting a character from a diagnostic file path.
                 other => {
