@@ -646,3 +646,76 @@ typedef char t_bare_reset_a[(__alignof__(struct bare_reset) == __alignof__(unsig
     std::fs::remove_file(path).unwrap();
 }
 
+#[test]
+fn pragma_pack_zero_restores_natural_layout_and_stack() {
+    let path = std::env::temp_dir().join(format!("mini-c-pragma-pack-zero-{}.c", std::process::id()));
+    let source = r#"
+#pragma pack(1)
+struct A { char c; int i; };
+#pragma pack(0)
+struct B { char c; int i; };
+_Static_assert(sizeof(struct A) == 5 && sizeof(struct B) == 8, "reset sizes");
+_Static_assert(_Alignof(struct A) == 1 && _Alignof(struct B) == _Alignof(int), "reset alignment");
+typedef char t_pack_zero_size[(sizeof(struct A) == 5 && sizeof(struct B) == 8) ? 1 : -1];
+typedef char t_pack_zero_align[(_Alignof(struct A) == 1 && _Alignof(struct B) == _Alignof(int)) ? 1 : -1];
+
+#pragma pack(push, 2)
+struct Outer2 { char c; int i; };
+#pragma pack(push, 1)
+struct Inner1 { char c; int i; };
+#pragma pack(0)
+struct NaturalInsideStack { char c; int i; };
+#pragma pack(pop)
+struct RestoredTop2 { char c; int i; };
+#pragma pack(pop)
+struct BackToNatural { char c; int i; };
+_Static_assert(sizeof(struct Outer2) == 6 && sizeof(struct Inner1) == 5, "nested sizes");
+_Static_assert(sizeof(struct NaturalInsideStack) == 8 && _Alignof(struct NaturalInsideStack) == _Alignof(int), "natural reset sizes");
+_Static_assert(sizeof(struct RestoredTop2) == 6 && _Alignof(struct RestoredTop2) == 2, "saved stack restored");
+_Static_assert(sizeof(struct BackToNatural) == 8 && _Alignof(struct BackToNatural) == _Alignof(int), "outer stack restored");
+
+#pragma pack(1)
+#pragma pack(push, 0)
+struct PushedNatural { char c; int i; };
+#pragma pack(pop)
+struct PoppedPacked { char c; int i; };
+#pragma pack(0)
+struct FinalNatural { char c; int i; };
+_Static_assert(sizeof(struct PushedNatural) == 8 && _Alignof(struct PushedNatural) == _Alignof(int), "push zero");
+_Static_assert(sizeof(struct PoppedPacked) == 5 && _Alignof(struct PoppedPacked) == 1, "pop after push zero");
+_Static_assert(sizeof(struct FinalNatural) == 8 && _Alignof(struct FinalNatural) == _Alignof(int), "final reset");
+"#;
+    std::fs::write(&path, source).unwrap();
+    let p = path.to_str().unwrap();
+    assert!(check(p, None).is_ok(), "none: {:?}", check(p, None));
+    #[cfg(feature = "internal-cpp")]
+    {
+        let internal = preprocess::Config { executable: "internal".into(), args: Vec::new() };
+        assert!(check(p, Some(&internal)).is_ok(), "internal: {:?}", check(p, Some(&internal)));
+        let stream = preprocess::Config { executable: "internal-stream".into(), args: Vec::new() };
+        assert!(check(p, Some(&stream)).is_ok(), "internal-stream: {:?}", check(p, Some(&stream)));
+    }
+    let cc = preprocess::Config::default();
+    if std::process::Command::new(&cc.executable).arg("--version").output().is_ok() {
+        assert!(check(p, Some(&cc)).is_ok(), "cc: {:?}", check(p, Some(&cc)));
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn static_assert_checks_block_and_file_scope_conditions() {
+    let path = std::env::temp_dir().join(format!("mini-c-static-assert-{}.c", std::process::id()));
+    let p = path.to_str().unwrap();
+    std::fs::write(&path, r#"
+_Static_assert(sizeof(int) == 4, "file");
+int f(void) { _Static_assert(sizeof(struct { char c; int i; }) == 8, "block"); return 0; }
+"#).unwrap();
+    assert!(check(p, None).is_ok(), "valid static assertions: {:?}", check(p, None));
+    std::fs::write(&path, "_Static_assert(sizeof(int) == 8, \"bad layout\");\n").unwrap();
+    let failure = check(p, None).unwrap_err();
+    assert!(failure.contains("static assertion failed: \"bad layout\""), "{failure}");
+    std::fs::write(&path, "int f(int x) { _Static_assert(x, \"not constant\"); return 0; }\n").unwrap();
+    let failure = check(p, None).unwrap_err();
+    assert!(failure.contains("_Static_assert requires an integer constant expression"), "{failure}");
+    std::fs::remove_file(path).unwrap();
+}

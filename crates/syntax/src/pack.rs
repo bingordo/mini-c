@@ -5,7 +5,8 @@
 
 /// Ordered `#pragma pack` alignment cap changes across a translation unit.
 /// `None` means natural alignment; `Some(n)` caps each struct/union member's
-/// natural alignment to `n` bytes (for `n` in `{1, 2, 4, 8, 16}`).
+/// natural alignment to `n` bytes (for `n` in `{1, 2, 4, 8, 16}`). Both
+/// `#pragma pack()` and `#pragma pack(0)` restore natural alignment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SourcePackPolicy {
     changes: Vec<(usize, Option<u64>)>,
@@ -60,8 +61,8 @@ impl SourcePackPolicy {
         Ok(())
     }
 
-    /// Set the current pack alignment cap (`#pragma pack()` when `None`,
-    /// `#pragma pack(N)` when `Some(N)`).
+    /// Set the current pack alignment cap (`#pragma pack()` or
+    /// `#pragma pack(0)` when `None`, `#pragma pack(N)` when `Some(N)`).
     pub fn set(&mut self, offset: usize, value: Option<u64>) -> Result<(), &'static str> {
         self.check_offset(offset)?;
         self.record(offset, value);
@@ -115,22 +116,37 @@ impl SourcePackPolicy {
         if let Some(after_push) = args.strip_prefix("push") {
             let after_push = after_push.trim_start();
             if let Some(value_str) = after_push.strip_prefix(',') {
-                if let Some(value) = parse_pack_value(value_str.trim()) {
-                    return self.push(offset, Some(value));
-                }
+                return match parse_pack_value(value_str.trim()) {
+                    Some(PackValue::Align(value)) => self.push(offset, Some(value)),
+                    Some(PackValue::Reset) => {
+                        self.push(offset, None)?;
+                        self.set(offset, None)
+                    }
+                    None => Ok(()),
+                };
             }
             return Ok(());
         }
-        if let Some(value) = parse_pack_value(args) {
-            return self.set(offset, Some(value));
+        match parse_pack_value(args) {
+            Some(PackValue::Align(value)) => self.set(offset, Some(value)),
+            Some(PackValue::Reset) => self.set(offset, None),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
-fn parse_pack_value(text: &str) -> Option<u64> {
+enum PackValue {
+    Align(u64),
+    Reset,
+}
+
+fn parse_pack_value(text: &str) -> Option<PackValue> {
     let value = text.parse::<u64>().ok()?;
-    matches!(value, 1 | 2 | 4 | 8 | 16).then_some(value)
+    match value {
+        0 => Some(PackValue::Reset),
+        1 | 2 | 4 | 8 | 16 => Some(PackValue::Align(value)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +185,47 @@ mod tests {
 struct a { long x; };
 #pragma pack(pop)
 struct b { long x; };
+";
+        let policy = SourcePackPolicy::from_preprocessed(src);
+        let a = src.find("struct a").unwrap();
+        let b = src.find("struct b").unwrap();
+        assert_eq!(policy.active_at(a), Some(1));
+        assert_eq!(policy.active_at(b), None);
+    }
+
+    #[test]
+    fn apply_directive_pack_zero_resets_without_dropping_the_stack() {
+        let mut policy = SourcePackPolicy::default();
+        policy.apply_directive(10, "#pragma pack(1)").unwrap();
+        assert_eq!(policy.active_at(10), Some(1));
+        // Unrecognized numeric arguments leave the active cap unchanged.
+        policy.apply_directive(20, "#pragma pack(3)").unwrap();
+        policy.apply_directive(20, "#pragma pack(push, 3)").unwrap();
+        assert_eq!(policy.active_at(20), Some(1));
+        policy.apply_directive(30, "#pragma pack(push, 2)").unwrap();
+        assert_eq!(policy.active_at(30), Some(2));
+        policy.apply_directive(40, "#pragma pack(0)").unwrap();
+        assert_eq!(policy.active_at(40), None);
+        // The explicit zero reset did not pop the saved nested caps.
+        policy.apply_directive(50, "#pragma pack(pop)").unwrap();
+        assert_eq!(policy.active_at(50), Some(1));
+        // A push with zero saves the current cap and resets to natural.
+        policy.apply_directive(60, "#pragma pack(push, 0)").unwrap();
+        assert_eq!(policy.active_at(60), None);
+        policy.apply_directive(70, "#pragma pack(pop)").unwrap();
+        assert_eq!(policy.active_at(70), Some(1));
+        policy.apply_directive(80, "#pragma pack()").unwrap();
+        assert_eq!(policy.active_at(80), None);
+        assert_eq!(policy.active_at(79), Some(1));
+    }
+
+    #[test]
+    fn from_preprocessed_pack_zero_restores_natural_alignment() {
+        let src = "\
+#pragma pack(1)
+struct a { char c; int i; };
+#pragma pack(0)
+struct b { char c; int i; };
 ";
         let policy = SourcePackPolicy::from_preprocessed(src);
         let a = src.find("struct a").unwrap();

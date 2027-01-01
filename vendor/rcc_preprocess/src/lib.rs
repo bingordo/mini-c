@@ -77,6 +77,8 @@ pub enum DiagnosticPragmaEvent {
 pub enum PackPragmaEvent {
     /// Save the current pack alignment; optionally set a new cap.
     Push(Option<u32>),
+    /// Save the current pack alignment and restore natural alignment.
+    PushReset,
     /// Restore the previously pushed pack alignment (or default).
     Pop,
     /// Set the current pack alignment cap (`None` resets to natural alignment).
@@ -1979,6 +1981,7 @@ impl<'a> Preprocessor<'a> {
         if self.track_pack_events {
             let event = match parsed {
                 Some(PackPragma::Push(value)) => Some(PackPragmaEvent::Push(value)),
+                Some(PackPragma::PushReset) => Some(PackPragmaEvent::PushReset),
                 Some(PackPragma::Pop) => Some(PackPragmaEvent::Pop),
                 Some(PackPragma::Set(value)) => Some(PackPragmaEvent::Set(value)),
                 None => None,
@@ -1991,6 +1994,10 @@ impl<'a> Preprocessor<'a> {
                 if let Some(value) = value {
                     self.pragma_pack = Some(value);
                 }
+            }
+            Some(PackPragma::PushReset) => {
+                self.pragma_pack_stack.push(self.pragma_pack);
+                self.pragma_pack = None;
             }
             Some(PackPragma::Pop) => {
                 self.pragma_pack = self.pragma_pack_stack.pop().flatten();
@@ -2548,6 +2555,7 @@ fn pragma_warning_name<'src>(token: &PpToken, src: SourceWindow<'src>) -> Option
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum PackPragma {
     Push(Option<u32>),
+    PushReset,
     Pop,
     Set(Option<u32>),
 }
@@ -2566,12 +2574,18 @@ fn parse_pack_pragma(tokens: &[PpToken], src: SourceWindow<'_>) -> Option<PackPr
         [] => Some(PackPragma::Set(None)),
         [op] if is_ident_text(op, src, "pop") => Some(PackPragma::Pop),
         [op] if is_ident_text(op, src, "push") => Some(PackPragma::Push(None)),
-        [value] => pack_value(value, src).map(|value| PackPragma::Set(Some(value))),
+        [value] => pack_value(value, src).map(|value| {
+            PackPragma::Set((value != 0).then_some(value))
+        }),
         [op, comma, value]
             if is_ident_text(op, src, "push")
                 && matches!(comma.kind, PpTokenKind::Punct(Punct::Comma)) =>
         {
-            pack_value(value, src).map(|value| PackPragma::Push(Some(value)))
+            pack_value(value, src).map(|value| if value == 0 {
+                PackPragma::PushReset
+            } else {
+                PackPragma::Push(Some(value))
+            })
         }
         _ => None,
     }
@@ -2583,7 +2597,7 @@ fn pack_value(token: &PpToken, src: SourceWindow<'_>) -> Option<u32> {
     }
     let raw = src.get(token.span.lo.0 as usize..token.span.hi.0 as usize)?;
     let value = raw.parse::<u32>().ok()?;
-    matches!(value, 1 | 2 | 4 | 8 | 16).then_some(value)
+    matches!(value, 0 | 1 | 2 | 4 | 8 | 16).then_some(value)
 }
 
 fn is_ident_text(token: &PpToken, src: SourceWindow<'_>, expected: &str) -> bool {

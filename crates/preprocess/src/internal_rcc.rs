@@ -303,6 +303,10 @@ fn apply_pack_event(
 ) -> Result<(), &'static str> {
     match *event {
         PackPragmaEvent::Push(value) => policy.push(offset, value.map(u64::from)),
+        PackPragmaEvent::PushReset => {
+            policy.push(offset, None)?;
+            policy.set(offset, None)
+        }
         PackPragmaEvent::Pop => policy.pop(offset),
         PackPragmaEvent::Set(value) => policy.set(offset, value.map(u64::from)),
     }
@@ -312,6 +316,7 @@ fn format_pack_event(event: &PackPragmaEvent) -> String {
     match *event {
         PackPragmaEvent::Push(Some(n)) => format!("#pragma pack(push, {n})\n"),
         PackPragmaEvent::Push(None) => "#pragma pack(push)\n".to_owned(),
+        PackPragmaEvent::PushReset => "#pragma pack(push, 0)\n".to_owned(),
         PackPragmaEvent::Pop => "#pragma pack(pop)\n".to_owned(),
         PackPragmaEvent::Set(Some(n)) => format!("#pragma pack({n})\n"),
         PackPragmaEvent::Set(None) => "#pragma pack()\n".to_owned(),

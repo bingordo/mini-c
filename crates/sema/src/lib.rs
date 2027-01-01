@@ -21,7 +21,7 @@ mod asm_gp_mov_tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::cell::{Cell, RefCell};
-use mini_c_syntax::ast::{BinOp, Decl, Designator, Expr, FloatRank, Function, Span, Stmt, StorageClass, SymbolAttributes, TagKind, Type, UnOp};
+use mini_c_syntax::ast::{BinOp, Decl, Designator, Expr, FloatRank, Function, Span, StaticAssert, Stmt, StorageClass, SymbolAttributes, TagKind, Type, UnOp};
 use mini_c_syntax::diag::{Diagnostic, DiagnosticCode, ReportedDiagnostic, WarningPolicy};
 
 /// Bound semantic recursion independently of parser nesting. A long
@@ -1344,7 +1344,7 @@ impl Checker {
             ExternalItem::Declaration(decl) => Some((decl.name.clone(), SymbolKind::Object)),
             ExternalItem::Typedef(decl) => Some((decl.name.clone(), SymbolKind::Typedef)),
             ExternalItem::Function(func) => Some((func.name.clone(), SymbolKind::Function)),
-            ExternalItem::Tag(_) => None,
+            ExternalItem::Tag(_) | ExternalItem::StaticAssert(_) => None,
         };
         // Attribute metadata is stored separately from global symbols; a
         // partially checked function can publish it before being rejected.
@@ -1468,6 +1468,10 @@ impl Checker {
         match item {
             ExternalItem::Tag(ty) => {
                 self.declare_tag_only(&ty, Span::default())?;
+                Ok(CheckedItem::Tag)
+            }
+            ExternalItem::StaticAssert(assertion) => {
+                self.check_static_assert(&assertion)?;
                 Ok(CheckedItem::Tag)
             }
             ExternalItem::Typedef(decl) => {
@@ -2387,6 +2391,21 @@ impl Checker {
         result
     }
 
+    fn check_static_assert(&mut self, assertion: &StaticAssert) -> Result<(), Diagnostic> {
+        let condition = self.check_expr(&assertion.condition, assertion.span)?;
+        let value = const_eval::evaluate(&condition, self.target).map_err(|why| type_error(
+            assertion.span,
+            format!("_Static_assert requires an integer constant expression: {why}"),
+        ))?;
+        if value == 0 {
+            return Err(type_error(assertion.span, format!(
+                "static assertion failed: \"{}\"",
+                String::from_utf8_lossy(&assertion.message),
+            )));
+        }
+        Ok(())
+    }
+
     fn check_stmt_inner(&mut self, stmt: &Stmt, span: Span) -> Result<CheckedStmt, Diagnostic> {
         Ok(match stmt {
             Stmt::Block(stmts) => {
@@ -2403,6 +2422,10 @@ impl Checker {
             }
             Stmt::Tag(ty) => {
                 self.declare_tag_only(ty, span)?;
+                CheckedStmt::Tag
+            }
+            Stmt::StaticAssert(assertion) => {
+                self.check_static_assert(assertion)?;
                 CheckedStmt::Tag
             }
             Stmt::Decl(decl) if decl.ty==Type::AutoType => {
@@ -4148,7 +4171,7 @@ impl Checker {
         match stmt {
             Stmt::Block(stmts) => stmts.iter().all(Self::statement_expression_structured),
             Stmt::Decl(decl) => matches!(decl.storage, StorageClass::Default | StorageClass::Register),
-            Stmt::Typedef(_) | Stmt::Tag(_) | Stmt::Expr(_) => true,
+            Stmt::Typedef(_) | Stmt::Tag(_) | Stmt::StaticAssert(_) | Stmt::Expr(_) => true,
             Stmt::If { then, otherwise, .. } => Self::statement_expression_structured(then)
                 && otherwise.as_ref().is_none_or(|s| Self::statement_expression_structured(s)),
             Stmt::While { body, .. } | Stmt::DoWhile { body, .. } =>
