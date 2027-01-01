@@ -148,15 +148,10 @@ fn is_aggregate(ty: &CType) -> bool {
 }
 
 /// An aggregate's ABI class, independent of whether it is returned or passed.
-/// Large objects and unaligned fields must use the MEMORY class.
+/// Large objects and unaligned fields must use the MEMORY class; alignment is
+/// enforced only when a real stack-argument transport is selected.
 fn aggregate_class(ty: &CType) -> Result<sysv_aggregate::AggregateAbi> {
     check_aggregate_access(ty)?;
-    // StructArgument records a byte count, not an explicit stack alignment.
-    // Until the stack argument path can transport alignment above eight
-    // bytes, do not silently use an under-aligned ABI slot.
-    if ty.align_bytes(Target::default()).is_some_and(|align| align > 8) {
-        return Err("unsupported SysV aggregate-by-value ABI: over-aligned stack transport".into());
-    }
     sysv_aggregate::classify_aggregate(ty)
 }
 
@@ -173,17 +168,30 @@ fn stack_aggregate_size(ty: &CType) -> Result<u32> {
     u32::try_from(aligned).map_err(|_| "stack aggregate size exceeds u32".into())
 }
 
+/// StructArgument records a byte count, not an explicit stack alignment.
+/// Reject real stack-passed arguments whose alignment exceeds the normal
+/// eightbyte stack slot instead of emitting an under-aligned ABI slot.
+fn stack_argument_param(ty: &CType) -> Result<AbiParam> {
+    if ty.align_bytes(Target::default()).is_some_and(|align| align > 8) {
+        return Err("unsupported SysV aggregate-by-value ABI: over-aligned stack transport".into());
+    }
+    Ok(AbiParam::special(types::I64,
+        ir::ArgumentPurpose::StructArgument(stack_aggregate_size(ty)?)))
+}
+
 fn returns_in_memory(result: &CType) -> Result<bool> {
     Ok(is_aggregate(result) &&
         aggregate_class(result)? == sysv_aggregate::AggregateAbi::Memory)
 }
 
-/// Flatten x86-64 SysV aggregate eightbytes into ABI register values.
+/// Flatten x86-64 SysV aggregate eightbytes into occupied ABI register chunks,
+/// preserving each chunk's original byte offset. NO_CLASS pure-padding
+/// eightbytes produce no register value.
 ///
 /// SSE chunks containing two floats are transported as raw F64 bits; no FP
 /// arithmetic is performed on their packed representation. A final four-byte
 /// SSE chunk uses F32 to avoid reading past the end of the C object.
-fn aggregate_abi_types(ty: &CType) -> Result<Vec<ir::Type>> {
+fn aggregate_register_chunks(ty: &CType) -> Result<Vec<(u64, ir::Type)>> {
     use sysv_aggregate::{AggregateAbi, EightbyteClass};
     match aggregate_class(ty)? {
         AggregateAbi::Memory => Err(format!(
@@ -192,15 +200,24 @@ fn aggregate_abi_types(ty: &CType) -> Result<Vec<ir::Type>> {
         AggregateAbi::Registers(classes) => {
             let size = ty.size_bytes(Target::default())
                 .ok_or("incomplete SysV aggregate")?;
-            Ok(classes.into_iter().enumerate().map(|(index, class)| {
-                match class {
+            Ok(classes.into_iter().enumerate().filter_map(|(index, class)| {
+                let start = index as u64 * 8;
+                let ty = match class {
+                    EightbyteClass::NoClass => return None,
                     EightbyteClass::Integer => types::I64,
-                    EightbyteClass::Sse if size - index as u64 * 8 <= 4 => types::F32,
+                    EightbyteClass::Sse if size.saturating_sub(start) <= 4 => types::F32,
                     EightbyteClass::Sse => types::F64,
-                }
+                };
+                Some((start, ty))
             }).collect())
         }
     }
+}
+
+/// Flatten occupied ABI register types for a signature or parameter count.
+fn aggregate_abi_types(ty: &CType) -> Result<Vec<ir::Type>> {
+    Ok(aggregate_register_chunks(ty)?.into_iter()
+        .map(|(_, ty)| ty).collect())
 }
 
 fn signature(module: &ObjectModule, ty: &CType) -> Result<ir::Signature> {
@@ -233,8 +250,7 @@ fn signature_for_params(module: &ObjectModule, params: &[CType], result: &CType)
         if is_aggregate(param) {
             match aggregate_class(param)? {
                 sysv_aggregate::AggregateAbi::Memory => {
-                    sig.params.push(AbiParam::special(types::I64,
-                        ir::ArgumentPurpose::StructArgument(stack_aggregate_size(param)?)));
+                    sig.params.push(stack_argument_param(param)?);
                 }
                 sysv_aggregate::AggregateAbi::Registers(_) => {
                     let registers = aggregate_abi_types(param)?;
@@ -245,8 +261,7 @@ fn signature_for_params(module: &ObjectModule, params: &[CType], result: &CType)
                     {
                         // No partial register assignment: the complete
                         // object is passed on the outgoing argument stack.
-                        sig.params.push(AbiParam::special(types::I64,
-                            ir::ArgumentPurpose::StructArgument(stack_aggregate_size(param)?)));
+                        sig.params.push(stack_argument_param(param)?);
                     } else {
                         gp_used += gp_count;
                         sse_used += sse_count;
@@ -1647,11 +1662,10 @@ impl Lower<'_> {
     fn load_aggregate_registers(
         b: &mut FunctionBuilder<'_>, address: Value, ty: &CType,
     ) -> Result<Vec<Value>> {
-        let abi = aggregate_abi_types(ty)?;
+        let abi = aggregate_register_chunks(ty)?;
         let size = ty.size_bytes(Target::default()).ok_or("incomplete ABI aggregate")?;
         let mut result = Vec::with_capacity(abi.len());
-        for (index, &reg_ty) in abi.iter().enumerate() {
-            let start = index as u64 * 8;
+        for &(start, reg_ty) in &abi {
             let end = size.min(start + 8);
             if reg_ty == types::F32 || reg_ty == types::F64 {
                 let at = i32::try_from(start).map_err(|_| "aggregate SSE register offset overflow")?;
@@ -1685,13 +1699,11 @@ impl Lower<'_> {
     fn store_aggregate_registers(
         b: &mut FunctionBuilder<'_>, address: Value, ty: &CType, values: &[Value],
     ) -> Result<()> {
-        let abi = aggregate_abi_types(ty)?;
+        let abi = aggregate_register_chunks(ty)?;
         if values.len() != abi.len() { return Err("aggregate register count mismatch".into()); }
         let size = ty.size_bytes(Target::default()).ok_or("incomplete ABI aggregate")?;
-        for (index, &value) in values.iter().enumerate() {
-            let start = index as u64 * 8;
+        for (&value, &(start, reg_ty)) in values.iter().zip(abi.iter()) {
             let end = size.min(start + 8);
-            let reg_ty = abi[index];
             if reg_ty == types::F32 || reg_ty == types::F64 {
                 if b.func.dfg.value_type(value) != reg_ty {
                     return Err("aggregate SSE register type mismatch".into());
@@ -3710,6 +3722,20 @@ mod tests {
         assert!(compile_source(&local).unwrap_err().contains("stack realignment"));
         let by_value = format!("{prefix}int f(struct S s) {{ return s.x; }}");
         assert!(compile_source(&by_value).unwrap_err().contains("over-aligned stack transport"));
+    }
+
+    #[test]
+    fn gnu_aligned_register_aggregates_use_only_occupied_eightbytes() {
+        let param = clif_for_first_function(
+            "struct One { long x; } __attribute__((aligned(16))); \
+             long second(struct One a, long y) { return a.x + y; }",
+        );
+        assert!(param.starts_with("function u0:0(i64, i64) -> i64"), "{param}");
+        let result = clif_for_first_function(
+            "struct One { long x; } __attribute__((aligned(16))); \
+             struct One make_one(long x) { struct One a = {x}; return a; }",
+        );
+        assert!(result.starts_with("function u0:0(i64) -> i64"), "{result}");
     }
 
     #[test]
