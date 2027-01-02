@@ -6274,6 +6274,178 @@ fn defined_internal_builtin_named_helpers_use_checked_calls() {
     }
 }
 
+fn checked_with_checker(source: &str) -> (Checker, Vec<CheckedItem>) {
+    let mut parser = Parser::new(source);
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let mut items = Vec::new();
+    check_stream(&mut parser, &mut checker, |item| { items.push(item); Ok(()) }).unwrap();
+    (checker, items)
+}
+
+#[test]
+fn large_record_member_reads_build_cached_index_once() {
+    const N: usize = 1024;
+    let mut source = String::from("struct R {");
+    for i in 0..N {
+        source.push_str(&format!(" int f{i};"));
+    }
+    source.push_str(" };\nint sum(struct R *p) { int t = 0;");
+    for i in 0..N {
+        source.push_str(&format!(" t += p->f{i};"));
+    }
+    source.push_str(" return t; }\n");
+    let (checker, items) = checked_with_checker(&source);
+    assert_eq!(items.len(), 2);
+    assert_eq!(checker.member_index_builds.get(), 1);
+    assert_eq!(checker.member_index_build_scans.get(), N);
+    assert_eq!(checker.member_index_lookups.get(), N);
+    assert_eq!(checker.member_linear_comparisons.get(), 0);
+    assert_eq!(checker.complete_record_type_calls.get(), 0);
+
+    let mut union_source = String::from("union U {");
+    for i in 0..N {
+        union_source.push_str(&format!(" int f{i};"));
+    }
+    union_source.push_str(" };\nint union_sum(union U *p) { int t = 0;");
+    for i in 0..N {
+        union_source.push_str(&format!(" t += p->f{i};"));
+    }
+    union_source.push_str(" return t; }\n");
+    let (checker, items) = checked_with_checker(&union_source);
+    assert_eq!(items.len(), 2);
+    assert_eq!(checker.member_index_builds.get(), 1);
+    assert_eq!(checker.member_index_build_scans.get(), N);
+    assert_eq!(checker.member_index_lookups.get(), N);
+    assert_eq!(checker.member_linear_comparisons.get(), 0);
+
+    const SMALL: usize = 4;
+    let mut small = String::from("struct R {");
+    for i in 0..SMALL {
+        small.push_str(&format!(" int f{i};"));
+    }
+    small.push_str(" };\nint sum(struct R *p) { int t = 0;");
+    for i in 0..SMALL {
+        small.push_str(&format!(" t += p->f{i};"));
+    }
+    small.push_str(" return t; }\n");
+    let (checker, items) = checked_with_checker(&small);
+    assert_eq!(items.len(), 2);
+    assert_eq!(checker.member_index_builds.get(), 0);
+    assert_eq!(checker.member_index_build_scans.get(), 0);
+    assert_eq!(checker.member_index_lookups.get(), 0);
+    assert_eq!(checker.member_linear_comparisons.get(), SMALL * (SMALL + 1) / 2);
+    assert_eq!(checker.complete_record_type_calls.get(), 0);
+}
+
+#[test]
+fn large_record_designators_use_the_same_member_index() {
+    const N: usize = 64;
+    let mut fields = String::new();
+    let mut designators = String::new();
+    for i in 0..N {
+        fields.push_str(&format!(" int f{i};"));
+        designators.push_str(&format!(" .f{i} = {i},"));
+    }
+    let source = format!(
+        "struct R {{{fields} }};\nstruct R r = {{{designators} }};\n"
+    );
+    let (checker, items) = checked_with_checker(&source);
+    assert_eq!(items.len(), 2);
+    assert_eq!(checker.member_index_builds.get(), 1);
+    assert_eq!(checker.member_index_build_scans.get(), N);
+    assert_eq!(checker.member_index_lookups.get(), N);
+    assert_eq!(checker.member_linear_comparisons.get(), 0);
+
+    let mut outer_fields = String::new();
+    for i in 0..16 {
+        outer_fields.push_str(&format!(" int pad{i};"));
+    }
+    outer_fields.push_str(" struct Inner inner;");
+    let mut inner_fields = String::new();
+    let mut deep_designators = String::new();
+    for i in 0..N {
+        inner_fields.push_str(&format!(" int g{i};"));
+        deep_designators.push_str(&format!(" .inner.g{i} = {i},"));
+    }
+    let deep = format!(
+        "struct Inner {{{inner_fields} }};\nstruct Outer {{{outer_fields} }};\n\
+         struct Outer outer = {{{deep_designators} }};\n"
+    );
+    let (checker, items) = checked_with_checker(&deep);
+    assert_eq!(items.len(), 3);
+    assert_eq!(checker.member_index_builds.get(), 2);
+    assert_eq!(checker.member_index_build_scans.get(), 17 + N);
+    assert_eq!(checker.member_index_lookups.get(), 2 * N);
+    assert_eq!(checker.member_linear_comparisons.get(), 0);
+}
+
+#[test]
+fn cached_member_lookup_preserves_anonymous_qualified_nested_and_error_semantics() {
+    const N: usize = 20;
+    let mut fields = String::new();
+    for i in 0..N {
+        fields.push_str(&format!(" int f{i};"));
+    }
+    let mut reads = String::new();
+    for i in 0..N {
+        reads.push_str(&format!(" t += a.f{i} + b.f{i};"));
+    }
+    let source = format!(
+        "struct {{ {fields} }} a, b;\n\
+         int sum(void) {{ int t = 0; {reads} return t; }}\n"
+    );
+    let (checker, items) = checked_with_checker(&source);
+    assert!(items.iter().any(|item| matches!(item, CheckedItem::Function(_))));
+    assert_eq!(checker.member_index_builds.get(), 1,
+        "a and b share one anonymous declaration-group identity");
+    assert_eq!(checker.member_index_lookups.get(), 2 * N);
+    assert_eq!(checker.member_linear_comparisons.get(), 0);
+
+    let mut nested_reads = String::new();
+    for i in 0..N {
+        nested_reads.push_str(&format!(" t += outer.inner.f{i};"));
+    }
+    let nested_source = format!(
+        "struct {{ struct {{ {fields} }} inner; }} outer;\n\
+         int sum(void) {{ int t = 0; {nested_reads} return t; }}\n"
+    );
+    let (checker, items) = checked_with_checker(&nested_source);
+    assert!(items.iter().any(|item| matches!(item, CheckedItem::Function(_))));
+    assert_eq!(checker.member_index_builds.get(), 1);
+    assert_eq!(checker.member_index_build_scans.get(), N);
+    assert_eq!(checker.member_index_lookups.get(), N);
+    assert_eq!(checker.member_linear_comparisons.get(), N,
+        "the one-member outer record remains on the small-record scan");
+
+    let source = format!(
+        "struct Inner {{ int x; int y; }};\n\
+         struct Outer {{ const struct Inner inner; volatile int tag; unsigned bf:3; {fields} }};\n\
+         int read(const struct Outer *p) {{\n\
+             return p->inner.x + p->inner.y + p->tag + p->bf + p->f0 + p->f19;\n\
+         }}\n"
+    );
+    let (checker, items) = checked_with_checker(&source);
+    assert_eq!(items.len(), 3);
+    assert!(checker.member_index_builds.get() >= 1);
+
+    reject(
+        &format!("struct Large {{ {fields} }}; int f(struct Large *p) {{ return p->missing; }}"),
+        "unknown struct member 'missing'",
+    );
+    reject(
+        "struct Missing; int f(struct Missing *p) { return p->x; }",
+        "incomplete struct, union or enum tag 'Missing'",
+    );
+    reject(
+        "int f(int *p) { return p->x; }",
+        "arrow operator requires a pointer to struct or union",
+    );
+    reject(
+        "struct Small { int x; }; int f(void) { struct Small *p = 0; return p.x; }",
+        "member access requires a struct or union",
+    );
+}
+
 #[test]
 fn ordinary_named_calls_bypass_builtin_dispatch_at_scale() {
     let mut source = String::from(
