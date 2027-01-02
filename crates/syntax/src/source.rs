@@ -1,4 +1,18 @@
 //! Byte-based source positions, with line/column conversion for diagnostics.
+
+/// Byte offsets immediately following physical LF characters. The first
+/// line's offset (zero) is supplied by the caller, allowing streamed windows
+/// to extend an existing line index without introducing synthetic boundaries.
+pub fn newline_offsets(text: &str) -> impl Iterator<Item = usize> + '_ {
+    text.bytes().enumerate().filter_map(|(index, byte)| (byte == b'\n').then_some(index + 1))
+}
+
+/// Zero-based index of the physical line containing this byte position.
+/// Line offsets must be sorted and include the initial zero.
+pub fn physical_line_index<T: Ord>(line_starts: &[T], offset: T) -> usize {
+    line_starts.partition_point(|start| *start <= offset).saturating_sub(1)
+}
+
 #[derive(Debug, Clone)]
 pub struct SourceFile<'a> {
     pub name: &'a str,
@@ -8,11 +22,7 @@ pub struct SourceFile<'a> {
 impl<'a> SourceFile<'a> {
     pub fn new(name: &'a str, text: &'a str) -> Self {
         let mut line_starts = vec![0];
-        for (i, b) in text.bytes().enumerate() {
-            if b == b'\n' {
-                line_starts.push(i + 1);
-            }
-        }
+        line_starts.extend(newline_offsets(text));
         Self {
             name,
             text,
@@ -34,10 +44,7 @@ impl<'a> SourceFile<'a> {
         while !self.text.is_char_boundary(offset) {
             offset -= 1;
         }
-        let line_index = self
-            .line_starts
-            .partition_point(|&start| start <= offset)
-            .saturating_sub(1);
+        let line_index = physical_line_index(&self.line_starts, offset);
         let start = self.line_starts[line_index];
         (line_index + 1, self.text[start..offset].chars().count() + 1)
     }
@@ -45,6 +52,18 @@ impl<'a> SourceFile<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn physical_line_offsets_include_trailing_empty_line_and_ignore_cr() {
+        let text = "a\r\nβ\n";
+        let mut starts = vec![0];
+        starts.extend(newline_offsets(text));
+        assert_eq!(starts, [0, 3, 6]);
+        for (offset, line) in [(0, 0), (2, 0), (3, 1), (4, 1), (6, 2)] {
+            assert_eq!(physical_line_index(&starts, offset), line);
+            assert_eq!(physical_line_index(&[0u32, 3, 6], offset as u32), line);
+        }
+    }
+
     #[test]
     fn lines_and_utf8() {
         let f = SourceFile::new("x.c", "a\nβz");

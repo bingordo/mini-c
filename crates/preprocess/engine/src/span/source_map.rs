@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mini_c_syntax::source::physical_line_index;
+
 use crate::span::file::{FileId, SourceFile};
 use crate::span::pos::BytePos;
 
@@ -55,17 +57,7 @@ impl SourceMap {
     /// Load a file from disk.
     pub fn load_file(&mut self, path: &Path) -> std::io::Result<FileId> {
         let bytes = std::fs::read(path)?;
-        let src: Arc<str> = match String::from_utf8(bytes) {
-            Ok(src) => Arc::from(src),
-            Err(err) => {
-                // C source files are byte streams.  Real-world generated
-                // headers can contain high-bit bytes in comments or string
-                // tables; keep loading them with a Latin-1 byte mapping so
-                // lexing/preprocessing can continue instead of rejecting the
-                // file before phase 1.
-                Arc::from(err.into_bytes().into_iter().map(char::from).collect::<String>())
-            }
-        };
+        let src: Arc<str> = Arc::from(mini_c_syntax::source_charset::decode_source_bytes(&bytes));
         Ok(self.add_file(path.to_path_buf(), src))
     }
 
@@ -89,13 +81,28 @@ impl SourceMap {
     pub fn lookup_line_col(&self, file: FileId, pos: BytePos) -> LineCol {
         let f = self.file(file);
         let p = pos.0;
-        // Binary search for the greatest line_start <= p.
-        let line_idx = match f.line_starts.binary_search(&p) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        };
+        let line_idx = physical_line_index(&f.line_starts, p);
         let line_start = f.line_starts[line_idx];
         LineCol { line: (line_idx as u32) + 1, col: p - line_start + 1 }
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_load_uses_same_lossless_charset_as_streaming() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mixed.c");
+        let bytes = b"/* \xb2 caf\xc3\xa9 */\r\nint x;\n";
+        std::fs::write(&path, bytes).unwrap();
+        let mut map = SourceMap::new();
+        let id = map.load_file(&path).unwrap();
+        let file = map.file(id);
+        assert_eq!(file.src.as_ref(), mini_c_syntax::source_charset::decode_source_bytes(bytes).as_ref());
+        assert_eq!(mini_c_syntax::source_charset::encode_source_text(&file.src).as_slice(), bytes.as_slice());
+        assert_eq!(map.lookup_line_col(id, BytePos(file.line_starts[1])), LineCol { line: 2, col: 1 });
+    }
+}

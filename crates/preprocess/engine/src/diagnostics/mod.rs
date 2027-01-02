@@ -5,6 +5,7 @@
 //! one or more `Emitter`s. Emitters format and print (or capture) them.
 
 use crate::span::Span;
+use mini_c_syntax::diag::DiagnosticSeverity;
 
 mod builder;
 pub mod codes;
@@ -32,6 +33,18 @@ pub enum Level {
     Help,
     /// Internal compiler error.
     Bug,
+}
+
+impl Level {
+    /// Map engine-specific presentation levels to the shared frontend
+    /// severity without losing the original Help/Bug tag on the diagnostic.
+    pub const fn severity(self) -> DiagnosticSeverity {
+        match self {
+            Self::Error | Self::Bug => DiagnosticSeverity::Error,
+            Self::Warning => DiagnosticSeverity::Warning,
+            Self::Note | Self::Help => DiagnosticSeverity::Note,
+        }
+    }
 }
 
 /// A span with an optional message, rendered as a labelled arrow.

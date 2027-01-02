@@ -5,6 +5,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use mini_c_syntax::source::newline_offsets;
+
 /// Opaque identifier for a `SourceFile` in the `SourceMap`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FileId(pub u32);
@@ -37,12 +39,9 @@ impl SourceFile {
     pub fn new(id: FileId, name: PathBuf, src: Arc<str>) -> Self {
         let mut line_starts = Vec::with_capacity(64);
         line_starts.push(0);
-        for (i, b) in src.bytes().enumerate() {
-            if b == b'\n' {
-                let next = (i as u32).checked_add(1).expect("source file too large");
-                line_starts.push(next);
-            }
-        }
+        line_starts.extend(newline_offsets(&src).map(|offset| {
+            u32::try_from(offset).expect("source file too large")
+        }));
         Self { id, name, src, line_starts, fragments: None, stream_end: None, stream_windows: Vec::new() }
     }
 
@@ -85,9 +84,7 @@ impl SourceFile {
             return Ok(());
         }
         if base != end { return Err("noncontiguous streaming source"); }
-        for (index, byte) in text.bytes().enumerate() {
-            if byte == b'\n' { self.line_starts.push((base + index + 1) as u32); }
-        }
+        self.line_starts.extend(newline_offsets(&text).map(|offset| (base + offset) as u32));
         self.fragments.as_mut().expect("stream storage").push((base, text));
         self.stream_windows.push((base, new_end, hash));
         self.stream_end = Some(new_end);

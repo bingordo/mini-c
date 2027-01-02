@@ -37,7 +37,9 @@ fn load_file_accepts_non_utf8_bytes() {
     let mut sm = SourceMap::new();
     let id = sm.load_file(&path).expect("load non-utf8 C source");
     let file = sm.file(id);
-    assert!(file.src.contains("// raw byte: \u{ff}"));
+    assert!(file.src.contains("// raw byte: \u{e0ff}"));
+    assert_eq!(mini_c_syntax::source_charset::encode_source_text(&file.src).as_slice(),
+        b"int x;\n// raw byte: \xff\nint y;\n");
     assert!(file.src.contains("int y;"));
 
     fs::remove_dir_all(&dir).expect("remove temp dir");
