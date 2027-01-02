@@ -1043,6 +1043,114 @@ int f(int p __attribute__((unused)),
 
     #[cfg(feature = "internal-cpp")]
     #[test]
+    fn internal_cpp_materialized_markers_and_line_mapping_match_cc() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-materialized-markers-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dense = dir.join("dense.c");
+        let mut dense_source = String::new();
+        for i in 0..200 {
+            dense_source.push_str(&format!("int item_{i};\n"));
+        }
+        std::fs::write(&dense, dense_source).unwrap();
+        let header = dir.join("marker_header.h");
+        std::fs::write(
+            &header,
+            "#ifndef MARKER_HEADER_H\n#define MARKER_HEADER_H\nint from_header;\n#endif\n",
+        ).unwrap();
+        let included = dir.join("included.c");
+        std::fs::write(&included, "#include \"marker_header.h\"\n\nint after;\n").unwrap();
+        let broken = dir.join("broken_lines.c");
+        let mut broken_source = String::new();
+        for i in 0..120 {
+            broken_source.push_str(&format!("int ok_{i};\n"));
+        }
+        broken_source.push_str("int broken = ;\n");
+        std::fs::write(&broken, broken_source).unwrap();
+
+        let args = vec![OsString::from("-E"), OsString::from("-nostdinc")];
+        let batch = preprocess::Config { executable: "internal".into(), args: args.clone() };
+        let streamed = preprocess::Config {
+            executable: "internal-stream".into(), args: args.clone(),
+        };
+        let cc = preprocess::Config { executable: "cc".into(), args: args.clone() };
+        let host_cc = std::process::Command::new(&cc.executable)
+            .arg("--version").output().is_ok();
+        let marker_count = |text: &str| -> usize {
+            text.lines().filter(|line| {
+                let Some(rest) = line.trim_start().strip_prefix("# ") else { return false };
+                let mut parts = rest.splitn(2, ' ');
+                let Some(line_no) = parts.next().and_then(|value| value.parse::<u32>().ok())
+                else { return false };
+                let Some(rest) = parts.next() else { return false };
+                line_no > 0
+                    && rest.starts_with('"')
+                    && !rest.starts_with("\"<built-in>\"")
+                    && !rest.starts_with("\"<command-line>\"")
+            }).count()
+        };
+        let dense_output = preprocess::file(&dense, &batch).expect("dense materialized output");
+        assert_eq!(marker_count(&dense_output), 1, "dense markers: {dense_output}");
+        let dense_path = dense.to_string_lossy();
+        assert_eq!(
+            dense_output.matches(dense_path.as_ref()).count(),
+            1,
+            "filename repeated in dense output: {dense_output}"
+        );
+        let dense_map = preprocess::source_map::SourceMap::from_preprocessed(
+            &dense_output, dense.to_str().unwrap(),
+        );
+        for (needle, line) in [("item_0", 1), ("item_99", 100), ("item_199", 200)] {
+            let offset = dense_output.find(needle).expect("dense token");
+            assert_eq!(dense_map.origin(offset).line, line, "{needle}");
+        }
+        let included_output = preprocess::file(&included, &batch).expect("include output");
+        assert_eq!(marker_count(&included_output), 3, "{included_output}");
+        let included_map = preprocess::source_map::SourceMap::from_preprocessed(
+            &included_output, included.to_str().unwrap(),
+        );
+        let header_origin = included_map.origin(
+            included_output.find("from_header").expect("header token"),
+        );
+        assert!(header_origin.file.ends_with("marker_header.h"), "{header_origin:?}");
+        assert_eq!(header_origin.line, 3);
+        let after_origin = included_map.origin(
+            included_output.find("int after").expect("after token"),
+        );
+        assert!(after_origin.file.ends_with("included.c"), "{after_origin:?}");
+        assert_eq!(after_origin.line, 3);
+
+        if host_cc {
+            for (path, internal_output, expected_markers) in [
+                (&dense, &dense_output, 1usize),
+                (&included, &included_output, 3usize),
+            ] {
+                let cc_output = preprocess::file(path, &cc).expect("host cc output");
+                assert_eq!(
+                    marker_count(internal_output),
+                    marker_count(&cc_output),
+                    "marker count mismatch for {}: internal:\n{internal_output}\nGCC:\n{cc_output}",
+                    path.display()
+                );
+                assert_eq!(marker_count(&cc_output), expected_markers);
+            }
+        }
+        for (label, config) in [("internal", &batch), ("internal-stream", &streamed)] {
+            let error = check(broken.to_str().unwrap(), Some(config))
+                .expect_err("broken line must fail CLI check");
+            assert!(error.contains("broken_lines.c:121:"), "{label}: {error}");
+            assert!(check(dense.to_str().unwrap(), Some(config)).is_ok(), "{label} dense");
+            assert!(check(included.to_str().unwrap(), Some(config)).is_ok(), "{label} include");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "internal-cpp")]
+    #[test]
     fn internal_cpp_malformed_macro_invocations_fail_like_cc() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let dir = std::env::temp_dir().join(format!(

@@ -342,6 +342,106 @@ fn read_root_source(path: &Path) -> Result<Arc<str>, String> {
     Ok(Arc::from(mini_c_syntax::source_charset::decode_source_bytes(&bytes)))
 }
 
+/// Maximum number of skipped source lines materialized as blank output lines
+/// before switching to a `# line "file"` marker, matching GCC `-E`.
+const MAX_BLANK_LINES_WITHOUT_MARKER: u32 = 7;
+
+/// Tracks the logical source location the materialized output maps to after
+/// each emitted newline, so markers are only needed for actual file/line
+/// discontinuities instead of every source line.
+struct OutputLineState {
+    mapped_file: Option<u32>,
+    next_line: u32,
+}
+
+impl OutputLineState {
+    fn new(root_file: u32) -> Self {
+        Self { mapped_file: Some(root_file), next_line: 1 }
+    }
+
+    fn finish_line(&mut self, output: &mut String) {
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+            if self.mapped_file.is_some() {
+                self.next_line = self.next_line.saturating_add(1);
+            }
+        }
+    }
+
+    fn begin_file(
+        &mut self,
+        output: &mut String,
+        file: u32,
+        line: u32,
+        marker_filename: impl FnOnce() -> String,
+    ) {
+        self.finish_line(output);
+        output.push_str(&format!("# {} \"{}\"\n", line, marker_filename()));
+        self.mapped_file = Some(file);
+        self.next_line = line;
+    }
+
+    fn append_pack_line(&mut self, output: &mut String, line: &str) {
+        self.finish_line(output);
+        output.push_str(line);
+        if self.mapped_file.is_some() {
+            let newlines = line.bytes().filter(|b| *b == b'\n').count() as u32;
+            self.next_line = self.next_line.saturating_add(newlines.max(1));
+        }
+    }
+
+    fn align_token(
+        &mut self,
+        output: &mut String,
+        logical_file: u32,
+        logical_line: u32,
+        marker_filename: impl FnOnce() -> String,
+    ) {
+        if !output.is_empty() && !output.ends_with('\n') {
+            if self.mapped_file == Some(logical_file) && self.next_line == logical_line {
+                return;
+            }
+            self.finish_line(output);
+        }
+        if self.mapped_file == Some(logical_file) {
+            if logical_line == self.next_line {
+                return;
+            }
+            if logical_line > self.next_line {
+                let gap = logical_line - self.next_line;
+                if gap <= MAX_BLANK_LINES_WITHOUT_MARKER {
+                    for _ in 0..gap {
+                        output.push('\n');
+                    }
+                    self.next_line = logical_line;
+                    return;
+                }
+            }
+        }
+        output.push_str(&format!(
+            "# {} \"{}\"\n",
+            logical_line,
+            marker_filename(),
+        ));
+        self.mapped_file = Some(logical_file);
+        self.next_line = logical_line;
+    }
+
+    fn append_newline(&mut self, output: &mut String) {
+        if !output.ends_with('\n') {
+            output.push('\n');
+            if self.mapped_file.is_some() {
+                self.next_line = self.next_line.saturating_add(1);
+            }
+        }
+    }
+}
+
+fn escape_marker_filename(name: &str) -> String {
+    name.replace('\\', "\\\\").replace('"', "\\\"")
+        .replace('\n', "\\n").replace('\r', "\\r")
+}
+
 fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy: bool)
     -> Result<(String, TokenOrigins, SourceWarningPolicy), String>
 {
@@ -352,6 +452,10 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
     let root = session.source_map.write()
         .map_err(|_| "internal source map lock poisoned")?
         .add_file(path.to_path_buf(), source);
+    let root_filename = {
+        let map = session.source_map.read().unwrap();
+        escape_marker_filename(&map.file(root).name.to_string_lossy())
+    };
     let mut preprocessor = rcc_preprocess::Preprocessor::new(&mut session);
     if track { preprocessor.enable_expansion_traces(); }
     if track_policy { preprocessor.enable_diagnostic_events(); }
@@ -360,11 +464,12 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
     // a complete pp-token Vec while building a second full output String.
     // The callback receives current #line metadata from the preprocessor.
     // Nothing is committed: a late error discards all buffered text.
-    let mut output = String::new();
+    let mut output = format!("# 1 \"{root_filename}\"\n");
     let mut origins = TokenOrigins::default();
     let mut warning_policy = SourceWarningPolicy::default();
     let mut names = std::collections::HashMap::<u32, Arc<str>>::new();
-    let mut last_origin: Option<(u32, u32)> = None;
+    let mut seen_physical_files = std::collections::HashSet::from([root.0]);
+    let mut line_state = OutputLineState::new(root.0);
     let mut adapter_error: Option<String> = None;
     preprocessor.run_with_context_sink(root, &mut |context, chunk| {
         if adapter_error.is_some() {
@@ -392,13 +497,12 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
             }
             while pack_events.peek().is_some_and(|(position, _)| *position == index) {
                 let (_, event) = pack_events.next().expect("peeked pack event");
-                if !output.is_empty() && !output.ends_with('\n') { output.push('\n'); }
-                output.push_str(&format_pack_event(event));
+                line_state.append_pack_line(&mut output, &format_pack_event(event));
             }
             match token.kind {
                 PpTokenKind::Whitespace | PpTokenKind::Eof => continue,
                 PpTokenKind::Newline => {
-                    if !output.ends_with('\n') { output.push('\n'); }
+                    line_state.append_newline(&mut output);
                     continue;
                 }
                 _ => {}
@@ -418,19 +522,22 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
             let spelling = rcc_lexer::strip_line_splices(raw);
             let original_file = !source.name.to_string_lossy().starts_with('<');
             if original_file {
+                let physical_file = token.span.file.0;
+                if physical_file != root.0 && !seen_physical_files.contains(&physical_file) {
+                    seen_physical_files.insert(physical_file);
+                    line_state.begin_file(&mut output, physical_file, 1, || {
+                        escape_marker_filename(&source.name.to_string_lossy())
+                    });
+                } else {
+                    seen_physical_files.insert(physical_file);
+                }
                 let logical_file = context.line_overrides.effective_file(
                     &map, token.span.file, token.span.lo);
                 let logical_line = context.line_overrides.effective_line(
                     &map, token.span.file, token.span.lo);
-                let location = (logical_file.0, logical_line);
-                if last_origin != Some(location) {
-                    if !output.is_empty() && !output.ends_with('\n') { output.push('\n'); }
-                    let filename = map.file(logical_file).name.to_string_lossy()
-                        .replace('\\', "\\\\").replace('"', "\\\"")
-                        .replace('\n', "\\n").replace('\r', "\\r");
-                    output.push_str(&format!("# {} \"{}\"\n", logical_line, filename));
-                    last_origin = Some(location);
-                }
+                line_state.align_token(&mut output, logical_file.0, logical_line, || {
+                    escape_marker_filename(&map.file(logical_file).name.to_string_lossy())
+                });
             }
             // Token separation is conservative: 'a + + b' must not
             // become 'a ++ b', nor can adjacent pp-numbers merge.
@@ -463,8 +570,7 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
             }
         }
         for (_, event) in pack_events {
-            if !output.is_empty() && !output.ends_with('\n') { output.push('\n'); }
-            output.push_str(&format_pack_event(event));
+            line_state.append_pack_line(&mut output, &format_pack_event(event));
         }
     });
 
@@ -502,7 +608,9 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
     if let Some(error) = adapter_error {
         return Err(error);
     }
-    output.push('\n');
+    if !output.ends_with('\n') {
+        output.push('\n');
+    }
     Ok((output, origins, warning_policy))
 }
 
@@ -516,6 +624,228 @@ fn c_identifier(name: &str) -> bool {
 mod tests {
     use super::*;
     use std::{ffi::OsString, time::{SystemTime, UNIX_EPOCH}};
+
+    fn normalized_materialized_signature(text: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                lines.push(String::new());
+                continue;
+            }
+            if let Some((line_no, file)) = crate::source_map::parse_marker(line) {
+                let file = file.unwrap_or_default();
+                if line_no == 0 || matches!(file.as_str(), "<built-in>" | "<command-line>") {
+                    continue;
+                }
+                lines.push(format!("# {line_no} \"{file}\""));
+            } else {
+                lines.push(line.chars().filter(|ch| !ch.is_whitespace()).collect());
+            }
+        }
+        lines
+    }
+
+    fn filename_marker_count(text: &str) -> usize {
+        text.lines().filter(|line| {
+            matches!(
+                crate::source_map::parse_marker(line),
+                Some((line_no, Some(file)))
+                    if line_no > 0 && !matches!(file.as_str(), "<built-in>" | "<command-line>")
+            )
+        }).count()
+    }
+
+    #[test]
+    fn materialized_markers_only_at_discontinuities_and_preserve_mapping() {
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-marker-density-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("many.c");
+        let lines = 200usize;
+        let mut source = String::new();
+        for i in 0..lines {
+            source.push_str(&format!("int item_{i};\n"));
+        }
+        std::fs::write(&root, &source).unwrap();
+        let args = [OsString::from("-E"), OsString::from("-nostdinc")];
+        let output = file(&root, &args).expect("materialized internal CPP output");
+        let root_text = root.to_string_lossy().to_string();
+        assert_eq!(filename_marker_count(&output), 1, "{output}");
+        assert_eq!(
+            output.matches(&root_text).count(),
+            1,
+            "filename must not repeat for synchronized lines: {output}"
+        );
+        let map = crate::source_map::SourceMap::from_preprocessed(
+            &output, root.to_str().unwrap(),
+        );
+        for i in 0..lines {
+            let needle = format!("item_{i}");
+            let offset = output.find(&needle).expect("declaration in output");
+            let origin = map.origin(offset);
+            assert!(origin.file.ends_with("many.c"), "{origin:?}");
+            assert_eq!(origin.line, i + 1, "{needle}");
+        }
+
+        let blanks = dir.join("blanks.c");
+        std::fs::write(&blanks, "int a;\n\nint b;\n\n\nint c;\n").unwrap();
+        let output = file(&blanks, &args).expect("blank-line output");
+        assert_eq!(filename_marker_count(&output), 1, "{output}");
+        assert_eq!(output.lines().filter(|line| line.is_empty()).count(), 3, "{output}");
+        let map = crate::source_map::SourceMap::from_preprocessed(
+            &output, blanks.to_str().unwrap(),
+        );
+        for (needle, line) in [("int a", 1), ("int b", 3), ("int c", 6)] {
+            assert_eq!(map.origin(output.find(needle).unwrap()).line, line, "{needle}");
+        }
+
+        let gap = dir.join("gap.c");
+        std::fs::write(&gap, format!("int a;\n{}int b;\n", "\n".repeat(20))).unwrap();
+        let output = file(&gap, &args).expect("large-gap output");
+        assert_eq!(filename_marker_count(&output), 2, "{output}");
+        assert!(output.contains("# 22 \""), "{output}");
+        let map = crate::source_map::SourceMap::from_preprocessed(
+            &output, gap.to_str().unwrap(),
+        );
+        assert_eq!(map.origin(output.find("int b").unwrap()).line, 22);
+
+        let header = dir.join("h.h");
+        std::fs::write(&header, "#ifndef H_H\n#define H_H\nint from_header;\n#endif\n").unwrap();
+        let included = dir.join("inc.c");
+        std::fs::write(&included, "#include \"h.h\"\nint after;\n").unwrap();
+        let output = file(&included, &args).expect("include output");
+        assert_eq!(filename_marker_count(&output), 3, "{output}");
+        assert!(output.contains(&format!("# 1 \"{}\"", header.display())), "{output}");
+        let map = crate::source_map::SourceMap::from_preprocessed(
+            &output, included.to_str().unwrap(),
+        );
+        let header_origin = map.origin(output.find("from_header").unwrap());
+        assert!(header_origin.file.ends_with("h.h"), "{header_origin:?}");
+        assert_eq!(header_origin.line, 3);
+        let after_origin = map.origin(output.find("int after").unwrap());
+        assert!(after_origin.file.ends_with("inc.c"), "{after_origin:?}");
+        assert_eq!(after_origin.line, 2);
+
+        let line = dir.join("line.c");
+        std::fs::write(
+            &line,
+            "int a;\n#line 100 \"virtual.c\"\nint b;\nint c;\n#line 5\nint d;\n",
+        ).unwrap();
+        let output = file(&line, &args).expect("line output");
+        assert_eq!(filename_marker_count(&output), 3, "{output}");
+        let map = crate::source_map::SourceMap::from_preprocessed(
+            &output, line.to_str().unwrap(),
+        );
+        for (needle, file, line_no) in [
+            ("int a", line.to_string_lossy().to_string(), 1),
+            ("int b", "virtual.c".to_string(), 100),
+            ("int c", "virtual.c".to_string(), 101),
+            ("int d", "virtual.c".to_string(), 5),
+        ] {
+            let origin = map.origin(output.find(needle).unwrap());
+            assert_eq!(origin.file, file, "{needle}");
+            assert_eq!(origin.line, line_no, "{needle}");
+        }
+
+        let pack = dir.join("pack.c");
+        std::fs::write(
+            &pack,
+            "int a;\n#pragma pack(push, 1)\nint b;\n#pragma pack(pop)\nint c;\n",
+        ).unwrap();
+        let output = file(&pack, &args).expect("pack output");
+        assert_eq!(filename_marker_count(&output), 1, "{output}");
+        assert!(output.contains("#pragma pack(push, 1)"), "{output}");
+        assert!(output.contains("#pragma pack(pop)"), "{output}");
+        let map = crate::source_map::SourceMap::from_preprocessed(
+            &output, pack.to_str().unwrap(),
+        );
+        for (needle, line_no) in [("int a", 1), ("int b", 3), ("int c", 5)] {
+            assert_eq!(map.origin(output.find(needle).unwrap()).line, line_no, "{needle}");
+        }
+
+        let macro_file = dir.join("macro.c");
+        std::fs::write(
+            &macro_file,
+            "#define VAL 42\nint a;\nint b = VAL;\n",
+        ).unwrap();
+        let output = file(&macro_file, &args).expect("macro-origin output");
+        assert_eq!(filename_marker_count(&output), 2, "{output}");
+        let map = crate::source_map::SourceMap::from_preprocessed(
+            &output, macro_file.to_str().unwrap(),
+        );
+        let macro_offset = output.find("42").expect("macro replacement");
+        assert_eq!(map.origin(macro_offset).line, 1, "{output}");
+        let semi = macro_offset + output[macro_offset..].find(';').expect("macro semicolon");
+        assert_eq!(map.origin(semi).line, 3, "{output}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn materialized_marker_and_blank_line_structure_matches_cc() {
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-marker-oracle-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut consecutive = String::new();
+        for i in 0..64 { consecutive.push_str(&format!("int v{i};\n")); }
+        let mut gaps = String::new();
+        for i in 0..=12 {
+            for _ in 0..i { gaps.push('\n'); }
+            gaps.push_str(&format!("int g{i};\n"));
+        }
+        let fixtures: Vec<(&str, String)> = vec![
+            ("consecutive.c", consecutive),
+            ("gaps.c", gaps),
+            ("conditions.c", "int a;\n#if 0\nint skip;\n#endif\nint b;\n#if defined(NOPE)\nint x;\n#else\nint c;\n#endif\n".into()),
+            ("leading.c", "\n\n\nint lead;\n".into()),
+            ("directives.c", "#define A 1\n#define B 2\n".into()),
+            ("empty.c", String::new()),
+            ("line.c", "int a;\n#line 100 \"virtual.c\"\nint b;\nint c;\n#line 5\nint d;\n".into()),
+            ("linefirst.c", "#line 45 \"generated.c\"\nint first;\nint second;\n".into()),
+            ("pack.c", "int a;\n#pragma pack(push, 1)\nint b;\n#pragma pack(pop)\nint c;\n".into()),
+            ("macro.c", "#define ID(x) x\nint a =\nID(1);\nint b = ID(2);\n".into()),
+            ("include.c", "#include \"oracle_hdr.h\"\nint after;\n".into()),
+            ("header_gap.c", "#include \"oracle_gap.h\"\nint after;\n".into()),
+        ];
+        std::fs::write(
+            dir.join("oracle_hdr.h"),
+            "#ifndef ORACLE_HDR_H\n#define ORACLE_HDR_H\nint from_header;\n#endif\n",
+        ).unwrap();
+        std::fs::write(dir.join("oracle_gap.h"), format!("{}int from_gap;\n", "\n".repeat(9))).unwrap();
+        let args = [OsString::from("-E"), OsString::from("-nostdinc")];
+        for (name, source) in fixtures {
+            let root = dir.join(name);
+            std::fs::write(&root, source).unwrap();
+            let internal = file(&root, &args).expect("internal materialized output");
+            let external = crate::file(&root, &crate::Config {
+                executable: OsString::from("cc"),
+                args: args.to_vec(),
+            });
+            let external = match external {
+                Ok(output) => output,
+                Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(error) => panic!("host cc failed for {name}: {error}"),
+            };
+            assert_eq!(
+                normalized_materialized_signature(&internal),
+                normalized_materialized_signature(&external),
+                "{name}: internal:\n{internal}\nGCC:\n{external}"
+            );
+            assert_eq!(
+                filename_marker_count(&internal),
+                filename_marker_count(&external),
+                "{name}: marker count mismatch\ninternal:\n{internal}\nGCC:\n{external}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn rv64_cpp_isa_predefines_match_selected_profile() {
