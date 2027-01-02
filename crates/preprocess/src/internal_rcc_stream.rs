@@ -285,18 +285,31 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
             } else {
                 Arc::from(rcc_lexer::strip_line_splices(raw))
             };
+            let (start_rel, end_rel) =
+                crate::token_origins::logical_physical_bounds(raw, spelling.len());
+            let logical_lo = start + start_rel;
+            let logical_hi = start + end_rel;
+            let (Ok(logical_lo32), Ok(logical_hi32)) =
+                (u32::try_from(logical_lo), u32::try_from(logical_hi)) else {
+                    output_error = Some("preprocessor token span exceeds source size".into());
+                    context.request_cancel();
+                    break;
+                };
+            let mut logical_span = token.span;
+            logical_span.lo.0 = logical_lo32;
+            logical_span.hi.0 = logical_hi32;
             let logical_file = context.line_overrides.effective_file(
-                &map, token.span.file, token.span.lo,
+                &map, token.span.file, logical_span.lo,
             );
             let file = by_file.entry(logical_file.0).or_insert_with(|| {
                 Arc::<str>::from(map.file(logical_file).name.to_string_lossy().as_ref())
             }).clone();
             let line = context.line_overrides.effective_line(
-                &map, token.span.file, token.span.lo,
+                &map, token.span.file, logical_span.lo,
             );
-            let column = map.lookup_line_col(token.span.file, token.span.lo).col as usize;
+            let column = map.lookup_line_col(token.span.file, logical_span.lo).col as usize;
             let expansion = capture_expansion!(context, &map, index, frame_cache);
-            let Some((source, start, end)) = physical.source_origin(start..end) else {
+            let Some((source, start, end)) = physical.source_origin(logical_lo..logical_hi) else {
                 output_error = Some("preprocessor returned an invalid source origin".into());
                 context.request_cancel();
                 break;

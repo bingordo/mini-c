@@ -65,6 +65,77 @@ fn detach_expansion(origin: &Arc<MacroOrigin>) -> Arc<MacroOrigin> {
     parent.expect("nonempty macro expansion")
 }
 
+fn phase_one_byte(bytes: &[u8], at: usize) -> (u8, usize) {
+    if bytes.get(at) == Some(&b'?') && bytes.get(at + 1) == Some(&b'?') {
+        let mapped = match bytes.get(at + 2) {
+            Some(b'=') => Some(b'#'), Some(b'/') => Some(b'\\'),
+            Some(b'\'') => Some(b'^'), Some(b'(') => Some(b'['),
+            Some(b')') => Some(b']'), Some(b'!') => Some(b'|'),
+            Some(b'<') => Some(b'{'), Some(b'>') => Some(b'}'),
+            Some(b'-') => Some(b'~'), _ => None,
+        };
+        if let Some(mapped) = mapped {
+            return (mapped, 3);
+        }
+    }
+    (bytes[at], 1)
+}
+
+fn splice_width(bytes: &[u8], at: usize) -> Option<usize> {
+    let (ch, width) = phase_one_byte(bytes, at);
+    if ch != b'\\' {
+        return None;
+    }
+    match bytes.get(at + width) {
+        Some(b'\n') => Some(width + 1),
+        Some(b'\r') if bytes.get(at + width + 1) == Some(&b'\n') => Some(width + 2),
+        _ => None,
+    }
+}
+
+/// Map a logical (phase-1/2) byte offset inside a physical token spelling back
+/// to the physical source byte boundary. Start boundaries skip following
+/// splices to point at the first logical character; end boundaries stop
+/// immediately after the last consumed logical character.
+pub(crate) fn logical_physical_offset(
+    raw: &str,
+    logical_offset: usize,
+    skip_splices_at_boundary: bool,
+) -> usize {
+    let bytes = raw.as_bytes();
+    let mut physical = 0usize;
+    let mut logical = 0usize;
+    while physical < bytes.len() {
+        if let Some(skip) = splice_width(bytes, physical) {
+            physical += skip;
+            continue;
+        }
+        if logical == logical_offset {
+            return physical;
+        }
+        let (_, width) = phase_one_byte(bytes, physical);
+        physical += width;
+        logical += 1;
+        if logical == logical_offset && !skip_splices_at_boundary {
+            return physical;
+        }
+        if logical > logical_offset {
+            return physical;
+        }
+    }
+    physical
+}
+
+/// Physical bounds of a token after removing leading/internal splices and
+/// phase-1 trigraph expansions. The supplied logical length is the stripped
+/// spelling's byte length.
+pub(crate) fn logical_physical_bounds(raw: &str, logical_len: usize) -> (usize, usize) {
+    (
+        logical_physical_offset(raw, 0, true),
+        logical_physical_offset(raw, logical_len, false),
+    )
+}
+
 fn excerpt_at(source: &str, lo: usize, hi: usize) -> Option<(&str, usize, usize)> {
     let before = source.get(..lo)?;
     let line_start = before.rfind('\n').map_or(0, |i| i + 1);
@@ -92,8 +163,13 @@ pub struct TokenOrigin {
 impl TokenOrigin {
     /// Resolve a range within this token, never across unrelated spellings.
     pub fn excerpt(&self, start: usize, end: usize) -> Option<(&str, usize, usize)> {
-        let lo = self.source_start + start.checked_sub(self.output_start)?;
-        let hi = self.source_start + end.min(self.output_end).checked_sub(self.output_start)?;
+        let raw = self.source.get(self.source_start..self.source_end)?;
+        let start_delta = start.checked_sub(self.output_start)?;
+        let end_delta = end.min(self.output_end).checked_sub(self.output_start)?;
+        let lo = self.source_start
+            + logical_physical_offset(raw, start_delta, true);
+        let hi = self.source_start
+            + logical_physical_offset(raw, end_delta, false);
         excerpt_at(&self.source, lo, hi.min(self.source_end))
     }
 }
@@ -222,4 +298,40 @@ mod tests {
         assert!(after.is_some());
     }
 
+}
+
+#[cfg(test)]
+mod splice_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn logical_offsets_map_across_leading_internal_and_trigraph_splices() {
+        let raw = "\\\nvar\\\r\nia??/\nble";
+        assert_eq!(logical_physical_bounds(raw, 8), (2, 17));
+        for (offset, start, end) in [
+            (0, 2, 2),
+            (1, 3, 3),
+            (3, 8, 5),
+            (5, 14, 10),
+            (8, 17, 17),
+        ] {
+            assert_eq!(logical_physical_offset(raw, offset, true), start,
+                "start offset {offset}");
+            assert_eq!(logical_physical_offset(raw, offset, false), end,
+                "end offset {offset}");
+        }
+    }
+
+    #[test]
+    fn spliced_token_excerpts_select_the_physical_continuation_line() {
+        let raw = "\\\nvar\\\r\nia??/\nble";
+        let origin = TokenOrigin {
+            output_start: 100, output_end: 108,
+            source: Arc::from(raw), source_start: 2, source_end: 17,
+            file: "root.c".into(), line: 2, column: 1, expansion: None,
+        };
+        assert_eq!(origin.excerpt(100, 102), Some(("var\\\r", 1, 3)));
+        assert_eq!(origin.excerpt(103, 105), Some(("ia??/", 1, 3)));
+        assert_eq!(origin.excerpt(105, 108), Some(("ble", 1, 4)));
+    }
 }

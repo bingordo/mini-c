@@ -3541,5 +3541,69 @@ fn bare_function_like_macro_names_match_cli_modes_and_gcc() {
     assert_eq!(stream_error, batch_error, "bare macro diagnostic parity");
     assert!(batch_error.contains(":8:"), "{batch_error}");
     assert!(batch_error.contains("missing"), "{batch_error}");
+}
+
+#[cfg(feature = "internal-cpp")]
+#[test]
+fn internal_line_splices_match_gcc_in_cli_and_map_leading_continuation_locations() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let dir = std::env::temp_dir().join(format!(
+        "mini-c-cli-splice-{}-{}", std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.join("splice.c");
+    let p = root.to_str().unwrap();
+    let args: Vec<OsString> = ["-E", "-std=c99", "-nostdinc"].into_iter()
+        .map(OsString::from).collect();
+    let batch = preprocess::Config { executable: "internal".into(), args: args.clone() };
+    let streamed = preprocess::Config { executable: "internal-stream".into(), args: args.clone() };
+    let host = std::process::Command::new("cc").arg("--version").output().is_ok();
+
+    for (label, eol) in [("lf", "\n"), ("crlf", "\r\n")] {
+        std::fs::write(&root, format!(concat!(
+            "int var\\{eol}iable = 1;{eol}",
+            "int number = 1\\{eol}2;{eol}",
+            "int total(void) {{ return var\\{eol}iable + number; }}{eol}",
+        ), eol = eol)).unwrap();
+        for (mode, config) in [("internal", &batch), ("internal-stream", &streamed)] {
+            let result = check(p, Some(config));
+            assert!(result.is_ok(), "{label} {mode}: {result:?}");
+        }
+        if host {
+            let cc_pp = preprocess::Config {
+                executable: "cc".into(),
+                args: ["-E", "-P", "-std=c99", "-pedantic-errors", "-nostdinc"]
+                    .into_iter().map(OsString::from).collect(),
+            };
+            let logical = preprocess::file(&root, &cc_pp).expect("GCC -E oracle");
+            assert!(logical.contains("variable") && logical.contains("12"), "{logical}");
+            assert!(!logical.contains("\\\n") && !logical.contains("\\\r"), "{logical}");
+            let gcc_output = dir.join(format!("{label}-gcc.i"));
+            std::fs::write(&gcc_output, logical).unwrap();
+            assert!(check(gcc_output.to_str().unwrap(), None).is_ok(),
+                "raw mode over GCC -E output must pass");
+        }
+    }
+
+    std::fs::write(&root, concat!(
+        "int f(void) {\n",
+        "    return \\\n",
+        "missing_name;\n",
+        "}\n",
+    )).unwrap();
+    let batch_error = check(p, Some(&batch)).unwrap_err();
+    let stream_error = check(p, Some(&streamed)).unwrap_err();
+    assert_eq!(stream_error, batch_error, "batch/stream diagnostic parity");
+    assert!(batch_error.contains(":3:1: error: undeclared identifier 'missing_name'"),
+        "{batch_error}");
+    assert!(batch_error.contains("missing_name;"), "{batch_error}");
+    if host {
+        let output = std::process::Command::new("cc")
+            .args(["-std=c99", "-pedantic-errors", "-fsyntax-only"]).arg(&root)
+            .output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(":3:1: error:"), "GCC oracle: {stderr}");
+        assert!(stderr.contains("missing_name"), "GCC oracle: {stderr}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
