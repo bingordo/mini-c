@@ -297,6 +297,14 @@ impl Iterator for Tokenizer<'_> {
                     return Some(self.make_token(PpTokenKind::Ident, lo));
                 }
 
+                // A standalone backslash is an ordinary preprocessing
+                // token under C99 6.4p1 (including one produced by a
+                // trigraph). It is not necessarily a valid parser token.
+                '\\' => {
+                    self.cursor.bump();
+                    return Some(self.make_token(PpTokenKind::Unknown, lo));
+                }
+
                 // ── pp-number, digit-initial form (C99 §6.4.8) ────────
                 c if c.is_ascii_digit() => {
                     return Some(self.scan_pp_number(lo));
@@ -1214,6 +1222,23 @@ mod annex_d_tests {
             let mut tokens = Tokenizer::new(FileId(0), spelling);
             assert_eq!(tokens.next().unwrap().kind, PpTokenKind::Ident);
             assert!(tokens.first_invalid_ucn().is_some(), "{spelling}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod standalone_backslash_tests {
+    use super::*;
+
+    #[test]
+    fn standalone_backslash_and_trigraph_are_pp_tokens() {
+        for spelling in ["\\", "??/"] {
+            let mut tokenizer = Tokenizer::new(FileId(0), spelling);
+            let token = tokenizer.next().expect("standalone pp token");
+            assert_eq!(token.kind, PpTokenKind::Unknown);
+            assert_eq!(token.span.hi.0 as usize, spelling.len());
+            assert!(tokenizer.next().is_none());
+            assert!(tokenizer.take_diagnostics().is_empty());
         }
     }
 }

@@ -1095,3 +1095,10 @@ fn c99_annex_d_rejects_invalid_identifier_ucns() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn gnu_named_variadic_macros_match_reference() {
+    let fixture = "#define GROUP(tag, members...) tag members\nGROUP(int, a, b);\n";
+    compare_mode(fixture, &["-std=gnu99"], ReferenceMode::Gnu99);
+    compare_mode(fixture, &["-D_GNU_SOURCE"], ReferenceMode::Gnu99);
+}
