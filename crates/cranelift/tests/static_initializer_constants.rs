@@ -82,3 +82,58 @@ int main(void) {
     assert!(gcc_run.status.success(), "GCC executable oracle exited {:?}", gcc_run.status);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn dense_nested_and_repeated_initializers_execute_with_final_values() {
+    let mut dense = String::new();
+    for i in 0..4096 {
+        if i > 0 { dense.push(','); }
+        dense.push_str(&(i % 257).to_string());
+    }
+    let mut matrix = String::new();
+    for i in 0..16 * 16 {
+        if i > 0 { matrix.push(','); }
+        matrix.push_str(&(i * 3 % 251).to_string());
+    }
+    let source = format!(concat!(
+        "int dense[4096] = {{ {} }};\n",
+        "int matrix[16][16] = {{ {} }};\n",
+        "int repeated[64] = {{ [0]=1, [1]=2, [63]=3, [0]=4, [31]=5, [63]=6, [0]=7 }};\n",
+        "struct P {{ int x; int y; }};\n",
+        "union U {{ int a; int b; struct P p; }};\n",
+        "union U u = {{ .a=5, .b=9, .p.x=11, .a=12 }};\n",
+        "struct S {{ struct P p[2]; int tail; }};\n",
+        "struct S s = {{ .p[0].x=1, .p[1].y=2, .p[0].x=3, .tail=4 }};\n",
+        "int main(void) {{\n",
+        "  for (int i=0;i<4096;i++) if (dense[i] != i % 257) return 1;\n",
+        "  for (int r=0;r<16;r++) for (int c=0;c<16;c++)\n",
+        "    if (matrix[r][c] != ((r * 16 + c) * 3) % 251) return 2;\n",
+        "  if (repeated[0] != 7 || repeated[1] != 2 || repeated[2] != 0\n",
+        "      || repeated[31] != 5 || repeated[63] != 6) return 3;\n",
+        "  if (u.a != 12) return 4;\n",
+        "  if (s.p[0].x != 3 || s.p[0].y != 0 || s.p[1].y != 2 || s.tail != 4) return 5;\n",
+        "  return 0;\n",
+        "}}\n"
+    ), dense, matrix);
+    let object = compile_source(&source).expect("dense initializer fixture compiles");
+    let dir = temp_dir("dense-run");
+    let source_path = dir.join("fixture.c");
+    fs::write(&source_path, &source).unwrap();
+    fs::write(dir.join("native.o"), object).unwrap();
+    let link = Command::new("cc").current_dir(&dir)
+        .args(["native.o", "-o", "native"])
+        .output().unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(dir.join("native")).output().unwrap();
+    assert!(run.status.success(), "native dense initializer fixture exited {:?}", run.status);
+    let gcc_exe = dir.join("gcc_oracle");
+    let gcc = Command::new("cc")
+        .args(["-std=c11", "-pedantic-errors"])
+        .arg(&source_path).arg("-o").arg(&gcc_exe)
+        .output().unwrap();
+    assert!(gcc.status.success(), "GCC oracle: {}",
+        String::from_utf8_lossy(&gcc.stderr));
+    let gcc_run = Command::new(&gcc_exe).output().unwrap();
+    assert!(gcc_run.status.success(), "GCC oracle exited {:?}", gcc_run.status);
+    fs::remove_dir_all(&dir).unwrap();
+}
