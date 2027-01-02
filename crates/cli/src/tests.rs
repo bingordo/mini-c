@@ -2261,6 +2261,121 @@ int g(void) { int diagnosed = 0; return 1; }
 }
 
 #[test]
+fn source_warning_pragmas_match_gcc_across_check_driver_modes() {
+    let cases: &[(&str, &str, &[&str], bool)] = &[
+        ("suppressed", r#"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+int f(void) { int unused; return 0; }
+#pragma GCC diagnostic pop
+"#, &["-Wall", "-Werror"], true),
+        ("promoted", r#"
+#pragma GCC diagnostic error "-Wunused-variable"
+int f(void) { int unused; return 0; }
+"#, &[], false),
+        ("warning-only", r#"
+#pragma GCC diagnostic warning "-Wunused-variable"
+int f(void) { int unused; return 0; }
+"#, &[], true),
+        ("nested-error", r#"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+int a(void) { int a_unused; return 0; }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wunused-variable"
+int b(void) { int b_unused; return 0; }
+#pragma GCC diagnostic pop
+int c(void) { int c_unused; return 0; }
+#pragma GCC diagnostic pop
+"#, &[], false),
+        ("nested-pop-ok", r#"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+int a(void) { int a_unused; return 0; }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+int b(void) { int b_unused; return 0; }
+#pragma GCC diagnostic pop
+int c(void) { int c_unused; return 0; }
+#pragma GCC diagnostic pop
+"#, &["-Wall", "-Werror"], true),
+        ("nested-pop-fail", r#"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+int a(void) { int a_unused; return 0; }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+int b(void) { int b_unused; return 0; }
+#pragma GCC diagnostic pop
+int c(void) { int c_unused; return 0; }
+#pragma GCC diagnostic pop
+int d(void) { int d_unused; return 0; }
+"#, &["-Wall", "-Werror"], false),
+        ("shadow-ignored", r#"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wshadow"
+int value;
+int f(void) { int value = 2; return value; }
+#pragma GCC diagnostic pop
+"#, &["-Wshadow", "-Werror"], true),
+        ("shadow-error", r#"
+#pragma GCC diagnostic error "-Wshadow"
+int value;
+int f(void) { int value = 2; return value; }
+"#, &[], false),
+        ("divzero-error", r#"
+#pragma GCC diagnostic error "-Wdiv-by-zero"
+int f(void) { return 1 / 0; }
+"#, &[], false),
+        ("shift-error", r#"
+#pragma GCC diagnostic error "-Wshift-count-overflow"
+unsigned f(unsigned x) { return x << 32; }
+"#, &[], false),
+    ];
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-source-pragma-parity-{}.c", std::process::id()));
+    let p = path.to_str().unwrap();
+    #[cfg(feature = "internal-cpp")]
+    let internal = preprocess::Config {
+        executable: "internal".into(),
+        args: vec!["-E".into(), "-nostdinc".into()],
+    };
+    let external = preprocess::Config::default();
+    let cc_available = std::process::Command::new("cc").arg("--version").output().is_ok();
+    for (name, source, flags, accepted) in cases {
+        std::fs::write(&path, source).unwrap();
+        let mut policy = WarningPolicy::default();
+        for flag in *flags { policy.apply_flag(flag).unwrap(); }
+        let mut modes: Vec<(&str, Option<&preprocess::Config>)> =
+            vec![("raw", None), ("external", cc_available.then_some(&external))];
+        #[cfg(feature = "internal-cpp")]
+        modes.push(("internal", Some(&internal)));
+        for (mode, config) in modes {
+            if mode == "external" && config.is_none() { continue; }
+            let result = check_with_policy(p, config, &policy);
+            assert_eq!(result.is_ok(), *accepted, "{name} {mode}: {result:?}");
+            if !*accepted {
+                assert!(result.unwrap_err().contains("warnings treated as errors"),
+                    "{name} {mode}");
+            }
+        }
+        if cc_available {
+            let output = std::env::temp_dir().join(format!(
+                "mini-c-source-pragma-parity-{name}-{}.s", std::process::id()));
+            let gcc = std::process::Command::new("cc")
+                .args(["-std=c11", "-S"])
+                .args(*flags)
+                .arg(&path).arg("-o").arg(&output)
+                .output().unwrap();
+            assert_eq!(gcc.status.success(), *accepted, "{name} GCC oracle: {}",
+                String::from_utf8_lossy(&gcc.stderr));
+            let _ = std::fs::remove_file(output);
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn pragma_pack_push_pop_and_nested_restore_alignment() {
     let path = std::env::temp_dir().join(format!("mini-c-pragma-pack-{}.c", std::process::id()));
     let source = r#"
