@@ -1570,6 +1570,114 @@ ID( beta));
         assert!(error.contains("2:1: error: unterminated block comment"), "{error}");
     }
 
+    #[cfg(feature = "internal-cpp")]
+    #[test]
+    fn raw_and_internal_cpp_unterminated_comments_fail_like_cc() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-comment-diagnostics-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root_unterminated = dir.join("unterminated.c");
+        std::fs::write(&root_unterminated, "int valid; /* never closed").unwrap();
+        let root_newline = dir.join("unterminated_newline.c");
+        std::fs::write(&root_newline, "int valid; /* never closed\n").unwrap();
+        let nested_unterminated = dir.join("nested_unterminated.c");
+        std::fs::write(&nested_unterminated, "int valid; /* a /* b").unwrap();
+        let header = dir.join("unterminated.h");
+        std::fs::write(&header, "int header_valid; /* never closed").unwrap();
+        let include = dir.join("include_unterminated.c");
+        std::fs::write(&include, "#include \"unterminated.h\"\nint after;\n").unwrap();
+
+        let args: Vec<_> = ["-E", "-nostdinc"].into_iter().map(OsString::from).collect();
+        let batch = preprocess::Config { executable: "internal".into(), args: args.clone() };
+        let streamed = preprocess::Config {
+            executable: "internal-stream".into(), args: args.clone(),
+        };
+        let cc = preprocess::Config {
+            executable: "cc".into(),
+            args: vec![
+                OsString::from("-E"),
+                OsString::from("-std=c11"),
+                OsString::from("-pedantic-errors"),
+                OsString::from("-nostdinc"),
+            ],
+        };
+        let host_cc = std::process::Command::new(&cc.executable)
+            .arg("--version").output().is_ok();
+
+        for (path, expected_file, column) in [
+            (&root_unterminated, &root_unterminated, 12),
+            (&root_newline, &root_newline, 12),
+            (&nested_unterminated, &nested_unterminated, 12),
+            (&header, &header, 19),
+        ] {
+            let location = format!("{}:1:{column}:", expected_file.display());
+            for (label, config) in [
+                ("raw", None),
+                ("internal", Some(&batch)),
+                ("internal-stream", Some(&streamed)),
+            ] {
+                let error = check(path.to_str().unwrap(), config)
+                    .expect_err("unterminated comment must fail CLI check");
+                assert!(error.contains(&location), "{label} {}: {error}", path.display());
+                assert!(error.contains("unterminated block comment"), "{label} {error}");
+            }
+            if host_cc {
+                let error = check(path.to_str().unwrap(), Some(&cc))
+                    .expect_err("host cc must reject unterminated comment");
+                assert!(error.contains(&location), "host cc: {error}");
+                assert!(error.contains("unterminated comment"), "host cc: {error}");
+            }
+        }
+
+        for (label, config) in [("internal", &batch), ("internal-stream", &streamed)] {
+            let error = check(include.to_str().unwrap(), Some(config))
+                .expect_err("unterminated header comment must fail CLI check");
+            assert!(error.contains(&format!("{}:1:19:", header.display())), "{label}: {error}");
+            assert!(error.contains("unterminated block comment"), "{label}: {error}");
+        }
+        assert!(check(include.to_str().unwrap(), None).is_ok(), "raw mode does not expand includes");
+        if host_cc {
+            let error = check(include.to_str().unwrap(), Some(&cc))
+                .expect_err("host cc must reject unterminated header comment");
+            assert!(error.contains(&format!("{}:1:19:", header.display())), "host cc: {error}");
+            assert!(error.contains("unterminated comment"), "host cc: {error}");
+        }
+
+        for (name, source) in [
+            ("closed_newline.c", "int valid; /* closed */\n"),
+            ("closed_eof.c", "int valid; /* closed */"),
+            ("line_eof.c", "int valid; // trailing"),
+            ("empty_comment.c", "int valid; /**/"),
+            ("nested_opener.c", "int valid; /* harmless marker: /* text */\n"),
+            ("nested_opener_eof.c", "int valid; /* harmless marker: /* text */"),
+            ("leading.c", "/* leading */ int valid;\n"),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, source).unwrap();
+            for (label, config) in [
+                ("raw", None),
+                ("internal", Some(&batch)),
+                ("internal-stream", Some(&streamed)),
+            ] {
+                let result = check(path.to_str().unwrap(), config);
+                assert!(result.is_ok(), "{label} {name}: {result:?}");
+            }
+            let internal = preprocess::file(&path, &batch).expect("batch valid comment");
+            assert!(internal.contains("int valid"), "{name}: {internal}");
+            if host_cc {
+                let output = preprocess::file(&path, &cc)
+                    .unwrap_or_else(|error| panic!("host cc rejected {name}: {error}"));
+                assert!(output.contains("int valid"), "{name}: {output}");
+                assert!(check(path.to_str().unwrap(), Some(&cc)).is_ok(), "{name}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn cli_accepts_typed_valid_functions() {
         let unique = format!("mini-c-sema-valid-{}.c", std::process::id());

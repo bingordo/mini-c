@@ -102,6 +102,13 @@ impl RawSource<'_> {
         match self { Self::Borrowed(raw) => raw.first_invalid_ucn(), Self::Streamed(raw) => raw.first_invalid_ucn() }
     }
 
+    fn take_diagnostics(&mut self) -> Vec<rcc_errors::Diagnostic> {
+        match self {
+            Self::Borrowed(raw) => raw.take_diagnostics(),
+            Self::Streamed(raw) => raw.take_diagnostics(),
+        }
+    }
+
     fn raw_bytes(&self) -> usize {
         match self { Self::Borrowed(_) => 0, Self::Streamed(raw) => raw.raw_bytes() }
     }
@@ -599,10 +606,12 @@ impl<'a> Preprocessor<'a> {
         let stream_limit = Cell::new(self.source_byte_limit.saturating_sub(self.source_bytes_seen));
         let stream_failed = Cell::new(false);
         let invalid_ucn = Cell::new(None);
+        let pending_diagnostics = std::cell::RefCell::new(Vec::new());
         let tokens = std::iter::from_fn(|| {
             if scanned.get() >= ceiling.get() { return None; }
             raw.set_byte_limit(stream_limit.get());
             let token = raw.next();
+            pending_diagnostics.borrow_mut().extend(raw.take_diagnostics());
             streamed_bytes.set(raw.raw_bytes());
             stream_failed.set(raw.has_error());
             invalid_ucn.set(raw.first_invalid_ucn());
@@ -629,6 +638,7 @@ impl<'a> Preprocessor<'a> {
             let Some((line, line_end)) = next_directive.take().or_else(|| {
                 ls.next_line().map(|line| (line, last_span.get().map(|span| span.hi)))
             }) else { break; };
+            self.emit_lex_diagnostics(&pending_diagnostics);
             if probe_guard && !line.is_empty() {
                 if streaming {
                     let (text, base) = line_source_window(&source_map, &line);
@@ -748,6 +758,7 @@ impl<'a> Preprocessor<'a> {
                     &self.synthetic_bytes, self.synthetic_byte_limit,
                     self.track_expansions.then_some(&mut traces),
                 );
+                self.emit_lex_diagnostics(&pending_diagnostics);
                 if !self.account_stream_bytes(root, streamed_bytes.get(), &mut accounted_bytes)
                     || !self.account_stream_scan(scanned.get(), &mut accounted, last_span.get())
                     || stream_failed.get() {
@@ -769,6 +780,7 @@ impl<'a> Preprocessor<'a> {
         self.account_stream_scan(scanned.get(), &mut accounted, last_span.get());
 
         drop(ls);
+        self.emit_lex_diagnostics(&pending_diagnostics);
         if let Some(error) = raw.take_error() {
             if !self.halted {
                 self.session.handler.err(format!("cannot read C source {}: {error}", path.display())).emit();
@@ -813,6 +825,33 @@ impl<'a> Preprocessor<'a> {
         }
         self.include_stack.pop();
         self.line_overrides.leave_file();
+    }
+
+    /// Move lexical errors produced by the active file's incremental
+    /// tokenizer into the session diagnostic stream. Guard fingerprint
+    /// scans use their own tokenizer and deliberately do not drain it, so
+    /// each header diagnostic is emitted once by its active walk.
+    fn emit_lex_diagnostics(
+        &mut self,
+        pending: &std::cell::RefCell<Vec<rcc_errors::Diagnostic>>,
+    ) {
+        let diagnostics = std::mem::take(&mut *pending.borrow_mut());
+        for diagnostic in diagnostics {
+            if !matches!(
+                diagnostic.level,
+                rcc_errors::Level::Error | rcc_errors::Level::Bug
+            ) {
+                // Nested block-comment openers are advisory only (GCC
+                // accepts them as ordinary comment text).
+                continue;
+            }
+            if diagnostic.code == Some(rcc_errors::codes::E0005) {
+                // Invalid identifier UCNs are already reported once from
+                // first_invalid_ucn below.
+                continue;
+            }
+            self.session.handler.emit(&diagnostic);
+        }
     }
 
     fn account_stream_bytes(&mut self, file: FileId, observed: usize, accounted: &mut usize) -> bool {
@@ -3462,6 +3501,157 @@ A _Pragma("pop_macro(\"A\")") A
                 src[t.span.lo.0 as usize..t.span.hi.0 as usize].to_string()
             })
             .collect()
+    }
+
+    #[test]
+    fn lexical_block_comment_eof_error_is_propagated_once() {
+        let (mut sess, root, cap) = seed("int valid; /* never closed");
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(root);
+        assert_eq!(joined_text(&pp, &out), "intvalid;");
+        let diagnostics = cap.diagnostics();
+        let errors: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.level == Level::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "{diagnostics:?}");
+        assert_eq!(errors[0].code, Some(rcc_errors::codes::E0004));
+        assert!(errors[0].message.contains("unterminated block comment"));
+        let primary = errors[0]
+            .labels
+            .iter()
+            .find(|label| label.primary)
+            .expect("primary label");
+        assert_eq!(primary.span.lo.0, 11);
+        assert_eq!(primary.span.hi.0, 13);
+
+        // GCC accepts an inner `/*` as ordinary comment text even under
+        // -pedantic-errors; it must not fail Mini-C preprocessing.
+        let (mut sess, root, cap) = seed("int valid; /* harmless marker: /* text */\n");
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(root);
+        assert_eq!(joined_text(&pp, &out), "intvalid;");
+        assert!(cap.diagnostics().is_empty(), "{:?}", cap.diagnostics());
+
+        for source in [
+            "int valid; /* closed */\n",
+            "int valid; /* closed */",
+            "int valid; // trailing",
+            "int valid; /**/",
+            "int valid; /* a /* b */",
+            "/* leading */ int valid;\n",
+        ] {
+            let (mut sess, root, cap) = seed(source);
+            let mut pp = Preprocessor::new(&mut sess);
+            let out = pp.run(root);
+            assert_eq!(joined_text(&pp, &out), "intvalid;", "{source:?}");
+            assert!(cap.diagnostics().is_empty(), "{source:?}: {:?}", cap.diagnostics());
+        }
+    }
+
+    #[test]
+    fn included_header_comment_error_is_not_duplicated_by_guard_scan() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let header = tmp.path().join("unterminated.h");
+        fs::write(&header, "int header_valid; /* never closed").expect("write header");
+        let root = tmp.path().join("root.c");
+        fs::write(&root, "#include \"unterminated.h\"\nint after;\n").expect("write root");
+
+        let cap = CaptureEmitter::new();
+        let mut sess =
+            Session::with_handler(Options::default(), Handler::with_emitter(Box::new(cap.clone())));
+        let id = sess.source_map.write().unwrap().load_file(&root).expect("load root");
+        let mut pp = Preprocessor::new(&mut sess);
+        let _ = pp.run(id);
+        let diagnostics = cap.diagnostics();
+        let errors: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.level == Level::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "{diagnostics:?}");
+        assert_eq!(errors[0].code, Some(rcc_errors::codes::E0004));
+        let label = errors[0]
+            .labels
+            .iter()
+            .find(|label| label.primary)
+            .expect("primary label");
+        let map = pp.session.source_map.read().unwrap();
+        let file = map.file(label.span.file);
+        assert!(file.name.ends_with("unterminated.h"), "{}", file.name.display());
+        let position = map.lookup_line_col(label.span.file, label.span.lo);
+        assert_eq!((position.line, position.col), (1, 19));
+
+        // A properly closed trailing comment in an included header works.
+        let valid_header = tmp.path().join("closed.h");
+        fs::write(&valid_header, "int header_valid; /* closed */").expect("write header");
+        let valid_root = tmp.path().join("valid.c");
+        fs::write(&valid_root, "#include \"closed.h\"\nint after;\n").expect("write root");
+        let cap = CaptureEmitter::new();
+        let mut sess =
+            Session::with_handler(Options::default(), Handler::with_emitter(Box::new(cap.clone())));
+        let id = sess.source_map.write().unwrap().load_file(&valid_root).expect("load root");
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        assert_eq!(joined_text(&pp, &out), "intheader_valid;intafter;");
+        assert!(cap.diagnostics().is_empty(), "{:?}", cap.diagnostics());
+    }
+
+    #[test]
+    fn streamed_comment_windows_discard_incomplete_lexical_errors() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let closed_path = tmp.path().join("closed_large.c");
+        let mut closed = String::from("int before; /*");
+        closed.push_str(&"x\n".repeat(80_000));
+        closed.push_str("*/\nint after;\n");
+        fs::write(&closed_path, closed).expect("write closed fixture");
+        let (mut sess, cap) = Session::for_test();
+        let root = sess.source_map.write().unwrap().add_stream_file(closed_path);
+        let mut pp = Preprocessor::new(&mut sess);
+        let mut closed_tokens = String::new();
+        pp.run_with_context_sink(root, &mut |context, chunk| {
+            let map = context.session.source_map.read().unwrap();
+            for token in chunk {
+                let lo = token.span.lo.0 as usize;
+                let hi = token.span.hi.0 as usize;
+                let (source, start, end) = map
+                    .file(token.span.file)
+                    .source_origin(lo..hi)
+                    .expect("live streamed token source");
+                closed_tokens.push_str(&source[start..end]);
+            }
+        });
+        assert_eq!(closed_tokens, "intbefore;intafter;");
+        assert!(cap.diagnostics().is_empty(), "{:?}", cap.diagnostics());
+
+        let open_path = tmp.path().join("open_large.c");
+        let mut open = String::from("int valid; /*");
+        open.push_str(&"x\n".repeat(80_000));
+        open.push('\n');
+        fs::write(&open_path, open).expect("write open fixture");
+        let (mut sess, cap) = Session::for_test();
+        let root = sess.source_map.write().unwrap().add_stream_file(open_path);
+        let mut pp = Preprocessor::new(&mut sess);
+        let mut open_tokens = String::new();
+        pp.run_with_context_sink(root, &mut |context, chunk| {
+            let map = context.session.source_map.read().unwrap();
+            for token in chunk {
+                let lo = token.span.lo.0 as usize;
+                let hi = token.span.hi.0 as usize;
+                let (source, start, end) = map
+                    .file(token.span.file)
+                    .source_origin(lo..hi)
+                    .expect("live streamed token source");
+                open_tokens.push_str(&source[start..end]);
+            }
+        });
+        assert_eq!(open_tokens, "intvalid;");
+        let diagnostics = cap.diagnostics();
+        let errors: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.level == Level::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "{diagnostics:?}");
+        assert_eq!(errors[0].code, Some(rcc_errors::codes::E0004));
     }
 
     #[test]

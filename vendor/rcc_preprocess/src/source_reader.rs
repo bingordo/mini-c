@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, Read};
 use std::sync::{Arc, RwLock};
 
+use rcc_errors::Diagnostic;
 use rcc_lexer::{PpToken, PpTokenKind, Tokenizer};
 use rcc_span::{BytePos, FileId, SourceMap, Span};
 
@@ -20,6 +21,7 @@ pub(crate) struct SourceReader<R> {
     eof: bool,
     error: Option<String>,
     first_invalid_ucn: Option<Span>,
+    diagnostics: Vec<Diagnostic>,
     target: usize,
     raw_bytes: usize,
     byte_limit: usize,
@@ -29,7 +31,8 @@ impl<R: BufRead> SourceReader<R> {
     pub(crate) fn new(reader: R, map: Arc<RwLock<SourceMap>>, file: FileId) -> Self {
         Self {
             reader, map, file, offset: 0, pending: VecDeque::new(),
-            eof: false, error: None, first_invalid_ucn: None, target: WINDOW_BYTES, raw_bytes: 0, byte_limit: usize::MAX,
+            eof: false, error: None, first_invalid_ucn: None, diagnostics: Vec::new(),
+            target: WINDOW_BYTES, raw_bytes: 0, byte_limit: usize::MAX,
         }
     }
 
@@ -45,6 +48,9 @@ impl<R: BufRead> SourceReader<R> {
     pub(crate) fn raw_bytes(&self) -> usize { self.raw_bytes }
 
     pub(crate) fn first_invalid_ucn(&self) -> Option<Span> { self.first_invalid_ucn }
+    pub(crate) fn take_diagnostics(&mut self) -> Vec<Diagnostic> {
+        std::mem::take(&mut self.diagnostics)
+    }
     pub(crate) fn take_error(&mut self) -> Option<String> { self.error.take() }
 
     fn fill(&mut self) -> Result<(), String> {
@@ -84,6 +90,12 @@ impl<R: BufRead> SourceReader<R> {
             }
             if self.first_invalid_ucn.is_none() {
                 self.first_invalid_ucn = lexer.first_invalid_ucn().map(|span| self.adjust(span));
+            }
+            for mut diagnostic in lexer.take_diagnostics() {
+                for label in &mut diagnostic.labels {
+                    label.span = self.adjust(label.span);
+                }
+                self.diagnostics.push(diagnostic);
             }
             // Every token and directive stays within this physical window.
             // Publish the window before delivering any of its tokens.
@@ -125,6 +137,7 @@ mod tests {
         reader.target = 8;
         let actual: Vec<_> = reader.by_ref().collect();
         assert!(reader.take_error().is_none());
+        assert!(reader.take_diagnostics().is_empty());
         assert_eq!(actual, Tokenizer::new(id, &text).collect::<Vec<_>>());
         let map = map.read().unwrap();
         for token in actual {

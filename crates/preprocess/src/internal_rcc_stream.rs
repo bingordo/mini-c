@@ -161,9 +161,17 @@ fn format_error_diagnostics(
                     let line = pp.line_overrides.effective_line(
                         &map, label.span.file, label.span.lo,
                     );
-                    Some(format!("{}:{line}: ", map.file(name).name.display()))
+                    let position = map.lookup_line_col(label.span.file, label.span.lo);
+                    Some(format!(
+                        "{}:{line}:{}: ",
+                        map.file(name).name.display(),
+                        position.col,
+                    ))
                 }).unwrap_or_default();
-            format!("{location}{}", d.message)
+            match d.code {
+                Some(code) => format!("{location}error[{code}]: {}", d.message),
+                None => format!("{location}error: {}", d.message),
+            }
         })
         .collect())
 }
