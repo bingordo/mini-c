@@ -68,9 +68,13 @@ pub enum Arch {
 /// Supported freestanding RV64 ISA profiles.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RiscVIsa {
+    /// Base RV64 integer instruction set.
     I,
+    /// Base integer ISA with multiplication only.
     IZmmul,
+    /// Base integer ISA with multiplication and division.
     IM,
+    /// Base integer ISA with address-generation instructions.
     IZba,
 }
 
