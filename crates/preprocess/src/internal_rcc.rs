@@ -79,6 +79,7 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options
     // of the discovered target/host defaults.
     let mut no_stdinc = false;
     let mut wasm32_target = false;
+    let mut gnu_dialect = None;
     // GCC applies -D and -U in command-line order. The pinned rcc Options
     // instead processes every -D before every -U, so normalize each name to
     // its final operation before passing it into the independent engine.
@@ -111,6 +112,7 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options
             continue;
         }
         if let Some(standard) = arg.strip_prefix("-std=") {
+            gnu_dialect = Some(standard.starts_with("gnu"));
             opts.language_standard = match standard {
                 "c99" | "gnu99" => rcc_session::LanguageStandard::C99,
                 "c11" | "gnu11" => rcc_session::LanguageStandard::C11,
@@ -209,6 +211,12 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options
     if !no_stdinc {
         opts.auto_system_include_paths = true;
     }
+    // Linux hosted headers use GNU named variadic macros. Allow the
+    // extension in explicit GNU modes, or for the default hosted invocation
+    // with _GNU_SOURCE defined. Explicit ISO modes retain strict behavior.
+    opts.gnu_named_variadic = gnu_dialect.unwrap_or_else(|| {
+        macro_actions.get("_GNU_SOURCE").is_some_and(Option::is_some)
+    });
     for (name, action) in macro_actions {
         match action {
             Some(value) => opts.cli_defines.push((name, value)),
@@ -624,6 +632,20 @@ fn c_identifier(name: &str) -> bool {
 mod tests {
     use super::*;
     use std::{ffi::OsString, time::{SystemTime, UNIX_EPOCH}};
+
+    #[test]
+    fn named_variadic_dialect_policy_is_explicit() {
+        let enabled = |args: &[&str]| {
+            options_from_args(&args.iter().map(OsString::from).collect::<Vec<_>>())
+                .unwrap().gnu_named_variadic
+        };
+        assert!(!enabled(&[]));
+        assert!(enabled(&["-std=gnu99"]));
+        assert!(enabled(&["-D_GNU_SOURCE"]));
+        assert!(!enabled(&["-D_GNU_SOURCE", "-U_GNU_SOURCE"]));
+        assert!(!enabled(&["-std=c99", "-D_GNU_SOURCE"]));
+        assert!(!enabled(&["-std=gnu99", "-std=c99"]));
+    }
 
     fn normalized_materialized_signature(text: &str) -> Vec<String> {
         let mut lines = Vec::new();
