@@ -3242,3 +3242,54 @@ fn cli_checks_dense_and_repeated_initializers() {
     check(p, None).unwrap_or_else(|error| panic!("dense initializer rejected: {error}"));
     std::fs::remove_file(path).unwrap();
 }
+
+#[cfg(feature = "internal-cpp")]
+#[test]
+fn internal_stream_spelling_reuse_preserves_cli_token_and_origin_parity() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let dir = std::env::temp_dir().join(format!(
+        "mini-c-cli-stream-parity-{}-{}", std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.join("parity.c");
+    std::fs::write(&root, concat!(
+        "#define CAT(a,b) a ## b\n",
+        "#define STR(x) #x\n",
+        "#define APPLY(f,x) f(x)\n",
+        "#define PICK(x) ((x) + CAT(v, 12))\n",
+        "int v12 = 5;\n",
+        "int CAT(val, ue) = 7;\n",
+        "int compute(void) { return APPLY(PICK, 3); }\n",
+        "const char *text = STR(hello world);\n",
+        "const char *spliced = \"ab\\\n",
+        "cd\";\n",
+        "/* ordinary comment */\n",
+        "#line 40 \"logical.h\"\n",
+        "int line_value = __LINE__;\n",
+    )).unwrap();
+    let args: Vec<OsString> = ["-E", "-std=c11", "-nostdinc"].into_iter()
+        .map(OsString::from).collect();
+    let batch = preprocess::Config { executable: "internal".into(), args: args.clone() };
+    let streamed = preprocess::Config { executable: "internal-stream".into(), args: args.clone() };
+    for (label, config) in [("internal", &batch), ("internal-stream", &streamed)] {
+        let result = check(root.to_str().unwrap(), Some(config));
+        assert!(result.is_ok(), "{label}: {result:?}");
+    }
+    if std::process::Command::new("cc").arg("--version").output().is_ok() {
+        let external = preprocess::Config { executable: "cc".into(), args };
+        let result = check(root.to_str().unwrap(), Some(&external));
+        assert!(result.is_ok(), "host cc: {result:?}");
+    }
+
+    std::fs::write(&root, concat!(
+        "#define ID(x) x\n",
+        "#define CAT(a,b) a ## b\n",
+        "#line 20 \"macro_virtual.h\"\n",
+        "int CAT(bad, name) = ;\n",
+    )).unwrap();
+    let batch_error = check(root.to_str().unwrap(), Some(&batch)).unwrap_err();
+    let stream_error = check(root.to_str().unwrap(), Some(&streamed)).unwrap_err();
+    assert_eq!(stream_error, batch_error, "CLI macro/origin diagnostic parity");
+    assert!(stream_error.contains("macro_virtual.h:20:"), "{stream_error}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
