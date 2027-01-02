@@ -100,6 +100,110 @@ fn compare_mode(fixture: &str, flags: &[&str], mode: ReferenceMode) {
     }
 }
 
+fn compare_header_fixture(main_name: &str, fixtures: &[(&str, &str)], flags: &[&str]) {
+    let name = format!("mini-c-internal-cpp-headers-{}-{}-{}",
+        std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed));
+    let dir = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file_name, contents) in fixtures {
+        std::fs::write(dir.join(file_name), contents).unwrap();
+    }
+    let path = dir.join(main_name);
+    let args: Vec<OsString> = std::iter::once(OsString::from("-E"))
+        .chain(std::iter::once(OsString::from(format!("-I{}", dir.display()))))
+        .chain(flags.iter().map(OsString::from))
+        .collect();
+    let mut reference_args = args.clone();
+    if !flags.iter().any(|flag| flag.starts_with("-std=")) {
+        reference_args.push(OsString::from("-std=c99"));
+    }
+    reference_args.push(OsString::from("-pedantic-errors"));
+    let external = file(&path, &Config {
+        executable: OsString::from("cc"), args: reference_args.clone(),
+    });
+    let clang = file(&path, &Config {
+        executable: OsString::from("clang"), args: reference_args,
+    });
+    let internal = file(&path, &Config {
+        executable: OsString::from("internal"), args,
+    });
+    let external = match external {
+        Err(mini_c_preprocess::Error::Io(e))
+            if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = std::fs::remove_dir_all(dir);
+                return;
+            }
+        other => other.unwrap(),
+    };
+    let internal = internal.unwrap();
+    let result = tokens(&internal);
+    if result != tokens(&external) {
+        let _ = std::fs::remove_dir_all(dir);
+        panic!("internal/GCC header preprocessing mismatch\ninternal:\n{internal}\nGCC:\n{external}");
+    }
+    match clang {
+        Ok(clang) if result != tokens(&clang) => {
+            let _ = std::fs::remove_dir_all(dir);
+            panic!("internal/Clang header preprocessing mismatch\ninternal:\n{internal}\nClang:\n{clang}");
+        }
+        Ok(_) => {}
+        Err(mini_c_preprocess::Error::Io(e))
+            if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(dir);
+            panic!("Clang rejected header fixture: {error:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn finite_conditional_cross_header_recursion_matches_reference() {
+    compare_header_fixture(
+        "main.c",
+        &[
+            ("main.c", "#define PHASE 0\n#include <a.h>\n"),
+            (
+                "a.h",
+                "#if PHASE == 0\n\
+                 #undef PHASE\n\
+                 #define PHASE 1\n\
+                 #include <b.h>\n\
+                 #else\n\
+                 int finished;\n\
+                 #endif\n",
+            ),
+            ("b.h", "#include <a.h>\n"),
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn seventeen_step_conditional_self_include_matches_reference() {
+    let mut repeat = String::new();
+    for step in 0..17 {
+        let keyword = if step == 0 { "#if" } else { "#elif" };
+        repeat.push_str(&format!(
+            "{keyword} STEP == {step}\n\
+             #undef STEP\n\
+             #define STEP {next}\n\
+             #include <repeat.h>\n",
+            next = step + 1,
+        ));
+    }
+    repeat.push_str("#else\nint finished;\n#endif\n");
+    compare_header_fixture(
+        "main.c",
+        &[
+            ("main.c", "#define STEP 0\n#include <repeat.h>\n"),
+            ("repeat.h", repeat.as_str()),
+        ],
+        &[],
+    );
+}
+
 #[test]
 fn language_standard_predefines_match_reference_compilers() {
     let c11_probe = concat!(

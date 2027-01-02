@@ -297,11 +297,70 @@ pub fn define_object_like(
 /// matching [`MacroKind`] (object-like vs function-like, including
 /// parameter names in order and variadicity) plus identical
 /// replacement lists per [`bodies_equivalent`].
-fn definitions_equivalent(a: &MacroDef, b: &MacroDef, source_map: &SourceMap) -> bool {
+pub(crate) fn definitions_equivalent(
+    a: &MacroDef,
+    b: &MacroDef,
+    source_map: &SourceMap,
+) -> bool {
     if a.kind != b.kind {
         return false;
     }
     bodies_equivalent(&a.body, &b.body, source_map)
+}
+
+/// Stable, content-based digest of one macro definition.
+///
+/// Text spans and source locations are deliberately excluded: recursive
+/// include detection compares whether the *semantic* macro table state changed
+/// between an active header entry and a re-entry, so identical redefinitions
+/// at different source positions must hash identically.
+pub(crate) fn definition_digest(def: &MacroDef, source_map: &SourceMap) -> [u64; 2] {
+    [
+        definition_digest_with_tag(def, source_map, 0x41),
+        definition_digest_with_tag(def, source_map, 0x9e),
+    ]
+}
+
+fn definition_digest_with_tag(
+    def: &MacroDef,
+    source_map: &SourceMap,
+    tag: u8,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    tag.hash(&mut hasher);
+    def.name.hash(&mut hasher);
+    def.is_predefined.hash(&mut hasher);
+    match &def.kind {
+        MacroKind::ObjectLike => {
+            0u8.hash(&mut hasher);
+        }
+        MacroKind::FunctionLike { params, variadic, named_variadic } => {
+            1u8.hash(&mut hasher);
+            params.hash(&mut hasher);
+            variadic.hash(&mut hasher);
+            named_variadic.hash(&mut hasher);
+        }
+        MacroKind::Builtin(builtin) => {
+            2u8.hash(&mut hasher);
+            match builtin {
+                BuiltinMacro::File => 0u8,
+                BuiltinMacro::Line => 1u8,
+                BuiltinMacro::Counter => 2u8,
+            }
+            .hash(&mut hasher);
+        }
+    }
+    def.body.len().hash(&mut hasher);
+    for (index, token) in def.body.iter().enumerate() {
+        token.kind.hash(&mut hasher);
+        token.at_line_start.hash(&mut hasher);
+        if index != 0 {
+            token.leading_ws.hash(&mut hasher);
+        }
+        token_text(token, source_map).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// Check whether two macro kinds are the "same shape" for the GNU

@@ -133,6 +133,20 @@ fn line_source_window(
     (text, lo - local_lo)
 }
 
+/// Semantic preprocessing state captured when an included header becomes active.
+///
+/// Re-entering an active header is meaningful only when one of the values that
+/// can affect conditional evaluation changed since an existing active copy was
+/// entered. Comparing this state distinguishes a provable no-progress include
+/// cycle from finite state-changing recursion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IncludeState {
+    macro_digest: [u64; 2],
+    counter: u32,
+    has_include: bool,
+    has_include_next: bool,
+}
+
 /// Stateful preprocessor. One per compilation unit.
 pub struct Preprocessor<'a> {
     /// Compilation session (source map, diagnostics, options).
@@ -150,11 +164,16 @@ pub struct Preprocessor<'a> {
     pub pragma_once: FxHashMap<FileId, ()>,
     /// Files currently being expanded through recursive `#include`.
     ///
-    /// C preprocessors permit finite conditional self-inclusion patterns such
-    /// as TinyCC's bit-field fixture, so same-file recursion is allowed and
-    /// bounded by the include-depth limit. Cross-file cycles are cut early to
-    /// avoid exponential include graphs during fuzzing.
+    /// Active occurrences are paired with [`Self::active_include_states`]:
+    /// re-entering an active file is allowed when macro/counter state changed,
+    /// while a repeated semantic state is a provable no-progress cycle and is
+    /// cut before it can grow exponentially. State-changing recursion remains
+    /// bounded by the include-depth, token, and source-byte budgets.
     pub active_includes: FxHashMap<FileId, usize>,
+    /// Semantic state for each active included-header occurrence, in include
+    /// stack order. Root source frames are not entries here; only recursive
+    /// `#include` targets use the include-cycle guard.
+    active_include_states: Vec<(FileId, IncludeState)>,
     /// Include-cycle diagnostics already emitted in this preprocessor run.
     ///
     /// Keyed by `(including_file, included_file)` so a malformed include graph
@@ -164,27 +183,18 @@ pub struct Preprocessor<'a> {
     /// Built-in `__has_include` operators currently available for conditional
     /// evaluation and `defined`/`#ifdef` queries.
     has_include_operators: if_eval::HasIncludeOperators,
-    /// Monotonic revision for source-level macro table mutations.
-    macro_revision: u64,
-    /// Current include expansion stack, mirrored by
-    /// [`Self::self_include_revision_stack`].
+    /// XOR-combined semantic digests of all entries in [`Self::macros`].
+    /// Updated only when a definition is inserted, replaced, or removed, so
+    /// include-cycle checks are O(1) and identical redefinitions do not look
+    /// like progress.
+    macro_state_digest: [u64; 2],
+    /// Current include expansion stack of source frames.
     include_stack: Vec<FileId>,
-    /// Per-frame local macro revision for the last same-file recursive include.
-    ///
-    /// Macro-controlled self-inclusion in real headers is linear: each active
-    /// expansion re-enters itself after changing macro state in the same file.
-    /// Unguarded branching self-includes (`#include "x"` twice without an
-    /// intervening local macro mutation) are cut before they grow
-    /// exponentially. Macro mutations from child headers do not count; allowing
-    /// those to unlock parent self-inclusion lets malformed include graphs
-    /// bounce through a macro-heavy child forever.
-    self_include_revision_stack: Vec<Option<u64>>,
-    /// Per-frame count of source-level macro mutations made by the currently
-    /// running file. This is intentionally separate from [`Self::macro_revision`],
-    /// which remains a global monotonic counter for the whole preprocessing
-    /// run.
-    local_macro_revision_stack: Vec<u64>,
     include_depth: usize,
+    /// Set once the include-depth budget is exhausted. Further recursive
+    /// re-entry is suppressed so error recovery cannot re-enter the same
+    /// branching header tree exponentially after the first diagnostic.
+    include_depth_budget_exhausted: bool,
     /// GNU-compatible `#pragma push_macro` / `#pragma pop_macro`
     /// snapshots. These pragmas are not part of C99, but system headers
     /// and conformance fixtures commonly use them as benign state-saving
@@ -277,13 +287,13 @@ impl<'a> Preprocessor<'a> {
             guard_scanned: FxHashMap::default(),
             pragma_once: FxHashMap::default(),
             active_includes: FxHashMap::default(),
+            active_include_states: Vec::new(),
             diagnosed_include_cycles: FxHashMap::default(),
             has_include_operators: if_eval::HasIncludeOperators::ALL,
-            macro_revision: 0,
+            macro_state_digest: [0, 0],
             include_stack: Vec::new(),
-            self_include_revision_stack: Vec::new(),
-            local_macro_revision_stack: Vec::new(),
             include_depth: 0,
+            include_depth_budget_exhausted: false,
             macro_stack: FxHashMap::default(),
             line_overrides: LineMap::new(),
             pragma_pack: None,
@@ -580,8 +590,6 @@ impl<'a> Preprocessor<'a> {
             RawSource::Borrowed(rcc_lexer::Tokenizer::new(root, &src))
         };
         self.include_stack.push(root);
-        self.self_include_revision_stack.push(Some(0));
-        self.local_macro_revision_stack.push(0);
         self.line_overrides.enter_file(root);
 
         let scanned = Cell::new(0usize);
@@ -803,8 +811,6 @@ impl<'a> Preprocessor<'a> {
                 }
             }
         }
-        self.self_include_revision_stack.pop();
-        self.local_macro_revision_stack.pop();
         self.include_stack.pop();
         self.line_overrides.leave_file();
     }
@@ -938,26 +944,76 @@ impl<'a> Preprocessor<'a> {
         });
     }
 
-    pub(crate) fn mark_self_include_reentry(&mut self, current_file: FileId) -> bool {
-        if self.include_stack.last().copied() != Some(current_file) {
-            return true;
+    pub(crate) fn current_include_state(&self) -> IncludeState {
+        IncludeState {
+            macro_digest: self.macro_state_digest,
+            counter: self.counter.get(),
+            has_include: self.has_include_operators
+                .is_enabled(if_eval::HasIncludeOperator::Include),
+            has_include_next: self.has_include_operators
+                .is_enabled(if_eval::HasIncludeOperator::IncludeNext),
         }
-        let Some(last_revision) = self.self_include_revision_stack.last_mut() else {
-            return true;
-        };
-        let local_revision = self.local_macro_revision_stack.last().copied().unwrap_or_default();
-        if *last_revision == Some(local_revision) {
-            return false;
-        }
-        *last_revision = Some(local_revision);
-        true
     }
 
-    fn bump_macro_revision(&mut self) {
-        self.macro_revision = self.macro_revision.wrapping_add(1);
-        if let Some(local) = self.local_macro_revision_stack.last_mut() {
-            *local = local.wrapping_add(1);
+    /// Whether `file` is already active in `state`. A repeated state is a
+    /// provable no-progress cycle: re-running the same header under identical
+    /// condition-affecting state follows the same include path again.
+    pub(crate) fn include_state_already_active(&self, file: FileId, state: IncludeState) -> bool {
+        self.active_include_states
+            .iter()
+            .any(|&(active_file, active_state)| active_file == file && active_state == state)
+    }
+
+    pub(crate) fn push_active_include_state(&mut self, file: FileId, state: IncludeState) {
+        self.active_include_states.push((file, state));
+    }
+
+    pub(crate) fn pop_active_include_state(&mut self, file: FileId) {
+        let popped = self.active_include_states.pop();
+        debug_assert_eq!(popped.map(|(active_file, _)| active_file), Some(file));
+    }
+
+    fn apply_macro_digest_delta(
+        &mut self,
+        old: Option<[u64; 2]>,
+        new: Option<[u64; 2]>,
+    ) {
+        if let Some(old) = old {
+            self.macro_state_digest[0] ^= old[0];
+            self.macro_state_digest[1] ^= old[1];
         }
+        if let Some(new) = new {
+            self.macro_state_digest[0] ^= new[0];
+            self.macro_state_digest[1] ^= new[1];
+        }
+    }
+
+    fn define_macro_direct(&mut self, def: MacroDef) {
+        let name = def.name;
+        let (old, new) = {
+            let sm = self.session.source_map.read().unwrap();
+            let old = self.macros
+                .get(name)
+                .map(|existing| macros::definition_digest(existing, &sm));
+            let new = macros::definition_digest(&def, &sm);
+            (old, new)
+        };
+        self.macros.define(def);
+        self.apply_macro_digest_delta(old, Some(new));
+    }
+
+    fn undef_macro_direct(&mut self, name: Symbol) -> bool {
+        let old = {
+            let sm = self.session.source_map.read().unwrap();
+            self.macros
+                .get(name)
+                .map(|existing| macros::definition_digest(existing, &sm))
+        };
+        let removed = self.macros.undef(name);
+        if removed {
+            self.apply_macro_digest_delta(old, None);
+        }
+        removed
     }
 
     fn flush_expanded_text_sink<F>(
@@ -1219,17 +1275,15 @@ impl<'a> Preprocessor<'a> {
                 .collect();
             let name_sym = self.session.interner.intern(&macros::identifier_spelling(&name));
             let def_span = Span::new(file_id, BytePos(0), BytePos(body_src.len() as u32));
-            self.macros.define(MacroDef {
+            self.define_macro_direct(MacroDef {
                 name: name_sym,
                 kind: MacroKind::ObjectLike,
                 body,
                 def_span,
                 is_predefined: false,
             });
-            if if_eval::HasIncludeOperator::from_name(&name)
-                .is_some_and(|op| self.has_include_operators.disable(op))
-            {
-                self.bump_macro_revision();
+            if let Some(operator) = if_eval::HasIncludeOperator::from_name(&name) {
+                self.has_include_operators.disable(operator);
             }
         }
     }
@@ -1243,11 +1297,9 @@ impl<'a> Preprocessor<'a> {
         let undefines = self.session.opts.cli_undefines.clone();
         for name in undefines {
             let sym = self.session.interner.intern(&macros::identifier_spelling(&name));
-            self.macros.undef(sym);
-            if if_eval::HasIncludeOperator::from_name(&name)
-                .is_some_and(|op| self.has_include_operators.disable(op))
-            {
-                self.bump_macro_revision();
+            self.undef_macro_direct(sym);
+            if let Some(operator) = if_eval::HasIncludeOperator::from_name(&name) {
+                self.has_include_operators.disable(operator);
             }
         }
     }
@@ -1604,7 +1656,7 @@ impl<'a> Preprocessor<'a> {
             .collect();
         let name_sym = self.session.interner.intern(name);
         let def_span = Span::new(file_id, BytePos(0), BytePos(body_src.len() as u32));
-        self.macros.define(MacroDef {
+        self.define_macro_direct(MacroDef {
             name: name_sym,
             kind: MacroKind::ObjectLike,
             body,
@@ -1627,7 +1679,7 @@ impl<'a> Preprocessor<'a> {
         let name_sym = self.session.interner.intern(name);
         let param_syms = params.iter().map(|param| self.session.interner.intern(param)).collect();
         let def_span = Span::new(file_id, BytePos(0), BytePos(body_src.len() as u32));
-        self.macros.define(MacroDef {
+        self.define_macro_direct(MacroDef {
             name: name_sym,
             kind: MacroKind::FunctionLike {
                 params: param_syms,
@@ -1648,7 +1700,7 @@ impl<'a> Preprocessor<'a> {
         };
         let name_sym = self.session.interner.intern(name);
         let def_span = Span::new(file_id, BytePos(0), BytePos(name.len() as u32));
-        self.macros.define(MacroDef {
+        self.define_macro_direct(MacroDef {
             name: name_sym,
             kind: MacroKind::Builtin(builtin),
             body: Vec::new(),
@@ -1720,8 +1772,19 @@ impl<'a> Preprocessor<'a> {
                 let operator = if_eval::HasIncludeOperator::from_name(
                     self.session.interner.get(def.name),
                 );
-                let result = {
+                let (changed, old_digest, new_digest, result) = {
                     let sm = self.session.source_map.read().unwrap();
+                    let existing = self.macros.get(def.name);
+                    let old_digest = existing
+                        .map(|existing| macros::definition_digest(existing, &sm));
+                    let new_digest = macros::definition_digest(&def, &sm);
+                    let changed = match existing {
+                        None => true,
+                        Some(existing) if existing.is_predefined => false,
+                        Some(existing) => {
+                            !macros::definitions_equivalent(existing, &def, &sm)
+                        }
+                    };
                     // GNU feature-test macros are frequently defined both
                     // on the driver command line and by an upstream source
                     // (e.g. unmodified musl strcasestr.c). GCC/Clang warn
@@ -1731,29 +1794,32 @@ impl<'a> Preprocessor<'a> {
                     // an existing command-line _GNU_SOURCE definition gets
                     // this narrow compatibility exception.
                     let cli_gnu_source = self.session.interner.get(def.name) == "_GNU_SOURCE"
-                        && self.macros.get(def.name).is_some_and(|existing| {
+                        && existing.is_some_and(|existing| {
                             sm.file(existing.def_span.file).name.to_string_lossy()
                                 == "<-D _GNU_SOURCE>"
                         });
                     let permissive =
                         self.session.opts.gnu_permissive_redefinition || cli_gnu_source;
-                    macros::define_macro(
+                    let result = macros::define_macro(
                         def,
                         &mut self.macros,
                         &sm,
                         &self.session.interner,
                         permissive,
-                    )
+                    );
+                    (changed, old_digest, new_digest, result)
                 };
                 match result {
                     Ok(Some(warning)) => self.session.handler.emit(&warning),
                     Ok(None) => {}
                     Err(diag) => self.session.handler.emit(&diag),
                 }
-                if operator.is_some_and(|op| self.has_include_operators.disable(op)) {
-                    self.bump_macro_revision();
+                if changed {
+                    self.apply_macro_digest_delta(old_digest, Some(new_digest));
                 }
-                self.bump_macro_revision();
+                if let Some(operator) = operator {
+                    self.has_include_operators.disable(operator);
+                }
             }
             Ok(directive::Directive::Undef { name, span }) => {
                 // `#undef` of an undefined macro is a no-op per C99
@@ -1764,6 +1830,12 @@ impl<'a> Preprocessor<'a> {
                 let operator = if_eval::HasIncludeOperator::from_name(
                     self.session.interner.get(name),
                 );
+                let old_digest = {
+                    let sm = self.session.source_map.read().unwrap();
+                    self.macros
+                        .get(name)
+                        .map(|existing| macros::definition_digest(existing, &sm))
+                };
                 let removed = match macros::undef_user(
                     name, span, &mut self.macros, &self.session.interner,
                 ) {
@@ -1773,9 +1845,11 @@ impl<'a> Preprocessor<'a> {
                         false
                     }
                 };
-                let disabled = operator.is_some_and(|op| self.has_include_operators.disable(op));
-                if removed || disabled {
-                    self.bump_macro_revision();
+                if removed {
+                    self.apply_macro_digest_delta(old_digest, None);
+                }
+                if let Some(operator) = operator {
+                    self.has_include_operators.disable(operator);
                 }
             }
             Ok(directive::Directive::Include { span, is_system, header }) => {
@@ -2010,16 +2084,23 @@ impl<'a> Preprocessor<'a> {
         if stack.is_empty() {
             self.macro_stack.remove(&sym);
         }
+        let (old_digest, new_digest) = {
+            let sm = self.session.source_map.read().unwrap();
+            let old_digest = self.macros
+                .get(sym)
+                .map(|existing| macros::definition_digest(existing, &sm));
+            let new_digest = snapshot
+                .as_ref()
+                .map(|def| macros::definition_digest(def, &sm));
+            (old_digest, new_digest)
+        };
         match snapshot {
-            Some(def) => {
-                self.macros.define(def);
-                self.bump_macro_revision();
-            }
+            Some(def) => self.macros.define(def),
             None => {
                 self.macros.undef(sym);
-                self.bump_macro_revision();
             }
         }
+        self.apply_macro_digest_delta(old_digest, new_digest);
     }
 
     fn dispatch_pack_pragma(&mut self, tokens: &[PpToken], src: SourceWindow<'_>) {
