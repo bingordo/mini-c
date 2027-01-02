@@ -24,12 +24,28 @@ check_stream(&mut parser, &mut checker, |item| {
 })?;
 ```
 
-`Checker::new` accepts a caller-supplied `Target { char_is_signed,
-int_bits, long_bits }` (default: LP64 with signed `char`). Type checking
-supports signed and unsigned `char`, `int` and `long`, integer promotions,
-usual arithmetic conversions, pointer-compatible assignments and null pointer
-constants. The target currently assumes 8-bit `char` and two's-complement
-integer conversion; invalid target widths are rejected.
+`Checker::new` validates a caller-supplied `Target { char_is_signed,
+int_bits, long_bits, pointer_bits }` (default: LP64, 32/64/64 with signed
+`char`; `Target::wasm32()` selects ILP32, 32/32/32). Type checking supports
+signed and unsigned `char`, `int` and `long`, integer promotions, usual
+arithmetic conversions, pointer-compatible assignments and null pointer
+constants. The target assumes 8-bit `char` and two's-complement integer
+conversion.
+
+The accepted storage matrix uses byte-granular, naturally aligned integer
+types: `int_bits` and `long_bits` must each be 16, 32, or 64 bits with
+`int_bits <= long_bits`, and `pointer_bits` must be 32 or 64 bits with
+`pointer_bits >= long_bits` (so the long-based `size_t`/address model is
+representable); `char_is_signed` selects either `char` signedness. Built-in
+`char` (8 bits), `short` (16 bits), `long long` (64 bits), `float` (4/4),
+`double` (8/8), `long double` (16/16), and `_Float128` (16/16) storage remain
+fixed. This keeps every scalar's value bits representable in its byte storage
+and every natural alignment a power of two as required by `align_up`.
+`Target::validate` (and therefore `Checker::new`) rejects partial-byte widths
+such as 17 or non-power-of-two byte alignments such as 24 bits with
+deterministic `invalid target:` diagnostics instead of truncating storage or
+failing later aggregate layout. Modeling unusual value widths would require
+separate storage, value-width and alignment fields.
 
 ## Checked representation
 

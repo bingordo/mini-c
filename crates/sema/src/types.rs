@@ -654,12 +654,53 @@ impl Target {
         Self { char_is_signed: true, int_bits: 32, long_bits: 32, pointer_bits: 32 }
     }
 
+    /// Reject width combinations that the checker's natural-size/alignment model
+    /// cannot represent. Integer storage is byte-granular and naturally aligned,
+    /// so int/long must use 16, 32, or 64 bits; partial-byte widths would make
+    /// `size_bytes` lose value bits, and non-power-of-two byte widths (for
+    /// example 24 bits) make `align_up` fail on otherwise valid structs. Odd
+    /// value widths would require modeling storage and value bits separately.
+    /// Pointer storage is 32 or 64 bits and at least as wide as long so the
+    /// long-based size_t/address model remains representable.
     pub fn validate(self) -> Result<Self, Diagnostic> {
-        if !(16..=64).contains(&self.int_bits) || !(self.int_bits..=64).contains(&self.long_bits)
-            || !matches!(self.pointer_bits,32 | 64)
-        {
-            return Err(Diagnostic::semantic(Span::default(),
-                "invalid target: expected 16 <= int_bits <= long_bits <= 64 and 32/64 pointer_bits"));
+        fn supported_integer_width(bits: u16) -> bool {
+            matches!(bits, 16 | 32 | 64)
+        }
+        let invalid = |reason: &str| Diagnostic::semantic(Span::default(),
+            format!("invalid target: {reason}"));
+        if !supported_integer_width(self.int_bits) {
+            return Err(invalid(
+                "int_bits must be 16, 32, or 64 for byte-addressable power-of-two storage and alignment"));
+        }
+        if !supported_integer_width(self.long_bits) {
+            return Err(invalid(
+                "long_bits must be 16, 32, or 64 for byte-addressable power-of-two storage and alignment"));
+        }
+        if self.long_bits < self.int_bits {
+            return Err(invalid("long_bits must be at least int_bits"));
+        }
+        if !matches!(self.pointer_bits, 32 | 64) {
+            return Err(invalid(
+                "pointer_bits must be 32 or 64 for byte-addressable power-of-two storage and alignment"));
+        }
+        if self.pointer_bits < self.long_bits {
+            return Err(invalid(
+                "pointer_bits must be at least long_bits for a consistent size/pointer ABI"));
+        }
+        // Fixed scalar widths (char, short, long long, all floating ranks) must
+        // also retain byte-granular power-of-two storage and alignment for
+        // align_up. Keep this explicit so future scalar-table edits cannot
+        // silently admit a model that later fails aggregate layout.
+        for (name, bits, align) in [
+            ("char", 8u16, 1u64), ("short", 16, 2), ("long long", 64, 8),
+            ("float", 32, 4), ("double", 64, 8),
+            ("long double", 128, 16), ("_Float128", 128, 16),
+        ] {
+            let bytes = u64::from(bits / 8);
+            if bits % 8 != 0 || bytes != align || !align.is_power_of_two() {
+                return Err(invalid(&format!(
+                    "{name} fixed storage {bits} bits / alignment {align} is not a byte-addressable power-of-two layout")));
+            }
         }
         Ok(self)
     }
@@ -950,9 +991,123 @@ mod tests {
         assert_eq!(CType::Pointer(Box::new(CType::int())).size_bytes(Target::default()),Some(8));
     }
 
+    fn assert_representable_scalar_layout(target: Target) {
+        let char_ty = CType::Integer { rank: IntRank::Char, unsigned: false };
+        for rank in [IntRank::Bool, IntRank::Char, IntRank::Short, IntRank::Int,
+            IntRank::Long, IntRank::LongLong] {
+            for unsigned in [false, true] {
+                let ty = CType::Integer { rank, unsigned };
+                let bits = target.bits(rank);
+                let size = ty.size_bytes(target).expect("integer storage");
+                let align = ty.align_bytes(target).expect("integer alignment");
+                assert_eq!(size, u64::from(bits / 8), "{target:?} {rank:?}");
+                assert!(u64::from(bits.div_ceil(8)) <= size,
+                    "{target:?} {rank:?}: {bits} value bits exceed {size} storage bytes");
+                assert_eq!(align, size, "{target:?} {rank:?}");
+                assert!(size > 0 && align.is_power_of_two(), "{target:?} {rank:?}: alignment {align}");
+                let layout = layout_struct(None, vec![
+                    ("head".into(), char_ty.clone()),
+                    ("scalar".into(), ty),
+                ], target).unwrap_or_else(|error| panic!("{target:?} {rank:?}: {error}"));
+                let CType::Struct { size: total, align: total_align, members, .. } = layout else {
+                    panic!("struct expected");
+                };
+                assert_eq!(members[1].offset, align_up(1, align).unwrap());
+                assert_eq!(total_align, align.max(1));
+                assert_eq!(total, align_up(members[1].offset + size, total_align).unwrap());
+            }
+        }
+        for rank in [FloatRank::Float, FloatRank::Double, FloatRank::LongDouble, FloatRank::Float128] {
+            let ty = CType::Floating(rank);
+            let size = ty.size_bytes(target).expect("floating storage");
+            let align = ty.align_bytes(target).expect("floating alignment");
+            assert!(size >= align && align.is_power_of_two(), "{target:?} {rank:?}");
+            layout_struct(None, vec![
+                ("head".into(), char_ty.clone()),
+                ("scalar".into(), ty),
+            ], target).unwrap_or_else(|error| panic!("{target:?} {rank:?}: {error}"));
+        }
+        let pointer = CType::Pointer(Box::new(CType::int()));
+        let ptr_size = pointer.size_bytes(target).expect("pointer storage");
+        let ptr_align = pointer.align_bytes(target).expect("pointer alignment");
+        assert_eq!(ptr_size, u64::from(target.pointer_bits / 8));
+        assert_eq!(ptr_align, ptr_size);
+        assert!(ptr_size > 0 && ptr_align.is_power_of_two(), "{target:?}");
+        layout_struct(None, vec![
+            ("head".into(), char_ty),
+            ("pointer".into(), pointer),
+        ], target).unwrap_or_else(|error| panic!("{target:?}: {error}"));
+    }
+
     #[test]
-    fn invalid_target_is_diagnostic() {
-        assert!(Target { int_bits: 8, ..Target::default() }.validate().is_err());
+    fn approved_target_matrix_preserves_scalar_storage_and_layout() {
+        let explicit = [
+            Target::default(),
+            Target::wasm32(),
+            Target { char_is_signed: true, int_bits: 16, long_bits: 16, pointer_bits: 32 },
+            Target { char_is_signed: false, int_bits: 16, long_bits: 32, pointer_bits: 32 },
+            Target { char_is_signed: true, int_bits: 16, long_bits: 32, pointer_bits: 64 },
+            Target { char_is_signed: true, int_bits: 32, long_bits: 32, pointer_bits: 64 },
+            Target { char_is_signed: true, int_bits: 64, long_bits: 64, pointer_bits: 64 },
+            Target { char_is_signed: false, int_bits: 16, long_bits: 64, pointer_bits: 64 },
+        ];
+        for target in explicit {
+            let validated = target.validate().unwrap_or_else(|error| panic!("{target:?}: {error:?}"));
+            assert_representable_scalar_layout(validated);
+        }
+        let mut accepted = 0;
+        for int_bits in [16u16, 32, 64] {
+            for long_bits in [16u16, 32, 64] {
+                for pointer_bits in [32u16, 64] {
+                    for char_is_signed in [false, true] {
+                        let target = Target { char_is_signed, int_bits, long_bits, pointer_bits };
+                        let expected = int_bits <= long_bits && long_bits <= pointer_bits;
+                        match target.validate() {
+                            Ok(valid) => {
+                                assert!(expected, "unexpected acceptance: {target:?}");
+                                assert_representable_scalar_layout(valid);
+                                accepted += 1;
+                            }
+                            Err(error) => {
+                                assert!(!expected, "unexpected rejection: {target:?}: {error:?}");
+                                assert!(error.message.starts_with("invalid target:"), "{error:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(accepted, 18);
+    }
+
+    #[test]
+    fn invalid_target_widths_and_pointer_models_are_rejected_with_stable_diagnostics() {
+        for int_bits in [0u16, 8, 15, 17, 24, 31, 33, 40, 48, 56, 63, 65, 128] {
+            let target = Target { int_bits, ..Target::default() };
+            let error = target.validate().expect_err("unsupported int width");
+            assert!(error.message.starts_with("invalid target:"), "{error:?}");
+            assert!(error.message.contains("int_bits"), "{error:?}");
+            assert_eq!(error.message, target.validate().unwrap_err().message,
+                "diagnostic must be deterministic");
+        }
+        for long_bits in [0u16, 8, 15, 16, 17, 24, 31, 33, 40, 48, 56, 63, 65, 128] {
+            let target = Target { long_bits, ..Target::default() };
+            let error = target.validate().expect_err("unsupported long width");
+            assert!(error.message.starts_with("invalid target:"), "{error:?}");
+            assert!(error.message.contains("long_bits"), "{error:?}");
+        }
+        for pointer_bits in [0u16, 8, 16, 24, 31, 33, 40, 48, 56, 63, 65, 96, 128] {
+            let target = Target { pointer_bits, ..Target::wasm32() };
+            let error = target.validate().expect_err("unsupported pointer width");
+            assert!(error.message.starts_with("invalid target:"), "{error:?}");
+            assert!(error.message.contains("pointer_bits"), "{error:?}");
+        }
+        // A pointer narrower than long cannot represent the long-based size_t
+        // address range used by the checked frontend.
+        let error = Target { pointer_bits: 32, ..Target::default() }.validate()
+            .expect_err("pointer narrower than long");
+        assert!(error.message.starts_with("invalid target:"), "{error:?}");
+        assert!(error.message.contains("pointer_bits"), "{error:?}");
     }
     #[test]
     fn recursive_composite_canonicalizes_completed_tag_types() {

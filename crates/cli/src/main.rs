@@ -54,7 +54,8 @@ fn check_with_target_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&Wa
     let file = SourceFile::new(path, &source);
     let map = cpp.map(|_| SourceMap::from_preprocessed(&source, path));
     let mut parser = Parser::new_with_spans(&source).with_gnu_extensions(mode);
-    let mut checker = Checker::new(target).expect("valid target");
+    let mut checker = Checker::new(target)
+        .map_err(|error| render_diagnostic(&file, map.as_ref(), &origins, &error, "error", ""))?;
     checker.set_warning_policy(source_warnings.producer_policy(warnings));
     checker.set_pack_policy(mini_c_syntax::pack::SourcePackPolicy::from_preprocessed(&source));
     let mut warning_failed = false;
