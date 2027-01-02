@@ -1260,3 +1260,35 @@ mod standalone_backslash_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod splice_span_tests {
+    use super::*;
+
+    #[test]
+    fn leading_and_internal_splices_keep_physical_spans_and_logical_text() {
+        let source = "int var\\\r\nia??/\nble = 1;\n";
+        let tokens: Vec<_> = tokenize(FileId(0), source).collect();
+        let variable = tokens.iter().find(|token| {
+            token.kind == PpTokenKind::Ident
+                && strip_line_splices(&source[token.span.lo.0 as usize..token.span.hi.0 as usize])
+                    == "variable"
+        }).expect("spliced identifier");
+        assert_eq!(
+            &source[variable.span.lo.0 as usize..variable.span.hi.0 as usize],
+            "var\\\r\nia??/\nble"
+        );
+
+        let leading = "int \\\nmissing_name;";
+        let tokens: Vec<_> = tokenize(FileId(0), leading).collect();
+        let missing = tokens.iter().find(|token| {
+            token.kind == PpTokenKind::Ident
+                && strip_line_splices(&leading[token.span.lo.0 as usize..token.span.hi.0 as usize])
+                    == "missing_name"
+        }).expect("leading-splice identifier");
+        assert_eq!(
+            &leading[missing.span.lo.0 as usize..missing.span.hi.0 as usize],
+            "\\\nmissing_name"
+        );
+    }
+}

@@ -33,11 +33,19 @@ macro_rules! capture_expansion {
         let span = if definition { frame.definition } else { frame.invocation };
         if span.file.0 == u32::MAX { return None; }
         let physical = map.file(span.file);
-        let logical = context.line_overrides.effective_file(&map, span.file, span.lo);
-        let (source, start, end) = physical.source_origin(span.lo.0 as usize..span.hi.0 as usize)?;
+        let raw = physical.source_slice(span.lo.0 as usize..span.hi.0 as usize)?;
+        let logical = rcc_lexer::strip_line_splices(raw);
+        let (start_rel, end_rel) = crate::token_origins::logical_physical_bounds(raw, logical.len());
+        let start = span.lo.0 as usize + start_rel;
+        let end = span.lo.0 as usize + end_rel;
+        let mut logical_span = span;
+        logical_span.lo.0 = u32::try_from(start).ok()?;
+        logical_span.hi.0 = u32::try_from(end).ok()?;
+        let logical_file = context.line_overrides.effective_file(&map, span.file, logical_span.lo);
+        let (source, start, end) = physical.source_origin(start..end)?;
         Some(SourceSite {
-            file: Arc::from(map.file(logical).name.to_string_lossy().as_ref()),
-            line: context.line_overrides.effective_line(&map, span.file, span.lo) as usize,
+            file: Arc::from(map.file(logical_file).name.to_string_lossy().as_ref()),
+            line: context.line_overrides.effective_line(&map, span.file, logical_span.lo) as usize,
             source, start, end,
         })
     };
@@ -525,9 +533,21 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
             // C99 §5.1.1.2 phase 2 splices backslash-newline before
             // tokenization, and token spans keep physical byte ranges, so
             // the logical spelling recovered from a span must drop any
-            // splice bytes it covers (#10650). The origin record keeps the
-            // physical lo/hi so diagnostics still map to the source bytes.
+            // splice bytes it covers (#10650). Leading splices belong to
+            // no logical character; map the logical token boundary to the
+            // physical start/end used by diagnostics and line markers.
             let spelling = rcc_lexer::strip_line_splices(raw);
+            let (start_rel, end_rel) = crate::token_origins::logical_physical_bounds(raw, spelling.len());
+            let logical_lo = lo + start_rel;
+            let logical_hi = lo + end_rel;
+            let (Ok(logical_lo32), Ok(logical_hi32)) =
+                (u32::try_from(logical_lo), u32::try_from(logical_hi)) else {
+                    adapter_error = Some("preprocessor token span exceeds source size".into());
+                    return;
+                };
+            let mut logical_span = token.span;
+            logical_span.lo.0 = logical_lo32;
+            logical_span.hi.0 = logical_hi32;
             let original_file = !source.name.to_string_lossy().starts_with('<');
             if original_file {
                 let physical_file = token.span.file.0;
@@ -540,9 +560,9 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
                     seen_physical_files.insert(physical_file);
                 }
                 let logical_file = context.line_overrides.effective_file(
-                    &map, token.span.file, token.span.lo);
+                    &map, token.span.file, logical_span.lo);
                 let logical_line = context.line_overrides.effective_line(
-                    &map, token.span.file, token.span.lo);
+                    &map, token.span.file, logical_span.lo);
                 line_state.align_token(&mut output, logical_file.0, logical_line, || {
                     escape_marker_filename(&map.file(logical_file).name.to_string_lossy())
                 });
@@ -557,15 +577,16 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
             } else { None };
             if track && (original_file || expansion.is_some()) {
                 let logical_file = context.line_overrides.effective_file(
-                    &map, token.span.file, token.span.lo);
+                    &map, token.span.file, logical_span.lo);
                 let line = context.line_overrides.effective_line(
-                    &map, token.span.file, token.span.lo) as usize;
+                    &map, token.span.file, logical_span.lo) as usize;
                 let file = names.entry(logical_file.0).or_insert_with(||
                     Arc::from(map.file(logical_file).name.to_string_lossy().as_ref())).clone();
                 origins.push(TokenOrigin {
                     output_start: output.len(), output_end: output.len() + spelling.len(),
-                    source: source.src.clone(), source_start: lo, source_end: hi, file, line,
-                    column: map.lookup_line_col(token.span.file, token.span.lo).col as usize,
+                    source: source.src.clone(), source_start: logical_lo, source_end: logical_hi,
+                    file, line,
+                    column: map.lookup_line_col(token.span.file, logical_span.lo).col as usize,
                     expansion,
                 });
             }
