@@ -77,16 +77,17 @@ impl SourcePackPolicy {
     }
 
     /// Collect active `#pragma pack` directives from raw or preprocessed source.
-    /// Returns an empty policy without re-scanning when `"pack"` is absent.
+    /// Returns an empty policy without re-scanning when `"pack"` or `#` is absent.
     pub fn from_preprocessed(source: &str) -> Self {
         let mut policy = Self::default();
-        if !source.contains("pack") {
+        if !source.contains('#') || !source.contains("pack") {
             return policy;
         }
-        let mut scanner = crate::lexer::Scanner::new(source);
-        while let Ok(Some(_)) = scanner.next_token_with_directives(None, |offset, line| {
-            let _ = policy.apply_directive(offset, line);
-        }) {}
+        crate::lexer::visit_preprocessed_directives(source, |offset, line| {
+            if line.contains("pack") {
+                let _ = policy.apply_directive(offset, line);
+            }
+        });
         policy
     }
 

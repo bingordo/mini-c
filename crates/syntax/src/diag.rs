@@ -2,7 +2,7 @@
 use crate::ast::Span;
 
 mod source_policy;
-pub use source_policy::{SourceWarningPolicy, SourceWarningSetting};
+pub use source_policy::{SourcePolicies, SourceWarningPolicy, SourceWarningSetting};
 
 /// Stable diagnostic codes. General categories are retained for compatibility;
 /// new kinds identify actionable errors independently of English messages.

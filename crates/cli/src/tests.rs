@@ -3408,3 +3408,67 @@ fn internal_stream_spelling_reuse_preserves_cli_token_and_origin_parity() {
     assert!(stream_error.contains("macro_virtual.h:20:"), "{stream_error}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn raw_buffered_check_shares_policy_discovery_for_false_positives_and_real_pragmas() {
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-raw-policy-discovery-{}-{}.c", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()));
+    let p = path.to_str().unwrap();
+    let mut false_positive = String::from("int package_diagnostics;\n");
+    for index in 0..64 {
+        false_positive.push_str(&format!("int ordinary_{index};\n"));
+    }
+    std::fs::write(&path, &false_positive).unwrap();
+    reset_raw_policy_builds();
+    assert!(check(p, None).is_ok(), "false-positive identifiers: {:?}", check(p, None));
+    assert_eq!(raw_policy_builds(), 1, "raw check builds both policies once");
+    reset_raw_policy_builds();
+    assert!(check_with_mode(p, None, &WarningPolicy::default(), GnuExtensions::Disabled).is_ok(),
+        "strict mode preserves raw policy discovery");
+    assert_eq!(raw_policy_builds(), 1, "strict raw check builds both policies once");
+
+    std::fs::write(&path, concat!(
+        "#line 7 \"logical.h\"\n",
+        "int package_diagnostics;\n",
+        "int pack_diagnostic_value;\n",
+    )).unwrap();
+    reset_raw_policy_builds();
+    assert!(check(p, None).is_ok(), "#line plus false positives: {:?}", check(p, None));
+    assert_eq!(raw_policy_builds(), 1);
+
+    std::fs::write(&path, concat!(
+        "int package_diagnostics;\n",
+        "#pragma pack(push, 1)\n",
+        "struct Packed { char c; int i; };\n",
+        "#pragma pack(pop)\n",
+        "struct Natural { char c; int i; };\n",
+        "_Static_assert(sizeof(struct Packed) == 5, \"packed\");\n",
+        "_Static_assert(sizeof(struct Natural) == 8, \"natural\");\n",
+        "#pragma GCC diagnostic error \"-Wunused-variable\"\n",
+        "int warning_region(void) { int unused = 0; return 1; }\n",
+        "#pragma GCC diagnostic ignored \"-Wunused-variable\"\n",
+        "int ignored_region(void) { int unused_too = 0; return 1; }\n",
+    )).unwrap();
+    reset_raw_policy_builds();
+    let failure = check_with_policy(p, None, &WarningPolicy::default())
+        .expect_err("diagnostic error pragma must promote unused-variable");
+    assert!(failure.contains("warnings treated as errors"), "{failure}");
+    assert_eq!(raw_policy_builds(), 1);
+    reset_raw_policy_builds();
+    let _ = check_recovering_mode(p, None, 10, &WarningPolicy::default(), GnuExtensions::Enabled);
+    assert_eq!(raw_policy_builds(), 1, "recovering raw check shares one discovery build");
+
+    std::fs::write(&path,
+        "#pragma GCC diagnostic ignored \"-Wunused-variable\"\n\
+         int quiet(void) { int unused = 0; return 1; }\n").unwrap();
+    let mut base = WarningPolicy::default();
+    base.apply_flag("-Wunused-variable").unwrap();
+    reset_raw_policy_builds();
+    assert!(check_with_policy(p, None, &base).is_ok(),
+        "ignored diagnostic pragma must suppress enabled warning: {:?}",
+        check_with_policy(p, None, &base));
+    assert_eq!(raw_policy_builds(), 1);
+    std::fs::remove_file(path).unwrap();
+}

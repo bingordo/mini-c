@@ -5919,6 +5919,37 @@ dead1
     }
 
     #[test]
+    fn pragma_event_tracking_ignores_false_positive_identifiers_and_literal_mentions() {
+        let src = concat!(
+            "int package_diagnostics;\n",
+            "/* #pragma pack(1) */\n",
+            "const char *s = \"#pragma GCC diagnostic error \\\"-Wconversion\\\"\";\n",
+            "#pragma pack(push, 1)\n",
+            "#pragma GCC diagnostic error \"-Wunused-variable\"\n",
+            "#pragma pack(pop)\n",
+            "#pragma GCC diagnostic ignored \"-Wunused-variable\"\n",
+        );
+        let (mut sess, id, cap) = seed(src);
+        let mut pp = Preprocessor::new(&mut sess);
+        pp.enable_pack_events();
+        pp.enable_diagnostic_events();
+        let mut pack_events = Vec::new();
+        let mut diagnostic_events = Vec::new();
+        pp.run_with_context_sink(id, &mut |context, _chunk| {
+            pack_events.extend(context.pack_events().iter().map(|(_, event)| *event));
+            diagnostic_events.extend(context.diagnostic_events().iter()
+                .map(|(_, event)| event.clone()));
+        });
+        assert!(cap.diagnostics().is_empty(), "{:?}", cap.diagnostics());
+        assert_eq!(pack_events,
+            [PackPragmaEvent::Push(Some(1)), PackPragmaEvent::Pop]);
+        assert_eq!(diagnostic_events, [
+            DiagnosticPragmaEvent::Error("-Wunused-variable".to_owned()),
+            DiagnosticPragmaEvent::Ignored("-Wunused-variable".to_owned()),
+        ]);
+    }
+
+    #[test]
     fn acceptance_pragma_stdc_family_is_silently_accepted() {
         // §6.10.6: `STDC` pragmas are reserved. Every form of
         // `#pragma STDC ...` is accepted silently — no diagnostic,

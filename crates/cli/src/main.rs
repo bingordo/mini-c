@@ -1,7 +1,8 @@
 use mini_c_preprocess::{self as preprocess, source_map::SourceMap};
 use mini_c_sema::{Checker, Target};
 use mini_c_syntax::parser::{Parser,GnuExtensions};
-use mini_c_syntax::diag::{DiagnosticSeverity, SourceWarningPolicy, WarningPolicy};
+use mini_c_syntax::diag::{DiagnosticSeverity, SourcePolicies, WarningPolicy};
+use mini_c_syntax::pack::SourcePackPolicy;
 use mini_c_syntax::source::SourceFile;
 use mini_c_syntax::stream::ItemSource;
 use std::cell::OnceCell;
@@ -23,6 +24,27 @@ fn reset_source_map_builds() {
 #[cfg(test)]
 fn source_map_builds() -> usize {
     SOURCE_MAP_BUILDS.with(|builds| builds.get())
+}
+
+#[cfg(test)]
+thread_local! {
+    static RAW_POLICY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_raw_policy_builds() {
+    RAW_POLICY_BUILDS.with(|builds| builds.set(0));
+}
+
+#[cfg(test)]
+fn raw_policy_builds() -> usize {
+    RAW_POLICY_BUILDS.with(|builds| builds.get())
+}
+
+fn build_raw_source_policies(source: &str) -> SourcePolicies {
+    #[cfg(test)]
+    RAW_POLICY_BUILDS.with(|builds| builds.set(builds.get() + 1));
+    SourcePolicies::from_preprocessed(source)
 }
 
 fn build_source_map(source: &str, path: &str) -> SourceMap {
@@ -84,14 +106,20 @@ fn check_with_target_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&Wa
             return Err("internal-stream requires --features internal-cpp".into());
         }
     }
-    let (source, origins, source_warnings) = match cpp {
-        Some(config) => preprocess::file_with_warning_policy(Path::new(path), config)
-            .map_err(|e| format!("{path}: {e}"))?,
+    let (source, origins, source_warnings, source_pack) = match cpp {
+        Some(config) => {
+            let (source, origins, source_warnings) =
+                preprocess::file_with_warning_policy(Path::new(path), config)
+                    .map_err(|e| format!("{path}: {e}"))?;
+            let source_pack = SourcePackPolicy::from_preprocessed(&source);
+            (source, origins, source_warnings, source_pack)
+        }
         None => {
             let source = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-            let policy = SourceWarningPolicy::from_preprocessed(&source);
-            (source, Default::default(), policy)
-        },
+            let (source_warnings, source_pack) =
+                build_raw_source_policies(&source).into_parts();
+            (source, Default::default(), source_warnings, source_pack)
+        }
     };
     let file = SourceFile::new(path, &source);
     let map = LazySourceMap::new(cpp.is_some(), &source, path);
@@ -99,7 +127,7 @@ fn check_with_target_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&Wa
     let mut checker = Checker::new(target)
         .map_err(|error| render_diagnostic(&file, map.get(), &origins, &error, "error", ""))?;
     checker.set_warning_policy(source_warnings.producer_policy(warnings));
-    checker.set_pack_policy(mini_c_syntax::pack::SourcePackPolicy::from_preprocessed(&source));
+    checker.set_pack_policy(source_pack);
     let mut warning_failed = false;
     loop {
         // The checker only retains symbol/type state, not completed function ASTs.
@@ -155,20 +183,26 @@ fn check_recovering_mode(path:&str,cpp:Option<&preprocess::Config>,max_errors:us
             return Err("internal-stream requires --features internal-cpp".into());
         }
     }
-    let (source, origins, source_warnings) = match cpp {
-        Some(config) => preprocess::file_with_warning_policy(Path::new(path), config)
-            .map_err(|e| format!("{path}: {e}"))?,
+    let (source, origins, source_warnings, source_pack) = match cpp {
+        Some(config) => {
+            let (source, origins, source_warnings) =
+                preprocess::file_with_warning_policy(Path::new(path), config)
+                    .map_err(|e| format!("{path}: {e}"))?;
+            let source_pack = SourcePackPolicy::from_preprocessed(&source);
+            (source, origins, source_warnings, source_pack)
+        }
         None => {
             let source = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-            let policy = SourceWarningPolicy::from_preprocessed(&source);
-            (source, Default::default(), policy)
-        },
+            let (source_warnings, source_pack) =
+                build_raw_source_policies(&source).into_parts();
+            (source, Default::default(), source_warnings, source_pack)
+        }
     };
     let file = SourceFile::new(path, &source);
     let map = LazySourceMap::new(cpp.is_some(), &source, path);
     let mut parser = Parser::new_with_spans(&source).with_gnu_extensions(mode);
     let mut checker = Checker::new(Target::default()).expect("valid default target");
-    checker.set_pack_policy(mini_c_syntax::pack::SourcePackPolicy::from_preprocessed(&source));
+    checker.set_pack_policy(source_pack);
     checker.set_warning_policy(source_warnings.producer_policy(warnings));
     let errors = mini_c_sema::diagnose_stream_recovering(
         &mut parser, &mut checker, max_errors,
