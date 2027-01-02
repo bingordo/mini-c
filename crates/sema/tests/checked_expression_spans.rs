@@ -39,6 +39,22 @@ fn precise_source_ranges_survive_checked_arithmetic_and_lvalue_load() {
 }
 
 #[test]
+fn semantic_diagnostic_uses_expression_span_when_parser_provides_it() {
+    let source = "int f(void) {\n    return missing_name;\n}\n";
+    let mut parser = Parser::new_with_spans(source);
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let diagnostic = check_stream(&mut parser, &mut checker, |_| Ok(())).unwrap_err();
+    assert_eq!(&source[diagnostic.span.lo..diagnostic.span.hi], "missing_name");
+    assert_eq!(source[..diagnostic.span.lo].matches('\n').count() + 1, 2);
+
+    let mut parser = Parser::new(source);
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let diagnostic = check_stream(&mut parser, &mut checker, |_| Ok(())).unwrap_err();
+    assert_eq!(diagnostic.span.lo, 0,
+        "unannotated parser retains the function-level fallback span");
+}
+
+#[test]
 fn unannotated_parser_never_manufactures_checked_expression_spans() {
     let src="int f(int x) { return x + 3; }";
     let parsed=checked(src,false);
