@@ -1,4 +1,0 @@
-Vendored from noname0310/rcc at aa7ba4115a986cd533965ae297de6490315c35cb (crates/rcc_session).
-Upstream license: MIT OR Apache-2.0, as declared by its workspace.
-Mini-C maintains this as a preprocessing-only session; unused upstream parser, optimizer, linker and dependency-output options were removed. The target types and their tests are now in src/target.rs, copied from upstream crates/rcc_target at the same revision (MIT OR Apache-2.0).
-Mini-C adds `LanguageStandard::C17` (`201710L`) alongside upstream C99/C11 so accepted `-std=c17`/`-std=c18` spellings expose the matching predefined version.

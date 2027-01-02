@@ -1,0 +1,17 @@
+[package]
+name = "mini-c-pp-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Internal Mini-C preprocessing engine"
+
+[dependencies]
+ariadne = "0.5"
+rustc-hash = "2"
+mini-c-syntax = { path = "../../syntax" }
+
+[dev-dependencies]
+insta = "1"
+tempfile = "3"

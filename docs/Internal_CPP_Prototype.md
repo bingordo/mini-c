@@ -109,20 +109,16 @@ pass the Mini-C frontend or backend.
 
 ## Design
 
-`crates/preprocess` has an optional `internal-rcc` feature using a
-locally maintained fork of the `rcc_preprocess` C99 preprocessing engine from
-[noname0310/rcc](https://github.com/noname0310/rcc), pinned to revision
-`aa7ba4115a986cd533965ae297de6490315c35cb`. The preprocessor
-and lexer crates are copied into `vendor/rcc_preprocess` and
-`vendor/rcc_lexer` for macro origins and GNU dollar identifiers; all remaining
-runtime crates are in-tree copies from that revision. The former target crate
-is now a session module, and the hash collection wrapper was removed. The
-session carries only preprocessing options, and both root and included source
-use Mini-C's shared byte-preserving charset decoder. The original
-`rcc_preprocess` Cargo metadata is MIT OR Apache-2.0. The engine is built
-only when requested. It **does not** embed the rcc parser, semantic
-analysis, IR or backend. Neither `mini-c-syntax` nor `mini-c-sema` depends
-on rcc.
+The optional `internal-rcc` feature in `crates/preprocess` builds the
+Mini-C-owned internal preprocessing engine (`mini-c-pp-engine`, located
+at `crates/preprocess/engine`). It derives from
+[noname0310/rcc](https://github.com/noname0310/rcc) revision
+`aa7ba4115a986cd533965ae297de6490315c35cb` (MIT OR Apache-2.0).
+All former RCC runtime crates are now modules of this single engine
+package. See its UPSTREAM.md for provenance. The adapter feature spelling
+and public interfaces remain unchanged. The engine does not embed the
+RCC parser, semantic analysis, IR or backend; neither `mini-c-syntax` nor
+`mini-c-sema` depends on the engine.
 
 The internal adapter converts its expanded preprocessing tokens to
 unambiguously token-separated C text, retaining source-file/line markers for

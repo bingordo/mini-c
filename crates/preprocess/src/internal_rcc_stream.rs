@@ -5,9 +5,9 @@
 //! no source-map borrow or whole expanded output String crosses threads.
 use super::options_from_args;
 use crate::token_origins::{MacroOrigin, SourceSite};
-use rcc_errors::Level;
-use rcc_lexer::PpTokenKind;
-use rcc_session::Session;
+use mini_c_pp_engine::diagnostics::Level;
+use mini_c_pp_engine::lexer::PpTokenKind;
+use mini_c_pp_engine::session::Session;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::Path;
@@ -31,8 +31,8 @@ pub struct OwnedPpToken {
 
 enum Message {
     Tokens(Vec<OwnedPpToken>),
-    Diagnostic(rcc_preprocess::DiagnosticPragmaEvent),
-    Pack(rcc_preprocess::PackPragmaEvent),
+    Diagnostic(mini_c_pp_engine::DiagnosticPragmaEvent),
+    Pack(mini_c_pp_engine::PackPragmaEvent),
     Error(String),
     Complete,
 }
@@ -47,18 +47,18 @@ pub struct TokenStream {
     pending: VecDeque<OwnedPpToken>,
     worker: Option<JoinHandle<()>>,
     finished: bool,
-    diagnostic_events: Vec<rcc_preprocess::DiagnosticPragmaEvent>,
-    pack_events: Vec<rcc_preprocess::PackPragmaEvent>,
+    diagnostic_events: Vec<mini_c_pp_engine::DiagnosticPragmaEvent>,
+    pack_events: Vec<mini_c_pp_engine::PackPragmaEvent>,
 }
 
 impl TokenStream {
     /// Take events preceding the most recently delivered token (or EOF).
-    pub(crate) fn take_diagnostic_events(&mut self) -> Vec<rcc_preprocess::DiagnosticPragmaEvent> {
+    pub(crate) fn take_diagnostic_events(&mut self) -> Vec<mini_c_pp_engine::DiagnosticPragmaEvent> {
         std::mem::take(&mut self.diagnostic_events)
     }
 
     /// Take `#pragma pack` events preceding the most recently delivered token (or EOF).
-    pub(crate) fn take_pack_events(&mut self) -> Vec<rcc_preprocess::PackPragmaEvent> {
+    pub(crate) fn take_pack_events(&mut self) -> Vec<mini_c_pp_engine::PackPragmaEvent> {
         std::mem::take(&mut self.pack_events)
     }
 }
@@ -143,8 +143,8 @@ pub fn start(path: &Path, args: &[OsString]) -> Result<TokenStream, String> {
 }
 
 fn format_error_diagnostics(
-    pp: &rcc_preprocess::Preprocessor<'_>,
-    captured: &rcc_errors::CaptureEmitter,
+    pp: &mini_c_pp_engine::Preprocessor<'_>,
+    captured: &mini_c_pp_engine::diagnostics::CaptureEmitter,
 ) -> Result<Vec<String>, String> {
     let map = pp.session.source_map.read()
         .map_err(|e| format!("internal source map lock poisoned: {e}"))?;
@@ -190,7 +190,7 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
         .map_err(|_| "internal source map lock poisoned")?
         .add_stream_file(path.to_path_buf());
 
-    let mut pp = rcc_preprocess::Preprocessor::new(&mut session);
+    let mut pp = mini_c_pp_engine::Preprocessor::new(&mut session);
     if restricted { pp.restrict_preview_directives(); }
     pp.enable_large_streaming_inputs();
     pp.enable_header_reclamation();
@@ -236,11 +236,11 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
         let mut events = context.diagnostic_events().iter().peekable();
         let mut pack_events = context.pack_events().iter().peekable();
         // Flush preceding tokens before each event; channel order is source order.
-        let send_event = |buffered: &mut Vec<OwnedPpToken>, event: &rcc_preprocess::DiagnosticPragmaEvent| {
+        let send_event = |buffered: &mut Vec<OwnedPpToken>, event: &mini_c_pp_engine::DiagnosticPragmaEvent| {
             (buffered.is_empty() || sender.send(Message::Tokens(std::mem::take(buffered))).is_ok())
                 && sender.send(Message::Diagnostic(event.clone())).is_ok()
         };
-        let send_pack = |buffered: &mut Vec<OwnedPpToken>, event: rcc_preprocess::PackPragmaEvent| {
+        let send_pack = |buffered: &mut Vec<OwnedPpToken>, event: mini_c_pp_engine::PackPragmaEvent| {
             (buffered.is_empty() || sender.send(Message::Tokens(std::mem::take(buffered))).is_ok())
                 && sender.send(Message::Pack(event)).is_ok()
         };
@@ -283,7 +283,7 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
             let spelling: Arc<str> = if !raw.contains('\\') && !raw.contains("??") {
                 Arc::from(raw)
             } else {
-                Arc::from(rcc_lexer::strip_line_splices(raw))
+                Arc::from(mini_c_pp_engine::lexer::strip_line_splices(raw))
             };
             let (start_rel, end_rel) =
                 crate::token_origins::logical_physical_bounds(raw, spelling.len());
