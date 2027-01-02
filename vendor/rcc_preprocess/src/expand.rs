@@ -55,7 +55,22 @@ use rcc_lexer::{
 use rcc_span::{BytePos, Interner, SourceMap, Span, Symbol};
 
 use crate::line_map::LineMap;
-use crate::macros::{BuiltinMacro, HideSet, MacroKind, MacroTable, VA_ARGS_NAME};
+use crate::macros::{BuiltinMacro, HideSet, MacroDef, MacroKind, MacroTable, VA_ARGS_NAME};
+
+#[cfg(test)]
+thread_local! {
+    static OWNED_DEFINITION_LOOKUPS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_owned_definition_lookups() {
+    OWNED_DEFINITION_LOOKUPS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn owned_definition_lookups() -> usize {
+    OWNED_DEFINITION_LOOKUPS.with(Cell::get)
+}
 
 /// A shared macro invocation frame, independent of the spelling span.
 /// Parents describe the expansion that exposed this invocation.
@@ -365,6 +380,12 @@ struct Expander<'a> {
 }
 
 impl Expander<'_> {
+    fn shared_definition(&self, name: Symbol) -> Option<Arc<MacroDef>> {
+        #[cfg(test)]
+        OWNED_DEFINITION_LOOKUPS.with(|count| count.set(count.get() + 1));
+        self.macros.get_shared(name)
+    }
+
     /// Core Prosser `expand(TS)`.
     ///
     /// Walks the token sequence left-to-right, pushing non-macro
@@ -465,17 +486,36 @@ impl Expander<'_> {
                 continue;
             };
 
-            // Snapshot the definition's kind + body so we can drop the
-            // borrow of `self.macros` before recursing.
-            let kind = def.kind.clone();
-            let body = def.body.clone();
+            // Peek for function-like invocation eligibility against the
+            // borrowed definition. Per C99 §6.10.3p10, a function-like
+            // macro name NOT followed by `(` is not an invocation; emit it
+            // unchanged without materialising the definition, its body, or
+            // an expansion frame.
+            if matches!(&def.kind, MacroKind::FunctionLike { .. }) {
+                if work.is_empty() {
+                    if let Some(next) = input.next() { work.push_back(next); }
+                }
+                if !matches!(
+                    work.front().map(|e| e.tok.kind),
+                    Some(PpTokenKind::Punct(Punct::LParen))
+                ) {
+                    pragma_open |= pragma_name == Some(name);
+                    emit_token(&mut out, et, pending_ws);
+                    continue;
+                }
+            }
+
+            // Share the immutable definition so expansion can drop the
+            // table borrow before recursing without copying its body/params.
+            let def = self.shared_definition(name)
+                .expect("macro definition remains present during expansion");
             let definition = def.def_span;
             let invocation_ws = et.tok.leading_ws;
             let frame = self.track.then(|| Arc::new(ExpansionFrame {
                 name, definition, invocation: et.tok.span, parent: et.trace.clone(),
             }));
 
-            match kind {
+            match &def.kind {
                 MacroKind::Builtin(builtin) => {
                     // Dynamic predefined macros (C99 §6.10.8p1). The
                     // synthesised replacement (string literal or
@@ -483,7 +523,7 @@ impl Expander<'_> {
                     // hide-set bookkeeping is only defensive.
                     let mut hide = et.hide.clone();
                     hide.insert(name);
-                    let mut replaced = self.expand_builtin(builtin, &et, hide);
+                    let mut replaced = self.expand_builtin(*builtin, &et, hide);
                     for token in &mut replaced {
                         if token.trace.is_none() { token.trace = frame.clone(); }
                     }
@@ -493,7 +533,7 @@ impl Expander<'_> {
                 MacroKind::ObjectLike => {
                     let mut hide = et.hide.clone();
                     hide.insert(name);
-                    let (mut replaced, subst_trailing) = self.subst(&body, &[], &[], &hide, false, false, None, et.expansion_site.unwrap_or(et.tok.span), invocation_ws);
+                    let (mut replaced, subst_trailing) = self.subst(&def.body, &[], &[], &hide, false, false, None, et.expansion_site.unwrap_or(et.tok.span), invocation_ws);
                     for token in &mut replaced {
                         if token.trace.is_none() { token.trace = frame.clone(); }
                     }
@@ -501,30 +541,15 @@ impl Expander<'_> {
                     push_expansion(work, replaced, trailing, pending_ws);
                 }
                 MacroKind::FunctionLike { params, variadic, named_variadic } => {
-                    // Peek for the invocation `(`. Per C99 §6.10.3p10,
-                    // a function-like macro name NOT followed by `(`
-                    // is NOT a macro invocation — emit the identifier
-                    // unchanged.
-                    if work.is_empty() {
-                        if let Some(next) = input.next() { work.push_back(next); }
-                    }
-                    if !matches!(
-                        work.front().map(|e| e.tok.kind),
-                        Some(PpTokenKind::Punct(Punct::LParen))
-                    ) {
-                        pragma_open |= pragma_name == Some(name);
-                        emit_token(&mut out, et, pending_ws);
-                        continue;
-                    }
-                    // Consume the `(`.
-                    let _lparen = work.pop_front().unwrap();
+                    // The lookahead above confirmed `(`.
+                    let _lparen = work.pop_front().expect("confirmed macro invocation");
 
                     // Cap argument splitting at `params.len()` commas
                     // for variadic macros; everything after the last
                     // named parameter collapses into one slot — the
                     // future `__VA_ARGS__`. Non-variadic macros have
                     // no cap (`None`).
-                    let max_splits = if variadic { Some(params.len()) } else { None };
+                    let max_splits = if *variadic { Some(params.len()) } else { None };
                     let Some((raw_args, close_hide)) = self.collect_args(work, input, max_splits)
                     else {
                         self.emit_invalid_invocation(
@@ -544,8 +569,8 @@ impl Expander<'_> {
                     // the caller supplied zero trailing arguments we
                     // synthesise an empty slot so substitution code
                     // can rely on `args.len() == params.len() + 1`.
-                    let mut args = reconcile_arity(raw_args, params.len(), variadic);
-                    let expected = if variadic { params.len() + 1 } else { params.len() };
+                    let mut args = reconcile_arity(raw_args, params.len(), *variadic);
+                    let expected = if *variadic { params.len() + 1 } else { params.len() };
                     if args.len() != expected {
                         self.emit_invalid_invocation(
                             et.expansion_site.unwrap_or(et.tok.span),
@@ -566,7 +591,7 @@ impl Expander<'_> {
                     hide.insert(name);
 
                     let (mut replaced, subst_trailing) =
-                        self.subst(&body, &params, &args, &hide, true, variadic, named_variadic, et.expansion_site.unwrap_or(et.tok.span), invocation_ws);
+                        self.subst(&def.body, params, &args, &hide, true, *variadic, *named_variadic, et.expansion_site.unwrap_or(et.tok.span), invocation_ws);
                     for token in &mut replaced {
                         if token.trace.is_none() { token.trace = frame.clone(); }
                     }
@@ -1946,6 +1971,91 @@ mod tests {
         let out = run_expand(&mut sess, &macros, line);
 
         assert_eq!(pp(&sess, &out), "F + 1");
+    }
+
+    #[test]
+    fn large_bare_function_like_uses_avoid_owned_lookups_and_trace_frames() {
+        const BODY_TOKENS: usize = 1024;
+        const BARE_USES: usize = 512;
+        let body = std::iter::repeat_n("1", BODY_TOKENS).collect::<Vec<_>>().join(" ");
+        let source = std::iter::repeat_n("WIDE", BARE_USES)
+            .collect::<Vec<_>>().join(" ") + "\n";
+        let mut sess = fresh_session();
+        let mut macros = MacroTable::default();
+        install_fn(&mut sess, &mut macros, "WIDE", &["x"], &body);
+
+        let (_file, line) = tok_line(&mut sess, "bare", &source);
+        let spans: Vec<_> = line.iter().map(|token| token.span).collect();
+        reset_owned_definition_lookups();
+        let out = run_expand(&mut sess, &macros, line);
+        assert_eq!(owned_definition_lookups(), 0,
+            "bare function-like names must not materialise owned definitions");
+        assert_eq!(out.len(), BARE_USES);
+        assert_eq!(out.iter().map(|token| token.span).collect::<Vec<_>>(), spans,
+            "bare names preserve their original spans");
+
+        let (_file, line) = tok_line(&mut sess, "bare-trace", &source);
+        let traced_spans: Vec<_> = line.iter().map(|token| token.span).collect();
+        let sm_arc = Arc::clone(&sess.source_map);
+        let line_map = LineMap::new();
+        reset_owned_definition_lookups();
+        let (out, traces) = expand_line_with_trace(
+            &sm_arc, &mut sess.interner, &mut sess.handler, &macros, &line_map,
+            line, sess.opts.gnu_va_args_elision, sess.opts.gnu_permissive_paste, None,
+        );
+        assert_eq!(owned_definition_lookups(), 0,
+            "bare function-like names must not retrieve shared definitions either");
+        assert_eq!(out.len(), BARE_USES);
+        assert_eq!(out.iter().map(|token| token.span).collect::<Vec<_>>(), traced_spans);
+        assert_eq!(traces.len(), BARE_USES);
+        assert!(traces.iter().all(Option::is_none),
+            "bare names must not allocate expansion trace frames");
+
+        install_fn(&mut sess, &mut macros, "F", &["x"], "x");
+        let (_file, line) = tok_line(&mut sess, "mixed", "F + F(1) + F\n");
+        let sm_arc = Arc::clone(&sess.source_map);
+        reset_owned_definition_lookups();
+        let (out, traces) = expand_line_with_trace(
+            &sm_arc, &mut sess.interner, &mut sess.handler, &macros, &line_map,
+            line, sess.opts.gnu_va_args_elision, sess.opts.gnu_permissive_paste, None,
+        );
+        assert_eq!(owned_definition_lookups(), 1,
+            "only the confirmed invocation retrieves a shared definition");
+        assert_eq!(pp(&sess, &out), "F + 1 + F");
+        assert_eq!(traces.iter().map(Option::is_some).collect::<Vec<_>>(),
+            vec![false, false, true, false, false]);
+        let frame = traces[2].as_ref().expect("invoked macro trace");
+        assert_eq!(sess.interner.get(frame.name), "F");
+        assert!(frame.parent.is_none());
+    }
+
+    #[test]
+    fn shared_object_like_definitions_keep_replacement_spans_and_traces() {
+        const BODY_TOKENS: usize = 300;
+        let body = std::iter::repeat_n("1", BODY_TOKENS).collect::<Vec<_>>().join(" ");
+        let mut sess = fresh_session();
+        let mut macros = MacroTable::default();
+        install_object(&mut sess, &mut macros, "WIDE_OBJ", &body);
+        let body_spans: Vec<_> = macros.get(sess.interner.intern("WIDE_OBJ"))
+            .unwrap().body.iter().map(|token| token.span).collect();
+
+        let (_file, line) = tok_line(&mut sess, "object", "WIDE_OBJ\n");
+        let sm_arc = Arc::clone(&sess.source_map);
+        let line_map = LineMap::new();
+        reset_owned_definition_lookups();
+        let (out, traces) = expand_line_with_trace(
+            &sm_arc, &mut sess.interner, &mut sess.handler, &macros, &line_map,
+            line, sess.opts.gnu_va_args_elision, sess.opts.gnu_permissive_paste, None,
+        );
+        assert_eq!(owned_definition_lookups(), 1);
+        assert_eq!(out.len(), BODY_TOKENS);
+        assert_eq!(out.iter().map(|token| token.span).collect::<Vec<_>>(), body_spans);
+        assert_eq!(traces.len(), BODY_TOKENS);
+        for trace in traces {
+            let frame = trace.expect("object-like expansion trace");
+            assert_eq!(sess.interner.get(frame.name), "WIDE_OBJ");
+            assert!(frame.parent.is_none());
+        }
     }
 
     #[test]

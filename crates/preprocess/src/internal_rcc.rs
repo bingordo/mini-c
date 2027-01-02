@@ -1679,6 +1679,87 @@ int zba;
     }
 
     #[test]
+    fn bare_function_like_macro_origins_match_gcc_in_batch_and_stream() {
+        const BODY_TOKENS: usize = 512;
+        const BARE_USES: usize = 64;
+        let wide_body = std::iter::repeat_n("1", BODY_TOKENS)
+            .collect::<Vec<_>>().join(" ");
+        let references = std::iter::repeat_n("(WIDE == 0)", BARE_USES)
+            .collect::<Vec<_>>().join(" + ");
+        let source = format!(concat!(
+            "#define WIDE(x) {}\n",
+            "#define SCALE(x) ((x) * 2)\n",
+            "#define OBJ 17\n",
+            "#define ZERO() 9\n",
+            "int (*WIDE)(int);\n",
+            "int (*ZERO)(void);\n",
+            "int apply(int x) {{ return SCALE(x) + OBJ + ZERO(); }}\n",
+            "int zero_ref(void) {{ return ZERO == 0; }}\n",
+            "int bare_refs(void) {{ return {}; }}\n",
+        ), wide_body, references);
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-rcc-bare-macro-parity-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("bare.c");
+        std::fs::write(&root, &source).unwrap();
+        let args = [OsString::from("-E"), OsString::from("-std=c11"),
+            OsString::from("-nostdinc")];
+        let untracked = file(&root, &args).expect("untracked internal CPP");
+        let (tracked, origins) = file_with_origins(&root, &args).expect("tracked internal CPP");
+        let streamed = stream::start(&root, &args)
+            .expect("start internal stream")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("streaming internal CPP");
+        let external = crate::file(&root, &crate::Config {
+            executable: OsString::from("cc"),
+            args: args.to_vec(),
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(untracked, tracked, "source-origin tracking must not change output");
+        let scan = |text: &str| {
+            mini_c_syntax::lexer::scan(text).expect("scan preprocessed output").into_iter()
+                .map(|token| token.text.to_string()).collect::<Vec<_>>()
+        };
+        let batch_tokens = scan(&tracked);
+        assert_eq!(batch_tokens.iter().filter(|token| token.as_str() == "WIDE").count(),
+            BARE_USES + 1, "bare WIDE uses must survive preprocessing");
+        assert_eq!(batch_tokens.iter().filter(|token| token.as_str() == "ZERO").count(),
+            2, "bare zero-parameter names must survive preprocessing");
+        let stream_tokens: Vec<_> = streamed.iter()
+            .map(|token| token.spelling.to_string()).collect();
+        assert_eq!(stream_tokens, batch_tokens, "batch/stream token parity");
+
+        let wide_source = source.find("int (*WIDE)").unwrap() + "int (*".len();
+        let first_wide = tracked.find("WIDE").expect("bare WIDE token in output");
+        let wide_origin = origins.lookup(first_wide).expect("bare WIDE origin");
+        assert!(wide_origin.expansion.is_none(), "bare macro created a trace frame");
+        assert_eq!(wide_origin.source_start, wide_source,
+            "bare macro must keep its original source span");
+        let wide_tokens: Vec<_> = streamed.iter()
+            .filter(|token| token.spelling.as_ref() == "WIDE")
+            .collect();
+        assert_eq!(wide_tokens.len(), BARE_USES + 1);
+        assert!(wide_tokens.iter().all(|token| token.expansion.is_none()));
+        assert!(streamed.iter().any(|token| token.spelling.as_ref() == "17"
+            && token.expansion.as_ref().is_some_and(|frame| frame.name.as_ref() == "OBJ")));
+        assert!(streamed.iter().any(|token| token.spelling.as_ref() == "9"
+            && token.expansion.as_ref().is_some_and(|frame| frame.name.as_ref() == "ZERO")));
+        let scale = streamed.iter().find(|token| token.spelling.as_ref() == "*"
+            && token.expansion.as_ref().is_some_and(|frame| frame.name.as_ref() == "SCALE"))
+            .expect("confirmed function-like invocation trace");
+        assert_eq!(scale.expansion.as_ref().unwrap().invocation.start,
+            source.rfind("SCALE(x)").unwrap());
+
+        match external {
+            Ok(text) => assert_eq!(scan(&text), batch_tokens, "host cc -E token parity"),
+            Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("host cc -E failed: {error}"),
+        }
+    }
+
+    #[test]
     fn object_function_macro_expansion_and_conditions() {
         let dir = std::env::temp_dir().join(format!(
             "mini-c-rcc-{}-{}", std::process::id(),
