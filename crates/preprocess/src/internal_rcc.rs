@@ -784,6 +784,131 @@ mod tests {
     }
 
     #[test]
+    fn unterminated_comment_lexical_error_matches_cc_in_batch_and_stream() {
+        use crate::{Config, Error};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-comment-eof-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root_unterminated = dir.join("unterminated.c");
+        std::fs::write(&root_unterminated, "int valid; /* never closed").unwrap();
+        let root_newline = dir.join("unterminated_newline.c");
+        std::fs::write(&root_newline, "int valid; /* never closed\n").unwrap();
+        let nested_unterminated = dir.join("nested_unterminated.c");
+        std::fs::write(&nested_unterminated, "int valid; /* a /* b").unwrap();
+        let header = dir.join("unterminated.h");
+        std::fs::write(&header, "int header_valid; /* never closed").unwrap();
+        let include = dir.join("include_unterminated.c");
+        std::fs::write(&include, "#include \"unterminated.h\"\nint after;\n").unwrap();
+        let large_unterminated = dir.join("large_unterminated.c");
+        std::fs::write(
+            &large_unterminated,
+            format!("int valid; /*{}", "x\n".repeat(80_000)),
+        ).unwrap();
+
+        let args = [OsString::from("-E"), OsString::from("-nostdinc")];
+        let host_cc = Config {
+            executable: OsString::from("cc"),
+            args: vec![
+                OsString::from("-E"),
+                OsString::from("-std=c11"),
+                OsString::from("-pedantic-errors"),
+                OsString::from("-nostdinc"),
+            ],
+        };
+        for (path, expected_file, column) in [
+            (&root_unterminated, &root_unterminated, 12),
+            (&root_newline, &root_newline, 12),
+            (&nested_unterminated, &nested_unterminated, 12),
+            (&include, &header, 19),
+            (&large_unterminated, &large_unterminated, 12),
+        ] {
+            let location = format!("{}:1:{column}:", expected_file.display());
+            let batch = file(path, &args).expect_err("batch must reject unterminated comment");
+            assert!(batch.contains(&location), "{batch}");
+            assert!(batch.contains("error[E0004]"), "{batch}");
+            assert!(batch.contains("unterminated block comment"), "{batch}");
+            assert_eq!(
+                batch.matches("unterminated block comment").count(),
+                1,
+                "duplicate lexical diagnostic: {batch}"
+            );
+            let stream_error = stream::start(path, &args)
+                .expect("start streaming internal CPP")
+                .collect::<Result<Vec<_>, _>>()
+                .expect_err("stream must reject unterminated comment");
+            assert!(stream_error.contains(&location), "{stream_error}");
+            assert!(stream_error.contains("error[E0004]"), "{stream_error}");
+            assert_eq!(
+                stream_error.matches("unterminated block comment").count(),
+                1,
+                "duplicate streamed lexical diagnostic: {stream_error}"
+            );
+            match crate::file(path, &host_cc) {
+                Err(Error::Failed { stderr, .. }) => {
+                    assert!(stderr.contains("unterminated comment"), "GCC: {stderr}");
+                }
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!(
+                    "unexpected host cc failure for {}: {error}",
+                    path.display()
+                ),
+                Ok(output) => panic!(
+                    "host cc accepted unterminated comment in {}: {output}",
+                    path.display()
+                ),
+            }
+        }
+
+        for (name, source) in [
+            ("closed_newline.c", "int valid; /* closed */\n"),
+            ("closed_eof.c", "int valid; /* closed */"),
+            ("line_eof.c", "int valid; // trailing"),
+            ("empty_comment.c", "int valid; /**/"),
+            ("nested_opener.c", "int valid; /* harmless marker: /* text */\n"),
+            ("nested_opener_eof.c", "int valid; /* harmless marker: /* text */"),
+            ("leading.c", "/* leading */ int valid;\n"),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, source).unwrap();
+            let batch = file(&path, &args)
+                .unwrap_or_else(|error| panic!("{name} batch rejected valid comment: {error}"));
+            assert!(batch.contains("int valid"), "{name}: {batch}");
+            let streamed = stream::start(&path, &args)
+                .expect("start streaming valid comment")
+                .map(|token| token.expect("stream token").spelling.to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(streamed, ["int", "valid", ";"], "{name}");
+            match crate::file(&path, &host_cc) {
+                Ok(output) => assert!(output.contains("int valid"), "{name}: {output}"),
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("{name}: host cc rejected valid comment: {error}"),
+            }
+        }
+
+        let large_closed = dir.join("large_closed.c");
+        let mut large_source = String::from("int before; /*");
+        large_source.push_str(&"x\n".repeat(80_000));
+        large_source.push_str("*/\nint after;\n");
+        std::fs::write(&large_closed, large_source).unwrap();
+        let batch = file(&large_closed, &args).expect("large closed comment batch");
+        assert!(batch.contains("int before") && batch.contains("int after"), "{batch}");
+        let streamed = stream::start(&large_closed, &args)
+            .expect("start large closed comment stream")
+            .map(|token| token.expect("stream token").spelling.to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            streamed.iter().any(|token| token == "before")
+                && streamed.iter().any(|token| token == "after"),
+            "{streamed:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn materialized_marker_and_blank_line_structure_matches_cc() {
         let dir = std::env::temp_dir().join(format!(
             "mini-c-marker-oracle-{}-{}",

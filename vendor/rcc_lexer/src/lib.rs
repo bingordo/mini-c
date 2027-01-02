@@ -12,7 +12,7 @@
 
 use rcc_errors::{
     codes::{E0001, E0003, E0004, E0005, E0006, E0007, E0008, E0010},
-    Handler,
+    Diagnostic, Handler, Label, Level,
 };
 use rcc_span::{BytePos, FileId, Span};
 
@@ -61,6 +61,7 @@ pub struct Tokenizer<'a> {
     preserve_whitespace: bool,
     handler: Option<&'a mut Handler>,
     first_invalid_ucn: Option<Span>,
+    diagnostics: Vec<Diagnostic>,
 }
 
 impl<'a> Tokenizer<'a> {
@@ -75,6 +76,7 @@ impl<'a> Tokenizer<'a> {
             preserve_whitespace: false,
             handler: None,
             first_invalid_ucn: None,
+            diagnostics: Vec::new(),
         }
     }
 
@@ -89,6 +91,20 @@ impl<'a> Tokenizer<'a> {
     /// scanner has no attached diagnostic handler. A streaming caller
     /// can report the error after releasing the scanner borrow.
     pub fn first_invalid_ucn(&self) -> Option<Span> { self.first_invalid_ucn }
+
+    /// Diagnostics recorded while scanning so far. They are also emitted
+    /// eagerly to an attached handler, when one is present; callers that
+    /// scan without a handler can drain this queue instead.
+    pub fn take_diagnostics(&mut self) -> Vec<Diagnostic> {
+        std::mem::take(&mut self.diagnostics)
+    }
+
+    fn record_diagnostic(&mut self, diagnostic: Diagnostic) {
+        if let Some(handler) = self.handler.as_deref_mut() {
+            handler.emit(&diagnostic);
+        }
+        self.diagnostics.push(diagnostic);
+    }
 
     /// Enable or disable whitespace preservation. When enabled, runs of
     /// horizontal whitespace and comments are emitted as single
@@ -335,13 +351,18 @@ impl Tokenizer<'_> {
         loop {
             let Some(c) = self.cursor.first() else {
                 // EOF inside a block comment.
-                if let Some(h) = self.handler.as_deref_mut() {
-                    h.struct_err(opening, "unterminated block comment")
-                        .code(E0004)
-                        .primary(opening, "this `/*` was never closed")
-                        .help("insert `*/` before the end of the file")
-                        .emit();
-                }
+                self.record_diagnostic(Diagnostic {
+                    level: Level::Error,
+                    code: Some(E0004),
+                    message: "unterminated block comment".into(),
+                    labels: vec![Label {
+                        span: opening,
+                        message: "this `/*` was never closed".into(),
+                        primary: true,
+                    }],
+                    notes: Vec::new(),
+                    help: vec!["insert `*/` before the end of the file".into()],
+                });
                 return BlockOutcome::Eof;
             };
 
@@ -358,14 +379,28 @@ impl Tokenizer<'_> {
                 self.cursor.bump(); // '/'
                 self.cursor.bump(); // '*'
                 let nested_span = Span::new(self.file, nested_lo, self.pos());
-                if let Some(h) = self.handler.as_deref_mut() {
-                    h.struct_err(nested_span, "`/*` within block comment")
-                        .code(E0003)
-                        .primary(nested_span, "nested `/*` starts here")
-                        .label(opening, "outer comment opened here")
-                        .note("C99 block comments do not nest (§6.4.9)")
-                        .emit();
-                }
+                // GCC treats an inner `/*` as ordinary comment text even
+                // under -pedantic-errors; keep this advisory rather than an
+                // error so valid C never fails because of it.
+                self.record_diagnostic(Diagnostic {
+                    level: Level::Warning,
+                    code: Some(E0003),
+                    message: "`/*` within block comment".into(),
+                    labels: vec![
+                        Label {
+                            span: nested_span,
+                            message: "nested `/*` starts here".into(),
+                            primary: true,
+                        },
+                        Label {
+                            span: opening,
+                            message: "outer comment opened here".into(),
+                            primary: false,
+                        },
+                    ],
+                    notes: vec!["C99 block comments do not nest (§6.4.9)".into()],
+                    help: Vec::new(),
+                });
                 nested_reported = true;
                 continue;
             }
@@ -564,17 +599,20 @@ impl Tokenizer<'_> {
 
     fn emit_unterminated_char_const(&mut self, lo: BytePos) {
         let span = self.span_from(lo);
-        if let Some(h) = self.handler.as_deref_mut() {
-            h.struct_err(span, "unterminated character constant")
-                .code(E0006)
-                .primary(span, "this `'` is never closed before end of line or file")
-                .help(
-                    "insert a matching `'`; to embed a newline character \
-                     inside the constant use the escape `\\n`",
-                )
-                .note("C99 §6.4.4.4 forbids a literal newline inside a character constant")
-                .emit();
-        }
+        self.record_diagnostic(Diagnostic {
+            level: Level::Error,
+            code: Some(E0006),
+            message: "unterminated character constant".into(),
+            labels: vec![Label {
+                span,
+                message: "this `'` is never closed before end of line or file".into(),
+                primary: true,
+            }],
+            notes: vec!["C99 §6.4.4.4 forbids a literal newline inside a character constant".into()],
+            help: vec![
+                "insert a matching `'`; to embed a newline character inside the constant use the escape `\\n`".into(),
+            ],
+        });
     }
 
     /// Scan a string literal starting at the opening `"`. The encoding
@@ -645,18 +683,20 @@ impl Tokenizer<'_> {
 
     fn emit_unterminated_string_literal(&mut self, lo: BytePos) {
         let span = self.span_from(lo);
-        if let Some(h) = self.handler.as_deref_mut() {
-            h.struct_err(span, "unterminated string literal")
-                .code(E0008)
-                .primary(span, "this `\"` is never closed before end of line or file")
-                .help(
-                    "insert a matching `\"`; to embed a newline inside the \
-                     string use the escape `\\n`, or continue the literal \
-                     across a physical line break with backslash-newline",
-                )
-                .note("C99 §6.4.5 forbids a literal newline inside a string literal")
-                .emit();
-        }
+        self.record_diagnostic(Diagnostic {
+            level: Level::Error,
+            code: Some(E0008),
+            message: "unterminated string literal".into(),
+            labels: vec![Label {
+                span,
+                message: "this `\"` is never closed before end of line or file".into(),
+                primary: true,
+            }],
+            notes: vec!["C99 §6.4.5 forbids a literal newline inside a string literal".into()],
+            help: vec![
+                "insert a matching `\"`; to embed a newline inside the string use the escape `\\n`, or continue the literal across a physical line break with backslash-newline".into(),
+            ],
+        });
     }
 
     /// Scan a non-UCN escape sequence inside a character or string
@@ -704,18 +744,20 @@ impl Tokenizer<'_> {
             Some(bad) => {
                 self.cursor.bump();
                 let span = Span::new(self.file, esc_lo, self.pos());
-                if let Some(h) = self.handler.as_deref_mut() {
-                    h.struct_err(span, format!("invalid escape sequence `\\{bad}`"))
-                        .code(E0007)
-                        .primary(span, "this escape is not recognised by C99")
-                        .help(
-                            "valid escapes are `\\' \\\" \\? \\\\ \\a \\b \\f \\n \\r \\t \\v`, \
-                             octal `\\NNN`, hex `\\xHH+`, or universal character names \
-                             `\\uXXXX` / `\\UXXXXXXXX`",
-                        )
-                        .note("C99 §6.4.4.4 enumerates the legal escape sequences")
-                        .emit();
-                }
+                self.record_diagnostic(Diagnostic {
+                    level: Level::Error,
+                    code: Some(E0007),
+                    message: format!("invalid escape sequence `\\{bad}`"),
+                    labels: vec![Label {
+                        span,
+                        message: "this escape is not recognised by C99".into(),
+                        primary: true,
+                    }],
+                    notes: vec!["C99 §6.4.4.4 enumerates the legal escape sequences".into()],
+                    help: vec![
+                        "valid escapes are `\\' \\\" \\? \\\\ \\a \\b \\f \\n \\r \\t \\v`, octal `\\NNN`, hex `\\xHH+`, or universal character names `\\uXXXX` / `\\UXXXXXXXX`".into(),
+                    ],
+                });
             }
             // EOF right after a `\\` — the outer scanner will observe
             // EOF on the next loop iteration and emit E0006.
@@ -884,17 +926,20 @@ impl Tokenizer<'_> {
     /// diagnostic is advisory and does not abort lexing.
     fn emit_stray_char(&mut self, lo: BytePos) {
         let span = self.span_from(lo);
-        if let Some(h) = self.handler.as_deref_mut() {
-            h.struct_err(span, "stray character in program")
-                .code(E0001)
-                .primary(span, "this byte cannot begin any C99 token")
-                .help(
-                    "remove the character, or quote it inside a string or \
-                     character literal if you meant it as data",
-                )
-                .note("C99 §6.4 lists every legal preprocessing-token start")
-                .emit();
-        }
+        self.record_diagnostic(Diagnostic {
+            level: Level::Error,
+            code: Some(E0001),
+            message: "stray character in program".into(),
+            labels: vec![Label {
+                span,
+                message: "this byte cannot begin any C99 token".into(),
+                primary: true,
+            }],
+            notes: vec!["C99 §6.4 lists every legal preprocessing-token start".into()],
+            help: vec![
+                "remove the character, or quote it inside a string or character literal if you meant it as data".into(),
+            ],
+        });
     }
 
     /// One-shot header-name recogniser (C99 §6.4p4, §6.4.7).
@@ -973,37 +1018,41 @@ impl Tokenizer<'_> {
 
     fn emit_unterminated_header_name(&mut self, lo: BytePos) {
         let span = self.span_from(lo);
-        if let Some(h) = self.handler.as_deref_mut() {
-            h.struct_err(span, "unterminated header name")
-                .code(E0010)
-                .primary(span, "this `#include` header name is missing its closing delimiter")
-                .help(
-                    "close the header name with `>` for a system header (`<stdio.h>`) \
-                     or `\"` for a local header (`\"myheader.h\"`)",
-                )
-                .note("C99 §6.4.7 requires header names to be closed on the same logical line")
-                .emit();
-        }
+        self.record_diagnostic(Diagnostic {
+            level: Level::Error,
+            code: Some(E0010),
+            message: "unterminated header name".into(),
+            labels: vec![Label {
+                span,
+                message: "this `#include` header name is missing its closing delimiter".into(),
+                primary: true,
+            }],
+            notes: vec!["C99 §6.4.7 requires header names to be closed on the same logical line".into()],
+            help: vec![
+                "close the header name with `>` for a system header (`<stdio.h>`) or `\"` for a local header (`\"myheader.h\"`)".into(),
+            ],
+        });
     }
 
     fn emit_ucn_error(&mut self, u: &ScannedUcn, message: &str) {
         self.first_invalid_ucn.get_or_insert(u.span);
-        if let Some(h) = self.handler.as_deref_mut() {
-            h.struct_err(u.span, message)
-                .code(E0005)
-                .primary(u.span, "this is not a well-formed universal character name")
-                .help(format!(
-                    "universal character names must be `\\uXXXX` with 4 hex digits or \
-                     `\\UXXXXXXXX` with 8 hex digits; got `{}`",
-                    u.bytes
-                ))
-                .note(
-                    "C99 §6.4.3 constrains UCN code points (no surrogates, no \
-                     short-identifier < 0x00A0 except 0x24/0x40/0x60); identifiers \
-                     further restrict them to Annex D ranges",
-                )
-                .emit();
-        }
+        self.record_diagnostic(Diagnostic {
+            level: Level::Error,
+            code: Some(E0005),
+            message: message.into(),
+            labels: vec![Label {
+                span: u.span,
+                message: "this is not a well-formed universal character name".into(),
+                primary: true,
+            }],
+            notes: vec![
+                "C99 §6.4.3 constrains UCN code points (no surrogates, no short-identifier < 0x00A0 except 0x24/0x40/0x60); identifiers further restrict them to Annex D ranges".into(),
+            ],
+            help: vec![format!(
+                "universal character names must be `\\uXXXX` with 4 hex digits or `\\UXXXXXXXX` with 8 hex digits; got `{}`",
+                u.bytes
+            )],
+        });
     }
 }
 
@@ -1100,6 +1149,51 @@ mod whitespace_tests {
         for src in ["a\\\nb", "a\\\r\nb"] {
             assert_eq!(idents(src), [("ab".to_owned(), false, true)], "{src:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod comment_diagnostic_tests {
+    use super::*;
+    use rcc_errors::CaptureEmitter;
+
+    #[test]
+    fn block_comment_eof_is_recorded_and_nested_opener_is_a_warning() {
+        let mut tokenizer = Tokenizer::new(FileId(0), "int valid; /* never closed");
+        tokenizer.by_ref().for_each(drop);
+        let diagnostics = tokenizer.take_diagnostics();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].level, Level::Error);
+        assert_eq!(diagnostics[0].code, Some(E0004));
+        assert_eq!(diagnostics[0].message, "unterminated block comment");
+        let primary = diagnostics[0]
+            .labels
+            .iter()
+            .find(|label| label.primary)
+            .expect("primary label");
+        assert_eq!(primary.span.lo, BytePos(11));
+        assert_eq!(primary.span.hi, BytePos(13));
+
+        let mut tokenizer =
+            Tokenizer::new(FileId(0), "int valid; /* harmless marker: /* text */\n");
+        tokenizer.by_ref().for_each(drop);
+        let diagnostics = tokenizer.take_diagnostics();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].level, Level::Warning);
+        assert_eq!(diagnostics[0].code, Some(E0003));
+
+        let capture = CaptureEmitter::new();
+        let mut handler = Handler::with_emitter(Box::new(capture.clone()));
+        {
+            let mut tokenizer = Tokenizer::new(FileId(0), "int valid; /* never closed")
+                .with_handler(&mut handler);
+            tokenizer.by_ref().for_each(drop);
+            assert_eq!(tokenizer.take_diagnostics().len(), 1);
+        }
+        let emitted = capture.diagnostics();
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert_eq!(emitted[0].level, Level::Error);
+        assert_eq!(emitted[0].code, Some(E0004));
     }
 }
 
