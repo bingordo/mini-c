@@ -84,6 +84,53 @@ int main(void) {
 }
 
 #[test]
+fn escapes_many_sites_and_signed_char_bytes_match_gcc_runtime() {
+    let escaped = "\\n".repeat(1024);
+    let source = format!(concat!(
+        "char many[] = \"{}\";\n",
+        "int main(void) {{\n",
+        "  char c = '\\377';\n",
+        "  unsigned char u = '\\377';\n",
+        "  char s[] = \"\\377\\0\\x000000000000000041\\101\\0\\08\";\n",
+        "  unsigned char bytes[] = \"\\377\\0\\x000000000000000001\\101\";\n",
+        "  if (c != -1) return 1;\n",
+        "  if (u != 255) return 2;\n",
+        "  if (s[0] != -1) return 3;\n",
+        "  if (s[1] != 0 || s[2] != 65 || s[3] != 65 || s[4] != 0\n",
+        "      || s[5] != 0 || s[6] != '8' || s[7] != 0) return 4;\n",
+        "  if (bytes[0] != 255 || bytes[1] != 0 || bytes[2] != 1\n",
+        "      || bytes[3] != 65 || bytes[4] != 0) return 5;\n",
+        "  if (('\\x000041' != 65) || ('\\101' != 65) || ('\\0' != 0)) return 6;\n",
+        "  if (sizeof(many) != 1025 || many[0] != 10 || many[1023] != 10\n",
+        "      || many[1024] != 0) return 7;\n",
+        "  return 0;\n",
+        "}}\n",
+    ), escaped);
+    let object = compile_source(&source).expect("escape fixture compiles");
+    let dir = temp_dir("escapes-run");
+    let source_path = dir.join("fixture.c");
+    fs::write(&source_path, &source).unwrap();
+    fs::write(dir.join("native.o"), object).unwrap();
+    let link = Command::new("cc").current_dir(&dir)
+        .args(["native.o", "-o", "native"])
+        .output().unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(dir.join("native")).output().unwrap();
+    assert!(run.status.success(), "native escape fixture exited {:?}", run.status);
+
+    let gcc_exe = dir.join("gcc_oracle");
+    let gcc = Command::new("cc")
+        .args(["-std=c11", "-pedantic-errors"])
+        .arg(&source_path).arg("-o").arg(&gcc_exe)
+        .output().unwrap();
+    assert!(gcc.status.success(), "GCC oracle: {}",
+        String::from_utf8_lossy(&gcc.stderr));
+    let gcc_run = Command::new(&gcc_exe).output().unwrap();
+    assert!(gcc_run.status.success(), "GCC oracle exited {:?}", gcc_run.status);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn dense_nested_and_repeated_initializers_execute_with_final_values() {
     let mut dense = String::new();
     for i in 0..4096 {

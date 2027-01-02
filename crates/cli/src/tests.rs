@@ -3607,3 +3607,70 @@ fn internal_line_splices_match_gcc_in_cli_and_map_leading_continuation_locations
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn cli_decodes_many_escapes_and_matches_gcc_runtime() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    const COUNT: usize = 1024;
+    let escaped = "\\n".repeat(COUNT);
+    let zeros = "0".repeat(1024);
+    let source = format!(concat!(
+        "char many[] = \"{}\";\n",
+        "unsigned char bytes[] = \"\\377\\0\\x{}1\\101\";\n",
+        "char escaped[] = \"\\n\\x000000000000000041\\101\\0\\08\";\n",
+        "int values(void) {{ char c = '\\377'; unsigned char u = '\\377'; return c + u + '\\x000041' + '\\0'; }}\n",
+        "int main(void) {{ return many[{}] != 0 || many[{}] != 10 || bytes[0] != 255 || bytes[1] != 0 || bytes[2] != 1 || bytes[3] != 65 || bytes[4] != 0 || escaped[5] != '8'; }}\n",
+    ), escaped, zeros, COUNT, COUNT - 1);
+    let dir = std::env::temp_dir().join(format!(
+        "mini-c-cli-escapes-{}-{}", std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("escapes.c");
+    let p = path.to_str().unwrap();
+    std::fs::write(&path, &source).unwrap();
+    #[cfg(feature = "internal-cpp")]
+    let internal = preprocess::Config {
+        executable: "internal".into(),
+        args: ["-E", "-std=c11", "-nostdinc"].into_iter().map(OsString::from).collect(),
+    };
+    #[cfg(feature = "internal-cpp")]
+    let streamed = preprocess::Config {
+        executable: "internal-stream".into(),
+        args: internal.args.clone(),
+    };
+    let mut modes: Vec<(&str, Option<&preprocess::Config>)> = vec![("raw", None)];
+    #[cfg(feature = "internal-cpp")]
+    {
+        modes.push(("internal", Some(&internal)));
+        modes.push(("internal-stream", Some(&streamed)));
+    }
+    for (label, config) in modes {
+        let result = check(p, config);
+        assert!(result.is_ok(), "{label}: {result:?}");
+    }
+    if std::process::Command::new("cc").arg("--version").output().is_ok() {
+        let external = preprocess::Config {
+            executable: "cc".into(),
+            args: ["-E", "-std=c11", "-nostdinc"].into_iter().map(OsString::from).collect(),
+        };
+        let result = check(p, Some(&external));
+        assert!(result.is_ok(), "host cc: {result:?}");
+        let exe = dir.join("gcc_oracle");
+        let gcc = std::process::Command::new("cc")
+            .args(["-std=c11", "-pedantic-errors"])
+            .arg(&path).arg("-o").arg(&exe).output().unwrap();
+        assert!(gcc.status.success(), "GCC oracle: {}",
+            String::from_utf8_lossy(&gcc.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "GCC oracle exited {:?}", run.status);
+    }
+
+    std::fs::write(&path, "int f(void) { return \"\\x\"; }\n").unwrap();
+    let error = check(p, None).unwrap_err();
+    assert!(error.contains(":1:") && error.contains("hex escape needs a digit"), "{error}");
+    std::fs::write(&path, "int f(void) { return '\\400'; }\n").unwrap();
+    let error = check(p, None).unwrap_err();
+    assert!(error.contains(":1:")
+        && error.contains("octal character escape exceeds supported byte value"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

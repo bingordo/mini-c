@@ -1647,6 +1647,52 @@ fn character_array_string_bounds_and_initializers() {
 }
 
 #[test]
+fn escape_prefix_rules_and_literal_byte_signedness_typecheck() {
+    let items = check(concat!(
+        r#"char escaped[] = "\n\x000000000000000041\101\0\08";"#,
+        r#"unsigned char bytes[] = "\377\0\x000000000000000001\101";"#,
+        r#"int values(void) { return '\377' + '\x000041' + '\0'; }"#,
+    )).unwrap();
+    let CheckedItem::Declaration(escaped) = &items[0] else { panic!("escaped") };
+    assert_eq!(escaped.ty, CType::Array(Box::new(CType::Integer {
+        rank: IntRank::Char, unsigned: false,
+    }), Some(7)));
+    assert!(matches!(&escaped.initializer,
+        Some(CheckedExpr { kind: CheckedExprKind::StringLiteral(bytes), .. })
+        if bytes.as_slice() == [10, 65, 65, 0, 0, b'8', 0]));
+    let CheckedItem::Declaration(bytes) = &items[1] else { panic!("bytes") };
+    assert_eq!(bytes.ty, CType::Array(Box::new(CType::Integer {
+        rank: IntRank::Char, unsigned: true,
+    }), Some(5)));
+    assert!(matches!(&bytes.initializer,
+        Some(CheckedExpr { kind: CheckedExprKind::StringLiteral(bytes), .. })
+        if bytes.as_slice() == [255, 0, 1, 65, 0]));
+    assert!(matches!(items[2], CheckedItem::Function(_)));
+
+    let mut unsigned_checker = Checker::new(
+        Target { char_is_signed: false, ..Target::default() }).unwrap();
+    let mut unsigned_parser = Parser::new(r#"char plain[] = "\377";"#);
+    let mut unsigned_items = Vec::new();
+    check_stream(&mut unsigned_parser, &mut unsigned_checker, |item| {
+        unsigned_items.push(item);
+        Ok(())
+    }).unwrap();
+    let CheckedItem::Declaration(plain) = &unsigned_items[0] else { panic!("plain") };
+    assert_eq!(plain.ty, CType::Array(Box::new(CType::Integer {
+        rank: IntRank::Char, unsigned: true,
+    }), Some(2)));
+
+    reject(r#"char bad[] = "\400";"#, "octal character escape exceeds supported byte value");
+    reject(r#"char bad[] = "\x100";"#, "hex character escape exceeds supported byte value");
+    reject(r#"int bad(void) { return '\08'; }"#,
+        "octal character escape requires one to three octal digits");
+    reject(r#"int bad(void) { return '\x4g'; }"#, "invalid hex character escape");
+    reject(r#"int bad(void) { return '\xg'; }"#, "invalid hex character escape");
+    reject(r#"char bad[] = "\q";"#, "unsupported character escape");
+    reject(r#"char bad[] = "\xg";"#, "hex escape needs a digit");
+}
+
+#[test]
 fn global_array_redeclarations_preserve_completed_bounds() {
     let items = check(r#"extern char a[]; char a[]="abc"; extern char a[];"#).unwrap();
     for item in &items[1..] {
