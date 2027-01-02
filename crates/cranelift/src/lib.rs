@@ -392,6 +392,34 @@ struct KnownData {
     tentative: bool,
 }
 
+/// Materialize C99's private `__func__` array only on an actual address or
+/// static-relocation use. The checker-visible identifier and its type already
+/// exist; unreferenced functions emit no backing data at all.
+fn materialize_function_name_data(
+    module: &mut ObjectModule,
+    data: &mut BTreeMap<String, KnownData>,
+    function_name: &str,
+) -> Result<()> {
+    let name = implicit_function_name_symbol(function_name);
+    if data.contains_key(&name) { return Ok(()); }
+    let mut bytes = function_name.as_bytes().to_vec();
+    bytes.push(0);
+    let bound = u64::try_from(bytes.len())
+        .map_err(|_| "C99 __func__ string is too large")?;
+    let ty = CType::Array(Box::new(
+        CType::Integer { rank: IntRank::Char,
+            unsigned: !Target::default().char_is_signed }.with_const()),
+        Some(bound));
+    let id = module.declare_data(&name, ClLinkage::Local, false, false)
+        .map_err(|e| format!("declaring global '{name}': {e}"))?;
+    data.insert(name, KnownData {
+        id, ty, linkage: Linkage::Internal, writable: false, thread_local: false,
+        initialized: Some(bytes.into_boxed_slice()), address_of: None,
+        string_address: None, aggregate_relocations: Vec::new(), tentative: false,
+    });
+    Ok(())
+}
+
 /// Validate a narrow string initializer for a character array and return the
 /// literal prefix to copy along with the declared array size. The checked IR
 /// keeps narrow strings as byte arrays rather than decaying them to pointers.
@@ -899,6 +927,21 @@ impl Compiler {
             Some(bytes[..usize::try_from(size).map_err(|_| "oversized global object")?].to_vec())
             }
         } else { None };
+        // A block-static pointer/aggregate relocation may be the only use of
+        // __func__ (the function body can merely return that static object).
+        // Materialize exactly the referenced function's backing array here.
+        for symbol in address_of.iter().map(|(symbol, _)| symbol)
+            .chain(aggregate_relocations.iter().filter_map(|(_, target)| match target {
+                RelocationTarget::Object(symbol, _) => Some(symbol),
+                RelocationTarget::Literal(..) => None,
+            }))
+        {
+            if let Some(function_name) = symbol.strip_prefix(".Lmini_c_funcname_") {
+                materialize_function_name_data(
+                    &mut self.module, &mut self.data, function_name,
+                )?;
+            }
+        }
         let initialized = initialized.map(Vec::into_boxed_slice);
         let writable = !decl.ty.is_const_object();
         let thread_local = decl.storage.is_thread_local();
@@ -1223,33 +1266,9 @@ impl Compiler {
         &mut self, function: CheckedFunction,
     ) -> Result<(FuncId, cranelift_codegen::Context)> {
         // C99 __func__ is a separately addressable, function-scope
-        // static const char array, not an interned string literal. Reserve
-        // exactly one private data object per function before lowering
-        // its body, so all __func__ references have stable identity.
-        let mut function_bytes = function.name.as_bytes().to_vec();
-        function_bytes.push(0);
-        let bytes_len = u64::try_from(function_bytes.len())
-            .map_err(|_| "C99 __func__ string is too large")?;
-        let name_type = CType::Array(Box::new(
-            CType::Integer { rank: IntRank::Char,
-                unsigned: !Target::default().char_is_signed }.with_const()),
-            Some(bytes_len));
-        self.declare_object(CheckedDecl {
-                        symbol_attributes: Default::default(),
-            runtime_bounds: Box::default(),
-            storage: StorageClass::Static,
-            is_inline: false,
-            name: implicit_function_name_symbol(&function.name),
-            ty: name_type.clone(),
-            linkage: Linkage::Internal,
-            asm_label: None,
-            initializer: Some(CheckedExpr {
-                ty: name_type, category: Category::LValue,
-                kind: CheckedExprKind::StringLiteral(function_bytes),
-                source_span:None, // synthetic compiler-owned __func__ name
-            }),
-            span: Default::default(),
-        })?;
+        // static const char array, not an interned string literal. Its data
+        // object is materialized lazily by address use or a static relocation,
+        // so unreferenced functions emit no backing symbol or bytes.
         self.register_block_statics(&function.body)?;
         let (label_names, referenced_labels) = Self::native_goto_plan(&function.body)?;
         // A declaration immediately preceding a definition need not be
@@ -2234,6 +2253,10 @@ impl Lower<'_> {
             }
         } else { None };
         let (data_id, thread_local) = if let Some(data) = self.data.get(name) {
+            (data.id, data.thread_local)
+        } else if let Some(function_name) = name.strip_prefix(".Lmini_c_funcname_") {
+            materialize_function_name_data(self.module, self.data, function_name)?;
+            let data = self.data.get(name).expect("materialized C99 __func__ object");
             (data.id, data.thread_local)
         } else if let Some(external) = external {
             self.external_data_id(name, &external)?
