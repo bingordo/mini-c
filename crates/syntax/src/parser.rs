@@ -4230,6 +4230,36 @@ mod tests {
     }
 
     #[test]
+    fn false_positive_policy_words_and_pragmas_preserve_parser_spans_in_strict_mode() {
+        let source = concat!(
+            "int package_diagnostics;\n",
+            "/* #pragma pack(1) */\n",
+            "struct S { char c;\n",
+            "#pragma pack(push, 1)\n",
+            " int x;\n",
+            "#pragma pack(pop)\n",
+            "};\n",
+            "int diagnostic_pack_value;\n",
+        );
+        let mut parser = Parser::new(source).with_gnu_extensions(GnuExtensions::Disabled);
+        let Some(ExternalItem::Declaration(first)) = parser.next_item().unwrap() else {
+            panic!("first declaration expected");
+        };
+        assert_eq!(first.name, "package_diagnostics");
+        let Some(ExternalItem::Tag(Type::Struct { members, close, .. }, _)) =
+            parser.next_item().unwrap() else { panic!("struct definition expected") };
+        assert_eq!(members.iter().map(|member| member.name.as_str()).collect::<Vec<_>>(),
+            ["c", "x"]);
+        let struct_close = source.find("};").unwrap();
+        assert_eq!(close, Span { lo: struct_close, hi: struct_close + 1 });
+        let Some(ExternalItem::Declaration(last)) = parser.next_item().unwrap() else {
+            panic!("last declaration expected");
+        };
+        assert_eq!(last.name, "diagnostic_pack_value");
+        assert!(parser.next_item().unwrap().is_none());
+    }
+
+    #[test]
     fn tag_only_declarations_carry_source_declaration_spans() {
         let source = concat!(
             "int line_one;\n",

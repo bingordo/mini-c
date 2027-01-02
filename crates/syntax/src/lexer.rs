@@ -160,6 +160,62 @@ pub fn scan_with_scopes<'a>(
     Ok(tokens)
 }
 
+#[cfg(test)]
+thread_local! {
+    static DIRECTIVE_WALK_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIRECTIVE_WALK_TOKENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIRECTIVE_WALK_CALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_directive_walk_stats() {
+    DIRECTIVE_WALK_PASSES.with(|count| count.set(0));
+    DIRECTIVE_WALK_TOKENS.with(|count| count.set(0));
+    DIRECTIVE_WALK_CALLBACKS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn directive_walk_stats() -> (usize, usize, usize) {
+    (
+        DIRECTIVE_WALK_PASSES.with(std::cell::Cell::get),
+        DIRECTIVE_WALK_TOKENS.with(std::cell::Cell::get),
+        DIRECTIVE_WALK_CALLBACKS.with(std::cell::Cell::get),
+    )
+}
+
+/// Run one tokenizer pass over preprocessed/raw source, reporting directive
+/// end offsets and their exact line text. Callers share this pass when both
+/// warning and pack policies are needed.
+pub(crate) fn visit_preprocessed_directives(
+    source: &str,
+    mut visit: impl FnMut(usize, &str),
+) {
+    #[cfg(test)]
+    DIRECTIVE_WALK_PASSES.with(|count| count.set(count.get() + 1));
+    #[cfg(test)]
+    let mut walked_tokens = 0usize;
+    #[cfg(test)]
+    let mut callbacks = 0usize;
+    let mut scanner = Scanner::new(source);
+    while let Ok(Some(_)) = scanner.next_token_with_directives(None, |offset, line| {
+        #[cfg(test)]
+        {
+            callbacks += 1;
+        }
+        visit(offset, line);
+    }) {
+        #[cfg(test)]
+        {
+            walked_tokens += 1;
+        }
+    }
+    #[cfg(test)]
+    {
+        DIRECTIVE_WALK_TOKENS.with(|count| count.set(count.get() + walked_tokens));
+        DIRECTIVE_WALK_CALLBACKS.with(|count| count.set(count.get() + callbacks));
+    }
+}
+
 /// Incremental scanner: the parser can change the scope between calls to next_token.
 /// This avoids classifying future typedef names before declarations take effect.
 #[derive(Clone)]

@@ -232,3 +232,85 @@ fn conversion_pragma_only_propagates_positive_settings_to_leaf_warnings() {
     assert_eq!(policy.resolve(&base, &warning(offset, "sign-conversion")),
         Some(DiagnosticSeverity::Warning));
 }
+
+#[test]
+fn shared_policy_discovery_skips_absent_hash_and_scans_once_preserving_shape() {
+    use crate::lexer::{directive_walk_stats, reset_directive_walk_stats};
+    use crate::pack::SourcePackPolicy;
+
+    let false_positive = format!(
+        "{}int ordinary_declarations_do_not_matter;\n",
+        "int package_diagnostics;\n".repeat(64));
+    assert!(!false_positive.contains('#'));
+    reset_directive_walk_stats();
+    let policies = SourcePolicies::from_preprocessed(&false_positive);
+    assert_eq!(directive_walk_stats(), (0, 0, 0),
+        "absent '#' must skip both policy scans");
+    assert!(policies.warning.changes.is_empty());
+    assert_eq!(policies.pack.active_at(0), None);
+
+    reset_directive_walk_stats();
+    assert!(SourceWarningPolicy::from_preprocessed(&false_positive).changes.is_empty());
+    assert_eq!(SourcePackPolicy::from_preprocessed(&false_positive).active_at(0), None);
+    assert_eq!(directive_walk_stats(), (0, 0, 0),
+        "individual constructors also skip sources without '#'");
+
+    let with_hash = "#line 7 \"logical.h\"\nint package_diagnostics;\nint pack_diagnostic_value;\n";
+    reset_directive_walk_stats();
+    let policies = SourcePolicies::from_preprocessed(with_hash);
+    assert_eq!(directive_walk_stats(), (1, 6, 1),
+        "one discovery walk over 6 tokens and 1 directive callback");
+    assert!(policies.warning.changes.is_empty());
+    assert_eq!(policies.pack.active_at(with_hash.find("int package").unwrap()), None);
+
+    let real = concat!(
+        "int package_diagnostics;\n",
+        "/* #pragma pack(1) */\n",
+        "const char *fake = \"#pragma GCC diagnostic error \\\"-Wconversion\\\"\";\n",
+        "#pragma pack(push, 1)\n",
+        "struct A { char c; long x; };\n",
+        "#pragma GCC diagnostic error \"-Wconversion\"\n",
+        "int after_warning;\n",
+        "#pragma pack(pop)\n",
+        "#pragma GCC diagnostic ignored \"-Wconversion\"\n",
+        "int after_pop;\n",
+    );
+    let struct_offset = real.find("struct A").unwrap();
+    let before_offset = real.find("int package_diagnostics").unwrap();
+    let warning_offset = real.find("int after_warning").unwrap();
+    let pop_offset = real.find("int after_pop").unwrap();
+    reset_directive_walk_stats();
+    let (warning_policy, pack_policy) = SourcePolicies::from_preprocessed(real).into_parts();
+    let stats = directive_walk_stats();
+    assert_eq!((stats.0, stats.2), (1, 4),
+        "four real pragmas in one discovery pass; comments/literals ignored");
+    assert_eq!(pack_policy.active_at(struct_offset), Some(1));
+    assert_eq!(pack_policy.active_at(pop_offset), None);
+    let base = WarningPolicy::default();
+    assert_eq!(warning_policy.resolve(&base, &warning(before_offset, "conversion")), None);
+    assert_eq!(warning_policy.resolve(&base, &warning(warning_offset, "conversion")),
+        Some(DiagnosticSeverity::Error));
+    assert_eq!(warning_policy.resolve(&base, &warning(pop_offset, "conversion")), None);
+
+    reset_directive_walk_stats();
+    let warning_separate = SourceWarningPolicy::from_preprocessed(real);
+    let pack_separate = SourcePackPolicy::from_preprocessed(real);
+    assert_eq!(directive_walk_stats().0, 2,
+        "separate legacy constructors retain independent single-policy scans");
+    assert_eq!(pack_separate.active_at(struct_offset), Some(1));
+    assert_eq!(warning_separate.resolve(&base, &warning(warning_offset, "conversion")),
+        Some(DiagnosticSeverity::Error));
+}
+
+#[test]
+fn combined_policy_discovery_preserves_lexical_error_prefix_and_offsets() {
+    use crate::lexer::{directive_walk_stats, reset_directive_walk_stats};
+    let source = "#pragma pack(1)\n\"unterminated\n";
+    reset_directive_walk_stats();
+    let (warning_policy, pack_policy) = SourcePolicies::from_preprocessed(source).into_parts();
+    assert_eq!(directive_walk_stats(), (1, 0, 1),
+        "directive before the lexical error is visited once; scanner stops at the error");
+    let directive_end = source.find('\n').unwrap();
+    assert_eq!(pack_policy.active_at(directive_end), Some(1));
+    assert!(warning_policy.changes.is_empty());
+}

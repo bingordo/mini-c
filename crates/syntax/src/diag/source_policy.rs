@@ -4,6 +4,7 @@
 //! stored only at changes, not on tokens or IR instructions.
 
 use super::{DiagnosticSeverity, ReportedDiagnostic, WarningPolicy};
+use crate::pack::SourcePackPolicy;
 
 /// A pragma setting for an implemented warning group. Unlike command-line
 /// -Wno-error, Warning explicitly enables the warning and fixes its severity.
@@ -112,16 +113,18 @@ impl SourceWarningPolicy {
     /// Read active directive lines preserved by an external preprocessor.
     /// The input must already be preprocessed; this does not evaluate macros
     /// or conditionals. No additional token scan on inputs without the word
-    /// diagnostic. The ordinary parser remains responsible for lexical errors.
+    /// diagnostic or without any '#' byte. The ordinary parser remains
+    /// responsible for lexical errors.
     pub fn from_preprocessed(source: &str) -> Self {
         let mut policy = Self::default();
-        if !source.contains("diagnostic") { return policy; }
-        let mut scanner = crate::lexer::Scanner::new(source);
-        while let Ok(Some(_)) = scanner.next_token_with_directives(None, |offset, line| {
+        if !source.contains('#') || !source.contains("diagnostic") { return policy; }
+        crate::lexer::visit_preprocessed_directives(source, |offset, line| {
             // The scanner visits directive ends monotonically. Only known
             // options are applied, so these operations cannot fail here.
-            let _ = policy.apply_directive(offset, line);
-        }) {}
+            if line.contains("diagnostic") {
+                let _ = policy.apply_directive(offset, line);
+            }
+        });
         policy
     }
 
@@ -184,6 +187,48 @@ impl SourceWarningPolicy {
             }
         }
         policy
+    }
+}
+
+/// Shared directive-discovery result for raw/preprocessed source that needs
+/// both warning overrides and pack alignment state. One tokenizer pass visits
+/// ordered directive ends and feeds both policies; skip both when no '#' or
+/// neither pragma keyword can introduce a matching directive.
+#[derive(Debug, Clone, Default)]
+pub struct SourcePolicies {
+    warning: SourceWarningPolicy,
+    pack: SourcePackPolicy,
+}
+
+impl SourcePolicies {
+    pub fn from_preprocessed(source: &str) -> Self {
+        let mut policies = Self::default();
+        let need_warning = source.contains("diagnostic");
+        let need_pack = source.contains("pack");
+        if !source.contains('#') || (!need_warning && !need_pack) {
+            return policies;
+        }
+        crate::lexer::visit_preprocessed_directives(source, |offset, line| {
+            if need_warning && line.contains("diagnostic") {
+                let _ = policies.warning.apply_directive(offset, line);
+            }
+            if need_pack && line.contains("pack") {
+                let _ = policies.pack.apply_directive(offset, line);
+            }
+        });
+        policies
+    }
+
+    pub fn warning(&self) -> &SourceWarningPolicy {
+        &self.warning
+    }
+
+    pub fn pack(&self) -> &SourcePackPolicy {
+        &self.pack
+    }
+
+    pub fn into_parts(self) -> (SourceWarningPolicy, SourcePackPolicy) {
+        (self.warning, self.pack)
     }
 }
 
