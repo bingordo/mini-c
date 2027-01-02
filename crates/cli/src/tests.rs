@@ -525,15 +525,23 @@
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         std::fs::write(&path,
             "int global; int f(int arg) { int global = arg; return global; }\n").unwrap();
-        let mut policy = WarningPolicy::default();
-        assert!(check_with_policy(path.to_str().unwrap(), None, &policy).is_ok());
-        policy.apply_flag("-Wshadow").unwrap();
-        assert!(check_with_policy(path.to_str().unwrap(), None, &policy).is_ok());
-        policy.apply_flag("-Werror").unwrap();
-        assert!(check_with_policy(path.to_str().unwrap(), None, &policy)
+        let check = |flags: &[&str]| {
+            let mut policy = WarningPolicy::default();
+            for flag in flags { policy.apply_flag(flag).unwrap(); }
+            check_with_policy(path.to_str().unwrap(), None, &policy)
+        };
+        assert!(check(&[]).is_ok());
+        assert!(check(&["-Wall", "-Werror"]).is_ok(), "-Wshadow stays opt-in");
+        assert!(check(&["-Wshadow"]).is_ok());
+        assert!(check(&["-Wshadow", "-Werror"])
             .unwrap_err().contains("warnings treated as errors"));
-        policy.apply_flag("-Wno-shadow").unwrap();
-        assert!(check_with_policy(path.to_str().unwrap(), None, &policy).is_ok());
+        assert!(check(&["-Wshadow", "-Werror", "-Wno-shadow"]).is_ok());
+        assert!(check(&["-Wno-shadow", "-Werror", "-Wshadow"])
+            .unwrap_err().contains("warnings treated as errors"));
+        assert!(check(&["-Werror=shadow"])
+            .unwrap_err().contains("warnings treated as errors"));
+        assert!(check(&["-Werror=shadow", "-Wno-shadow"]).is_ok());
+        assert!(check(&["-Werror=shadow", "-Wno-error=shadow"]).is_ok());
         std::fs::remove_file(path).unwrap();
     }
 

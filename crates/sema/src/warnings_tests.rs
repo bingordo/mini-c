@@ -5,7 +5,7 @@ use mini_c_syntax::stream::ItemSource;
 use mini_c_syntax::diag::WarningPolicy;
 use crate::Target;
 
-fn warnings(source: &str, flags: &[&str]) -> Vec<ReportedDiagnostic> {
+fn warning_run(source: &str, flags: &[&str]) -> (Checker, Vec<ReportedDiagnostic>) {
     let mut parser = Parser::new_with_spans(source);
     let mut checker = Checker::new(Target::default()).unwrap();
     let mut options = WarningPolicy::default();
@@ -14,7 +14,12 @@ fn warnings(source: &str, flags: &[&str]) -> Vec<ReportedDiagnostic> {
     while let Some(item) = parser.next_item().unwrap() {
         checker.check_item(item).unwrap();
     }
-    checker.take_warnings()
+    let warnings = checker.take_warnings();
+    (checker, warnings)
+}
+
+fn warnings(source: &str, flags: &[&str]) -> Vec<ReportedDiagnostic> {
+    warning_run(source, flags).1
 }
 
 fn warning_names(source: &str, flags: &[&str]) -> Vec<(String, &'static str)> {
@@ -76,6 +81,74 @@ fn unused_attribute_suppresses_local_and_parameter_warnings() {
         ("unused parameter 'p'".into(), "unused-parameter"),
         ("unused variable 'y'".into(), "unused-variable"),
     ]);
+}
+
+fn nested_shadow_source(depth: usize, extra: usize) -> String {
+    let mut source = String::from("int f(void) {\n");
+    for index in 0..depth {
+        if index != 0 {
+            source.push_str("{\n");
+        }
+        source.push_str(&format!("int outer_{index};\n"));
+    }
+    for index in 0..extra {
+        source.push_str(&format!("int extra_{index};\n"));
+    }
+    for _ in 1..depth {
+        source.push_str("}\n");
+    }
+    source.push_str("return 0;\n}\n");
+    source
+}
+
+#[test]
+fn shadow_scope_walk_is_gated_by_warning_enablement() {
+    let depth = 24;
+    let extra = 64;
+    let source = nested_shadow_source(depth, extra);
+    let expected_probes = depth * (depth - 1) / 2 + extra * (depth - 1);
+    for flags in [&[][..], &["-Wall"][..], &["-Wshadow", "-Wno-shadow"][..]] {
+        let (checker, diagnostics) = warning_run(&source, flags);
+        assert!(diagnostics.iter().all(|warning| warning.warning_group != Some("shadow")),
+            "{flags:?}: {diagnostics:?}");
+        assert_eq!(checker.shadow_scope_probes.get(), 0, "{flags:?}");
+    }
+    for flags in [
+        &["-Wshadow"][..],
+        &["-Wno-shadow", "-Wshadow"][..],
+        &["-Werror=shadow"][..],
+    ] {
+        let (checker, diagnostics) = warning_run(&source, flags);
+        assert!(diagnostics.is_empty(), "{flags:?}: {diagnostics:?}");
+        assert_eq!(checker.shadow_scope_probes.get(), expected_probes, "{flags:?}");
+    }
+}
+
+#[test]
+fn shadow_warning_preserves_global_nested_and_sibling_semantics() {
+    let source = "int global; int f(int parameter) {\n\
+        int global = parameter;\n\
+        { int parameter = global; { int parameter = 1; global = global + parameter; }\n\
+          global = global + parameter; }\n\
+        { int sibling = 0; global = global + sibling; }\n\
+        { int sibling = 1; global = global + sibling; }\n\
+        return global;\n\
+    }";
+    assert!(warnings(source, &[]).is_empty());
+    assert_eq!(warning_names(source, &["-Wshadow"]), vec![
+        ("declaration of 'global' shadows a previous declaration".into(), "shadow"),
+        ("declaration of 'parameter' shadows a previous declaration".into(), "shadow"),
+        ("declaration of 'parameter' shadows a previous declaration".into(), "shadow"),
+    ]);
+
+    let mut parser = Parser::new("int f(void) { int duplicate; int duplicate; return duplicate; }");
+    let mut checker = Checker::new(Target::default()).unwrap();
+    let mut policy = WarningPolicy::default();
+    policy.apply_flag("-Wno-shadow").unwrap();
+    checker.set_warning_policy(policy);
+    let item = parser.next_item().unwrap().unwrap();
+    let error = checker.check_item(item).unwrap_err();
+    assert!(error.message.contains("duplicate declaration"), "{error:?}");
 }
 
 #[test]
