@@ -73,11 +73,13 @@
     fn semantic_error_with_warning_recheck(
         filename: &str, source: &str, preprocessed: bool, origins: &TokenOrigins,
     ) -> String {
-        let mut policy = WarningPolicy::default();
-        policy.apply_flag("-Wshadow").unwrap();
-        let error = format_semantic_warnings_mode(
-            filename, source, preprocessed, origins, &policy, GnuExtensions::Enabled,
-        ).expect_err("semantic error expected in warning recheck");
+    let mut policy = WarningPolicy::default();
+    policy.apply_flag("-Wshadow").unwrap();
+    let source_warnings = SourceWarningPolicy::from_preprocessed(source);
+    let error = format_semantic_warnings_mode(
+        filename, source, preprocessed, origins, &policy, &source_warnings,
+        GnuExtensions::Enabled,
+    ).expect_err("semantic error expected in warning recheck");
         format_compiler_error(
             filename, source, preprocessed, origins, CompileError::Diagnostic(error),
         )
@@ -348,12 +350,13 @@ fn native_warning_promotion_blocks_object_write() {
     let source = "int f(void) { int dead = 1; return 0; }";
     let mut policy = WarningPolicy::default();
     assert!(collect_semantic_warnings(source, &policy).unwrap().is_empty());
+    let source_warnings = SourceWarningPolicy::from_preprocessed(source);
     policy.apply_flag("-Wall").unwrap();
-    assert!(!emit_semantic_warnings("source.c", source, false, &TokenOrigins::default(), &policy, GnuExtensions::Enabled).unwrap());
+    assert!(!emit_semantic_warnings("source.c", source, false, &TokenOrigins::default(), &policy, &source_warnings, GnuExtensions::Enabled).unwrap());
     policy.apply_flag("-Werror").unwrap();
-    assert!(emit_semantic_warnings("source.c", source, false, &TokenOrigins::default(), &policy, GnuExtensions::Enabled).unwrap());
+    assert!(emit_semantic_warnings("source.c", source, false, &TokenOrigins::default(), &policy, &source_warnings, GnuExtensions::Enabled).unwrap());
     policy.apply_flag("-Wno-unused-variable").unwrap();
-    assert!(!emit_semantic_warnings("source.c", source, false, &TokenOrigins::default(), &policy, GnuExtensions::Enabled).unwrap());
+    assert!(!emit_semantic_warnings("source.c", source, false, &TokenOrigins::default(), &policy, &source_warnings, GnuExtensions::Enabled).unwrap());
 }
 
 #[test]
@@ -465,6 +468,164 @@ fn semantic_warning_groups_gate_elf_object_output() {
         assert!(std::fs::read(&output).unwrap().starts_with(b"\x7fELF"), "{name}");
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn native_source_pragmas_match_gcc_across_object_driver_modes() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let cases: &[(&str, &str, &[&str], bool)] = &[
+        ("suppressed", r#"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+int f(void) { int unused; return 0; }
+#pragma GCC diagnostic pop
+"#, &["-Wall", "-Werror"], true),
+        ("promoted", r#"
+#pragma GCC diagnostic error "-Wunused-variable"
+int f(void) { int unused; return 0; }
+"#, &[], false),
+        ("warning-only", r#"
+#pragma GCC diagnostic warning "-Wunused-variable"
+int f(void) { int unused; return 0; }
+"#, &[], true),
+        ("nested-error", r#"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+int a(void) { int a_unused; return 0; }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wunused-variable"
+int b(void) { int b_unused; return 0; }
+#pragma GCC diagnostic pop
+int c(void) { int c_unused; return 0; }
+#pragma GCC diagnostic pop
+"#, &[], false),
+        ("nested-pop-ok", r#"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+int a(void) { int a_unused; return 0; }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+int b(void) { int b_unused; return 0; }
+#pragma GCC diagnostic pop
+int c(void) { int c_unused; return 0; }
+#pragma GCC diagnostic pop
+"#, &["-Wall", "-Werror"], true),
+        ("nested-pop-fail", r#"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+int a(void) { int a_unused; return 0; }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+int b(void) { int b_unused; return 0; }
+#pragma GCC diagnostic pop
+int c(void) { int c_unused; return 0; }
+#pragma GCC diagnostic pop
+int d(void) { int d_unused; return 0; }
+"#, &["-Wall", "-Werror"], false),
+        ("shadow-ignored", r#"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wshadow"
+int value;
+int f(void) { int value = 2; return value; }
+#pragma GCC diagnostic pop
+"#, &["-Wshadow", "-Werror"], true),
+        ("shadow-error", r#"
+#pragma GCC diagnostic error "-Wshadow"
+int value;
+int f(void) { int value = 2; return value; }
+"#, &[], false),
+        ("divzero-error", r#"
+#pragma GCC diagnostic error "-Wdiv-by-zero"
+int f(void) { return 1 / 0; }
+"#, &[], false),
+        ("shift-error", r#"
+#pragma GCC diagnostic error "-Wshift-count-overflow"
+unsigned f(unsigned x) { return x << 32; }
+"#, &[], false),
+    ];
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "mini-c-source-pragma-object-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cc_available = std::process::Command::new("cc")
+        .arg("--version").output().is_ok();
+    let mut modes: Vec<Vec<String>> = vec![vec!["--cpp=none".to_owned()]];
+    #[cfg(feature = "internal-cpp")]
+    modes.push(vec!["--cpp=internal".to_owned(), "-nostdinc".to_owned()]);
+    if cc_available {
+        modes.push(vec!["--cpp=cc".to_owned()]);
+    }
+    for (name, source, flags, accepted) in cases {
+        let source_path = dir.join(format!("{name}.c"));
+        std::fs::write(&source_path, source).unwrap();
+        let mut policy = WarningPolicy::default();
+        for flag in *flags { policy.apply_flag(flag).unwrap(); }
+        let source_policy = SourceWarningPolicy::from_preprocessed(source);
+        let (messages, failed) = format_semantic_warnings_mode(
+            name, source, false, &TokenOrigins::default(), &policy, &source_policy,
+            GnuExtensions::Enabled,
+        ).unwrap();
+        assert_eq!(failed, !*accepted, "{name}: {messages:?}");
+        match *name {
+            "suppressed" | "nested-pop-ok" | "shadow-ignored" =>
+                assert!(messages.is_empty(), "{name}: {messages:?}"),
+            "warning-only" => {
+                assert_eq!(messages.len(), 1, "{name}: {messages:?}");
+                assert!(messages[0].contains(": warning:"), "{name}: {messages:?}");
+            }
+            "nested-error" => {
+                assert_eq!(messages.len(), 1, "{name}: {messages:?}");
+                assert!(messages[0].contains("b_unused"), "{name}: {messages:?}");
+            }
+            "nested-pop-fail" => {
+                assert_eq!(messages.len(), 1, "{name}: {messages:?}");
+                assert!(messages[0].contains("d_unused"), "{name}: {messages:?}");
+            }
+            "shadow-error" => assert!(messages[0].contains("shadows"), "{name}: {messages:?}"),
+            "divzero-error" => assert!(messages[0].contains("division by zero"),
+                "{name}: {messages:?}"),
+            "shift-error" => assert!(messages[0].contains("shift count"),
+                "{name}: {messages:?}"),
+            "promoted" => assert!(messages[0].contains("unused"),
+                "{name}: {messages:?}"),
+            _ => {}
+        }
+        for mode in &modes {
+            let output = dir.join(format!(
+                "{name}-{}.o", mode[0].trim_start_matches("--cpp=")));
+            let mut args = vec![
+                "--emit-obj".to_owned(), output.to_string_lossy().into_owned(),
+            ];
+            args.extend(mode.iter().cloned());
+            args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+            args.push(source_path.to_string_lossy().into_owned());
+            let opts = parse_options(args).unwrap();
+            let status = compile_to_object(&opts);
+            assert_eq!(status,
+                if *accepted { ExitCode::SUCCESS } else { ExitCode::FAILURE },
+                "{name} {mode:?}");
+            if *accepted {
+                assert!(std::fs::read(&output).unwrap().starts_with(b"\x7fELF"),
+                    "{name} {mode:?}");
+                std::fs::remove_file(&output).unwrap();
+            } else {
+                assert!(!output.exists(), "{name} {mode:?}: failed warning wrote an object");
+            }
+        }
+        if cc_available {
+            let output = dir.join(format!("{name}.s"));
+            let gcc = std::process::Command::new("cc")
+                .args(["-std=c11", "-S"])
+                .args(*flags)
+                .arg(&source_path).arg("-o").arg(&output)
+                .output().unwrap();
+            assert_eq!(gcc.status.success(), *accepted, "{name} GCC oracle: {}",
+                String::from_utf8_lossy(&gcc.stderr));
+            let _ = std::fs::remove_file(output);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

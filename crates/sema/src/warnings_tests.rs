@@ -2,7 +2,9 @@
 use super::*;
 use mini_c_syntax::parser::Parser;
 use mini_c_syntax::stream::ItemSource;
-use mini_c_syntax::diag::WarningPolicy;
+use mini_c_syntax::diag::{
+    DiagnosticSeverity, SourceWarningPolicy, SourceWarningSetting, WarningPolicy,
+};
 use crate::Target;
 
 fn warning_run(source: &str, flags: &[&str]) -> (Checker, Vec<ReportedDiagnostic>) {
@@ -171,6 +173,54 @@ fn sibling_scope_references_do_not_leak_to_other_binding() {
 fn address_taken_counts_as_referenced() {
     let source = "int f(void) { int x = 1; int *ptr = &x; return *ptr; }";
     assert!(warning_names(source, &["-Wall"]).is_empty());
+}
+
+#[test]
+fn source_producer_policy_enables_warning_producers_and_resolves_original_spans() {
+    let source = "int f(void) { int first = 1; int second = 2; return 0; }";
+    let first = source.find("first").unwrap();
+    let second = source.find("second").unwrap();
+    let mut source_policy = SourceWarningPolicy::default();
+    source_policy.push(0).unwrap();
+    source_policy.set(first, "unused-variable", SourceWarningSetting::Error).unwrap();
+    source_policy.pop(second).unwrap();
+    let base = WarningPolicy::default();
+    let producers = source_policy.producer_policy(&base);
+    assert!(producers.enabled("unused-variable"));
+    assert!(!producers.enabled("shadow"));
+    let mut parser = Parser::new_with_spans(source);
+    let mut checker = Checker::new(Target::default()).unwrap();
+    checker.set_warning_policy(producers);
+    while let Some(item) = parser.next_item().unwrap() {
+        checker.check_item(item).unwrap();
+    }
+    let reports = checker.take_warnings();
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports.iter()
+        .map(|report| source_policy.resolve(&base, report))
+        .collect::<Vec<_>>(),
+        vec![Some(DiagnosticSeverity::Error), None]);
+
+    for (group, source) in [
+        ("shift-count-overflow", "unsigned f(unsigned x) { return x << 32; }"),
+        ("div-by-zero", "int f(void) { return 1 / 0; }"),
+    ] {
+        let mut source_policy = SourceWarningPolicy::default();
+        source_policy.set(0, group, SourceWarningSetting::Error).unwrap();
+        let producers = source_policy.producer_policy(&base);
+        assert!(producers.enabled(group));
+        let mut parser = Parser::new_with_spans(source);
+        let mut checker = Checker::new(Target::default()).unwrap();
+        checker.set_warning_policy(producers);
+        while let Some(item) = parser.next_item().unwrap() {
+            checker.check_item(item).unwrap();
+        }
+        let reports = checker.take_warnings();
+        assert_eq!(reports.len(), 1, "{group}: {reports:?}");
+        assert_eq!(reports[0].warning_group, Some(group));
+        assert_eq!(source_policy.resolve(&base, &reports[0]),
+            Some(DiagnosticSeverity::Error), "{group}");
+    }
 }
 
 #[test]

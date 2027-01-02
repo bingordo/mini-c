@@ -4,7 +4,7 @@
 use mini_c_cranelift::{compile_source_diagnostic_with_mode, CompileError};
 use mini_c_preprocess::{source_map::SourceMap, token_origins::TokenOrigins, diagnostic_render::render_diagnostic};
 use mini_c_syntax::source::SourceFile;
-use mini_c_syntax::diag::{Diagnostic, DiagnosticSeverity, ReportedDiagnostic, WarningPolicy};
+use mini_c_syntax::diag::{Diagnostic, DiagnosticSeverity, ReportedDiagnostic, SourceWarningPolicy, WarningPolicy};
 use mini_c_syntax::parser::{Parser,GnuExtensions};
 use mini_c_syntax::stream::ItemSource;
 use mini_c_sema::{Checker, Target};
@@ -95,15 +95,7 @@ fn collect_semantic_warnings(
     collect_semantic_warnings_mode(source,policy,GnuExtensions::Enabled)
 }
 fn collect_semantic_warnings_mode(source:&str,policy:&WarningPolicy,mode:GnuExtensions)->Result<Vec<ReportedDiagnostic>,Diagnostic> {
-    if !policy.enabled("shadow")
-        && !policy.enabled("unused-variable")
-        && !policy.enabled("unused-parameter")
-        && !policy.enabled("unused-but-set-variable")
-        && !policy.enabled("conversion")
-        && !policy.enabled("sign-conversion")
-        && !policy.enabled("sign-compare")
-        && !policy.enabled("float-conversion")
-    {
+    if !policy.any_enabled() {
         return Ok(Vec::new());
     }
     let mut parser = Parser::new_with_spans(source).with_gnu_extensions(mode);
@@ -124,10 +116,18 @@ fn collect_semantic_warnings_mode(source:&str,policy:&WarningPolicy,mode:GnuExte
 fn format_semantic_warnings(
     filename: &str, source: &str, preprocessed: bool, policy: &WarningPolicy,
 ) -> Result<(Vec<String>, bool), Diagnostic> {
-    format_semantic_warnings_mode(filename,source,preprocessed,&TokenOrigins::default(),policy,GnuExtensions::Enabled)
+    let source_warnings = SourceWarningPolicy::from_preprocessed(source);
+    format_semantic_warnings_mode(
+        filename, source, preprocessed, &TokenOrigins::default(), policy, &source_warnings,
+        GnuExtensions::Enabled,
+    )
 }
-fn format_semantic_warnings_mode(filename:&str,source:&str,preprocessed:bool,origins:&TokenOrigins,policy:&WarningPolicy,mode:GnuExtensions)->Result<(Vec<String>,bool),Diagnostic> {
-    let reports = collect_semantic_warnings_mode(source, policy,mode)?;
+fn format_semantic_warnings_mode(
+    filename: &str, source: &str, preprocessed: bool, origins: &TokenOrigins,
+    warnings: &WarningPolicy, source_warnings: &SourceWarningPolicy, mode: GnuExtensions,
+) -> Result<(Vec<String>, bool), Diagnostic> {
+    let producer_policy = source_warnings.producer_policy(warnings);
+    let reports = collect_semantic_warnings_mode(source, &producer_policy, mode)?;
     // No source map or location index is needed for the common no-warning case.
     if reports.is_empty() {
         return Ok((Vec::new(), false));
@@ -137,7 +137,7 @@ fn format_semantic_warnings_mode(filename:&str,source:&str,preprocessed:bool,ori
     let mut failed = false;
     let mut messages = Vec::new();
     for report in reports {
-        let Some(severity) = policy.resolve(&report) else { continue; };
+        let Some(severity) = source_warnings.resolve(warnings, &report) else { continue; };
         let label = match severity {
             DiagnosticSeverity::Warning => "warning",
             DiagnosticSeverity::Error => { failed = true; "error" },
@@ -151,9 +151,12 @@ fn format_semantic_warnings_mode(filename:&str,source:&str,preprocessed:bool,ori
 
 /// Print semantic warnings, retaining the fast path when none are enabled.
 fn emit_semantic_warnings(
-    filename: &str, source: &str, preprocessed: bool, origins: &TokenOrigins, policy: &WarningPolicy, mode:GnuExtensions
+    filename: &str, source: &str, preprocessed: bool, origins: &TokenOrigins,
+    warnings: &WarningPolicy, source_warnings: &SourceWarningPolicy, mode:GnuExtensions
 ) -> Result<bool, Diagnostic> {
-    let (messages, failed) = format_semantic_warnings_mode(filename, source, preprocessed, origins,policy,mode)?;
+    let (messages, failed) = format_semantic_warnings_mode(
+        filename, source, preprocessed, origins, warnings, source_warnings, mode,
+    )?;
     for message in messages {
         eprintln!("{message}");
     }
@@ -205,11 +208,14 @@ fn compile_to_object(opts: &Options) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let source = match &opts.cpp {
-        Some(config) => preprocess::file_with_origins(Path::new(&opts.source), config)
+        Some(config) => preprocess::file_with_warning_policy(Path::new(&opts.source), config)
             .map_err(|e| e.to_string()),
-        None => fs::read_to_string(&opts.source).map(|text| (text, TokenOrigins::default())).map_err(|e| e.to_string()),
+        None => fs::read_to_string(&opts.source).map(|text| {
+            let policy = SourceWarningPolicy::from_preprocessed(&text);
+            (text, TokenOrigins::default(), policy)
+        }).map_err(|e| e.to_string()),
     };
-    let (source, origins) = match source {
+    let (source, origins, source_warnings) = match source {
         Ok(source) => source,
         Err(e) => {
             eprintln!("{}: {e}", opts.source);
@@ -220,7 +226,8 @@ fn compile_to_object(opts: &Options) -> ExitCode {
     // code generation. Without enabled semantic groups, this is a no-op and
     // preserves the ordinary fast compilation path.
     match emit_semantic_warnings(
-        &opts.source, &source, opts.cpp.is_some(), &origins, &opts.warnings, opts.mode,
+        &opts.source, &source, opts.cpp.is_some(), &origins, &opts.warnings,
+        &source_warnings, opts.mode,
     ) {
         Ok(true) => return ExitCode::FAILURE,
         Ok(false) => {}
