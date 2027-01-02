@@ -92,6 +92,8 @@ jobs:
         run: cargo clippy -p mini-c-cranelift --all-targets -- -D warnings
       - name: Build reusable backend and fuzzer executables
         run: cargo build -p mini-c-cranelift -p mini-c-fuzz
+      - name: Validate differential harness stale-artifact freshness
+        run: python3 tools/test_cranelift.py --self-test
       - name: Compare emitted ELF executables with GCC
         run: python3 tools/test_cranelift.py --seed-count 4 --steps 100
       - name: C99 _Bool native conversion and storage acceptance

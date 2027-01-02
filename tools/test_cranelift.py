@@ -7,11 +7,14 @@ Cargo or downloads a compiler. Failures preserve the C and command outputs.
 """
 from __future__ import annotations
 import argparse
+import contextlib
+import io
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 PROGRAMS = {
     # C99 6.4.2.2: __func__ behaves as a per-function
@@ -847,6 +850,23 @@ def run(command: list[str], timeout: int = 30) -> dict:
         return {"argv": command, "error": str(exc)}
 
 
+def clear_outputs(outputs: list[Path]) -> None:
+    """Remove prior-attempt build products before emitting them again."""
+    for output in outputs:
+        output.unlink(missing_ok=True)
+
+
+def output_error(result: dict, output: Path, producer: str) -> str | None:
+    """Validate that a successful producer stage actually emitted its output."""
+    if result.get("returncode") != 0:
+        return None
+    if not output.is_file():
+        return f"{producer} reported success without creating {output.name}"
+    if output.stat().st_size == 0:
+        return f"{producer} reported success with empty {output.name}"
+    return None
+
+
 def test_case(name: str, src: str, args: argparse.Namespace, expected: int | None = None) -> bool:
     case = args.artifacts / name
     case.mkdir(parents=True, exist_ok=True)
@@ -863,16 +883,35 @@ def test_case(name: str, src: str, args: argparse.Namespace, expected: int | Non
         [str(exe)],
         [str(ref)],
     ]
+    produced = [
+        (obj, "backend"),
+        (exe, "linker"),
+        (ref, "reference compiler"),
+    ]
+    # A retained failure directory may contain this fixture's old outputs.
+    # Never reuse them as evidence for the current attempt.
+    clear_outputs([*(output for output, _ in produced), case / "results.json"])
     record = {"name": name, "commands": [], "compiler_version": run([args.cc, "--version"])}
     for index, cmd in enumerate(commands):
+        if index < len(produced):
+            produced[index][0].unlink(missing_ok=True)
         result = run(cmd)
+        failure = None
+        if index < len(produced):
+            if result.get("returncode") != 0:
+                failure = f"command #{index+1}: {result}"
+            else:
+                output, producer = produced[index]
+                message = output_error(result, output, producer)
+                if message:
+                    result["error"] = message
+                    failure = f"command #{index+1}: {message}: {result}"
+        elif "returncode" not in result:
+            failure = f"execution failed: {result}"
         record["commands"].append(result)
         (case / "results.json").write_text(json.dumps(record, indent=2) + "\n")
-        if index < 3 and result.get("returncode") != 0:
-            print(f"FAIL {name}: command #{index+1}: {result}", file=sys.stderr)
-            return False
-        if index >= 3 and "returncode" not in result:
-            print(f"FAIL {name}: execution failed: {result}", file=sys.stderr)
+        if failure:
+            print(f"FAIL {name}: {failure}", file=sys.stderr)
             return False
     mini, gcc = record["commands"][3:5]
     # A matching signal crash is not a successful differential comparison.
@@ -907,18 +946,35 @@ def mixed_objects(name: str, mini_source: str, gcc_source: str, args: argparse.N
         [str(executable)],
         [str(reference)],
     ]
+    produced = [
+        (obj, "backend"),
+        (executable, "linker"),
+        (reference, "reference compiler"),
+    ]
+    clear_outputs([*(output for output, _ in produced), directory / "results.json"])
     records = []
     for idx, command in enumerate(commands):
+        if idx < len(produced):
+            produced[idx][0].unlink(missing_ok=True)
         result = run(command)
+        failure = None
+        if idx < len(produced):
+            if result.get("returncode") != 0:
+                failure = f"link/compile: {result}"
+            else:
+                output, producer = produced[idx]
+                message = output_error(result, output, producer)
+                if message:
+                    result["error"] = message
+                    failure = f"link/compile: {message}: {result}"
+        elif "returncode" not in result:
+            failure = f"execution: {result}"
         records.append(result)
         (directory / "results.json").write_text(
             json.dumps({"case": name, "commands": records}, indent=2) + "\n"
         )
-        if idx < 3 and result.get("returncode") != 0:
-            print(f"FAIL {name}: link/compile: {result}", file=sys.stderr)
-            return False
-        if idx >= 3 and "returncode" not in result:
-            print(f"FAIL {name}: execution: {result}", file=sys.stderr)
+        if failure:
+            print(f"FAIL {name}: {failure}", file=sys.stderr)
             return False
     if (
         records[-2]["returncode"] < 0 or records[-1]["returncode"] < 0
@@ -930,6 +986,116 @@ def mixed_objects(name: str, mini_source: str, gcc_source: str, args: argparse.N
     shutil.rmtree(directory)
     return True
 
+
+def _write_script(path: Path, body: str) -> None:
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o755)
+
+
+def harness_self_test() -> bool:
+    """A silent-success backend/linker cannot reuse pre-existing artifacts."""
+    with tempfile.TemporaryDirectory(prefix="mini-c-cranelift-selftest-") as tmp:
+        root = Path(tmp)
+        artifacts = root / "artifacts"
+        backend = root / "silent-backend"
+        _write_script(backend, "exit 0\n")
+        cc = root / "silent-cc"
+        _write_script(
+            cc,
+            'if [ "$1" = "--version" ]; then echo silent-cc; exit 0; fi\nexit 0\n',
+        )
+        args = argparse.Namespace(backend=backend, cc=str(cc), artifacts=artifacts)
+
+        stale_case = artifacts / "stale-case"
+        stale_case.mkdir(parents=True)
+        (stale_case / "mini-c.o").write_bytes(b"stale object")
+        for name in ("mini-c.exe", "gcc.exe"):
+            _write_script(stale_case / name, "exit 7\n")
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            accepted = test_case("stale-case", "int main(void){return 7;}", args, expected=7)
+        if accepted:
+            print("FAIL harness self-test: stale standalone object accepted", file=sys.stderr)
+            return False
+        if "without creating mini-c.o" not in stderr.getvalue():
+            print("FAIL harness self-test: missing standalone failure diagnostic", file=sys.stderr)
+            return False
+        record = json.loads((stale_case / "results.json").read_text())
+        first = record["commands"][0]
+        if first.get("returncode") != 0 or "without creating mini-c.o" not in first.get("error", ""):
+            print("FAIL harness self-test: missing standalone emission not recorded", file=sys.stderr)
+            return False
+        if (stale_case / "mini-c.o").exists():
+            print("FAIL harness self-test: stale standalone object retained", file=sys.stderr)
+            return False
+
+        emitting_backend = root / "emitting-backend"
+        _write_script(
+            emitting_backend,
+            'out=""\n'
+            'while [ "$#" -gt 0 ]; do\n'
+            '  if [ "$1" = "--emit-obj" ]; then shift; out="$1"; fi\n'
+            '  shift\n'
+            'done\n'
+            '[ -n "$out" ] || exit 2\n'
+            'printf object > "$out"\n',
+        )
+        stale_link = artifacts / "stale-link"
+        stale_link.mkdir(parents=True)
+        for name in ("mini-c.exe", "gcc.exe"):
+            _write_script(stale_link / name, "exit 7\n")
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            accepted = test_case(
+                "stale-link", "int main(void){return 7;}",
+                argparse.Namespace(backend=emitting_backend, cc=str(cc), artifacts=artifacts),
+                expected=7,
+            )
+        if accepted:
+            print("FAIL harness self-test: stale linker output accepted", file=sys.stderr)
+            return False
+        if "without creating mini-c.exe" not in stderr.getvalue():
+            print("FAIL harness self-test: missing linker failure diagnostic", file=sys.stderr)
+            return False
+        record = json.loads((stale_link / "results.json").read_text())
+        if len(record["commands"]) != 2 or "without creating mini-c.exe" not in record["commands"][1].get("error", ""):
+            print("FAIL harness self-test: missing linker emission not recorded", file=sys.stderr)
+            return False
+        if (stale_link / "mini-c.exe").exists():
+            print("FAIL harness self-test: stale linker output retained", file=sys.stderr)
+            return False
+
+        stale_mixed = artifacts / "stale-mixed"
+        stale_mixed.mkdir(parents=True)
+        (stale_mixed / "mini.o").write_bytes(b"stale object")
+        for name in ("combined.exe", "reference.exe"):
+            _write_script(stale_mixed / name, "exit 0\n")
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            accepted = mixed_objects(
+                "stale-mixed", "int main(void){return 0;}", "int main(void){return 0;}", args
+            )
+        if accepted:
+            print("FAIL harness self-test: stale mixed object accepted", file=sys.stderr)
+            return False
+        if "without creating mini.o" not in stderr.getvalue():
+            print("FAIL harness self-test: missing mixed failure diagnostic", file=sys.stderr)
+            return False
+        record = json.loads((stale_mixed / "results.json").read_text())
+        first = record["commands"][0]
+        if first.get("returncode") != 0 or "without creating mini.o" not in first.get("error", ""):
+            print("FAIL harness self-test: missing mixed emission not recorded", file=sys.stderr)
+            return False
+        if (stale_mixed / "mini.o").exists():
+            print("FAIL harness self-test: stale mixed object retained", file=sys.stderr)
+            return False
+    return True
+
+
+def self_test() -> bool:
+    if not harness_self_test():
+        return False
+    print("PASS stale-artifact freshness self-test")
+    return True
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--backend", type=Path, default=Path("target/debug/mini-c-cranelift"))
@@ -938,7 +1104,11 @@ def main() -> int:
     p.add_argument("--steps", type=int, default=100)
     p.add_argument("--cc", default="cc")
     p.add_argument("--artifacts", type=Path, default=Path("target/cranelift-failures"))
+    p.add_argument("--self-test", action="store_true",
+                   help="run the deterministic stale-artifact freshness self-test and exit")
     args = p.parse_args()
+    if args.self_test:
+        return 0 if self_test() else 1
     if args.seed_count < 0 or args.steps < 0:
         p.error("seed-count and steps must be nonnegative")
     args.backend = args.backend.resolve()

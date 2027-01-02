@@ -17,6 +17,9 @@ cc /tmp/example.o -o /tmp/example
 
 # Compare real linked ELF executables with GCC, with saved reproducers:
 python3 tools/test_cranelift.py --seed-count 4 --steps 100
+
+# Verify stale retained artifacts cannot satisfy a silent backend/linker:
+python3 tools/test_cranelift.py --self-test
 ```
 
 `mini-c-cranelift --emit-obj OUTPUT.o INPUT.c` is the standalone CLI.
