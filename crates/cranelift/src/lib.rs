@@ -376,10 +376,11 @@ struct KnownFunction {
     defined: bool,
 }
 
-/// One per-callsite SysV variadic tail thunk. Cranelift puts all fixed CLIF
-/// arguments in their ordinary GP/XMM registers and stack slots, but has no
-/// special AL register-value operand on a variadic call. The wrapper sets
-/// AL to the number of vector argument registers used, then tail-jumps.
+/// Interned SysV variadic tail thunk. Cranelift puts all fixed CLIF arguments
+/// in their ordinary GP/XMM registers and stack slots, but has no special AL
+/// register-value operand on a variadic call. The wrapper sets AL to the number
+/// of vector argument registers used, then tail-jumps.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SysvThunkTarget {
     Direct(FuncId),
     /// The extra pointer follows all real arguments in the fixed signature.
@@ -387,10 +388,27 @@ enum SysvThunkTarget {
     IndirectStack(i32),
 }
 
+/// One wrapper is valid for all callsites with the same complete lowered call
+/// signature and jump setup. The signature carries parameter classes, stack
+/// layouts, returns and sret rules; the target distinguishes a direct symbol
+/// from each indirect register/stack target location.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SysvVarargThunkKey {
+    signature: ir::Signature,
+    target: SysvThunkTarget,
+    sse_count: u8,
+}
+
 struct SysvVarargThunk {
     wrapper: FuncId,
     target: SysvThunkTarget,
     sse_count: u8,
+}
+
+#[derive(Default)]
+struct SysvVarargThunks {
+    entries: Vec<SysvVarargThunk>,
+    by_key: HashMap<SysvVarargThunkKey, FuncId>,
 }
 
 /// Fully checked external function prototype waiting for its first
@@ -752,7 +770,7 @@ pub struct Compiler {
     pending_functions: HashMap<String, PendingFunction>,
     external_defining_declarations: std::collections::HashSet<String>,
     inline_candidates: Vec<CheckedFunction>,
-    vararg_thunks: Vec<SysvVarargThunk>,
+    vararg_thunks: SysvVarargThunks,
     /// Ordered by source symbol name so final ELF data layout is reproducible.
     data: BTreeMap<String, KnownData>,
     strings: HashMap<Vec<u8>, DataId>,
@@ -785,7 +803,7 @@ impl Compiler {
             functions: HashMap::new(), pending_functions: HashMap::new(),
             external_defining_declarations: std::collections::HashSet::new(),
             inline_candidates: Vec::new(),
-            vararg_thunks: Vec::new(),
+            vararg_thunks: SysvVarargThunks::default(),
             data: BTreeMap::new(), strings: HashMap::new(),
             memcpy: None, memset: None,
         })
@@ -1345,6 +1363,7 @@ impl Compiler {
             let mut lower = Lower {
                 module: &mut self.module, functions: &self.functions,
                 vararg_thunks: &mut self.vararg_thunks,
+                vararg_refs: HashMap::new(),
                 data: &mut self.data,
                 strings: &mut self.strings,
                 scopes: vec![HashMap::new()], loops: Vec::new(), breaks: Vec::new(),
@@ -1599,9 +1618,9 @@ impl Compiler {
                 .map_err(|e| format!("defining global '{name}': {e}"))?;
         }
         let mut product = self.module.finish();
-        if !self.vararg_thunks.is_empty() {
+        if !self.vararg_thunks.entries.is_empty() {
             let text = product.object.section_id(StandardSection::Text);
-            for thunk in self.vararg_thunks {
+            for thunk in std::mem::take(&mut self.vararg_thunks.entries) {
                 let wrapper = product.function_symbol(thunk.wrapper);
                 let destination = match thunk.target {
                     SysvThunkTarget::Direct(id) => Some(product.function_symbol(id)),
@@ -1825,7 +1844,9 @@ struct VaStartState {
 struct Lower<'a> {
     module: &'a mut ObjectModule,
     functions: &'a HashMap<String, KnownFunction>,
-    vararg_thunks: &'a mut Vec<SysvVarargThunk>,
+    vararg_thunks: &'a mut SysvVarargThunks,
+    /// Reuse one CLIF FuncRef per interned wrapper within this function.
+    vararg_refs: HashMap<FuncId, ir::FuncRef>,
     data: &'a mut BTreeMap<String, KnownData>,
     strings: &'a mut HashMap<Vec<u8>, DataId>,
     scopes: Vec<HashMap<String, Local>>,
@@ -3610,12 +3631,28 @@ impl Lower<'_> {
                                 .and_then(|n| n.checked_add(8)).ok_or("too many SysV stack arguments")?)
                         }
                     };
-                    let wrapper_name = format!("__mini_c_sysv_gpvar_{}", self.vararg_thunks.len());
-                    let wrapper = self.module.declare_function(
-                        &wrapper_name, ClLinkage::Import, &sig
-                    ).map_err(|e| format!("declaring SysV variadic thunk: {e}"))?;
-                    self.vararg_thunks.push(SysvVarargThunk { wrapper, target, sse_count });
-                    let reference = self.module.declare_func_in_func(wrapper, b.func);
+                    let key = SysvVarargThunkKey { signature: sig, target, sse_count };
+                    let wrapper = if let Some(wrapper) = self.vararg_thunks.by_key.get(&key).copied() {
+                        wrapper
+                    } else {
+                        let wrapper_name = format!(
+                            "__mini_c_sysv_gpvar_{}", self.vararg_thunks.entries.len());
+                        let wrapper = self.module.declare_function(
+                            &wrapper_name, ClLinkage::Import, &key.signature
+                        ).map_err(|e| format!("declaring SysV variadic thunk: {e}"))?;
+                        self.vararg_thunks.by_key.insert(key, wrapper);
+                        self.vararg_thunks.entries.push(SysvVarargThunk {
+                            wrapper, target, sse_count,
+                        });
+                        wrapper
+                    };
+                    let reference = if let Some(reference) = self.vararg_refs.get(&wrapper).copied() {
+                        reference
+                    } else {
+                        let reference = self.module.declare_func_in_func(wrapper, b.func);
+                        self.vararg_refs.insert(wrapper, reference);
+                        reference
+                    };
                     b.ins().call(reference, &values)
                 } else if let (CheckedExprKind::Name(name), CType::Function { .. }) =
                     (&callee.kind, &callee.ty)
@@ -5604,5 +5641,52 @@ fn builtin_unreachable_lowers_to_trap() {
     ] {
         let object = compile_source(source).unwrap_or_else(|error| panic!("{source}: {error}"));
         assert_eq!(&object[..4], b"\x7fELF");
+    }
+}
+
+#[cfg(test)]
+mod thunk_dedup_tests {
+    use super::*;
+
+    fn compile_main_clif(source: &str) -> (Compiler, String) {
+        let mut parser = Parser::new(source);
+        let mut checker = Checker::new(Target::default()).unwrap();
+        let mut compiler = Compiler::new().unwrap();
+        let mut function = None;
+        while let Some(item) = parser.next_item().unwrap() {
+            let checked = checker.check_item(item).unwrap();
+            if let CheckedItem::Function(f) = checked {
+                function = Some(f);
+            } else {
+                compiler.add(checked).unwrap();
+            }
+        }
+        checker.finish_translation_unit().unwrap();
+        let (_, ctx) = compiler.compile_function(function.unwrap()).unwrap();
+        (compiler, ctx.func.to_string())
+    }
+
+    #[test]
+    fn repeated_identical_variadic_calls_reuse_one_clif_wrapper_reference() {
+        let source = concat!(
+            "extern int log_event(int, ...); ",
+            "int main(void) { log_event(1,2); log_event(1,2); log_event(1,2.5); ",
+            "log_event(1,2.5); log_event(1,2); return 0; }");
+        let (compiler, clif) = compile_main_clif(source);
+        assert_eq!(compiler.vararg_thunks.entries.len(), 2, "{clif}");
+        assert_eq!(compiler.vararg_thunks.by_key.len(), 2, "{clif}");
+        let declarations: Vec<_> = clif.lines()
+            .filter(|line| line.trim_start().starts_with("fn"))
+            .collect();
+        assert_eq!(declarations.len(), 2, "one CLIF wrapper per signature: {clif}");
+        let targets: Vec<_> = clif.lines()
+            .filter_map(|line| line.split("call ").nth(1))
+            .filter_map(|rest| rest.split('(').next())
+            .collect();
+        assert_eq!(targets.len(), 5, "{clif}");
+        assert_eq!(targets[0], targets[1], "{clif}");
+        assert_eq!(targets[1], targets[4], "{clif}");
+        assert_eq!(targets[2], targets[3], "{clif}");
+        assert_ne!(targets[0], targets[2], "{clif}");
     }
 }
