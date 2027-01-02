@@ -4,10 +4,52 @@ use mini_c_syntax::parser::{Parser,GnuExtensions};
 use mini_c_syntax::diag::{DiagnosticSeverity, SourceWarningPolicy, WarningPolicy};
 use mini_c_syntax::source::SourceFile;
 use mini_c_syntax::stream::ItemSource;
+use std::cell::OnceCell;
 use std::env;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
+
+#[cfg(test)]
+thread_local! {
+    static SOURCE_MAP_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_source_map_builds() {
+    SOURCE_MAP_BUILDS.with(|builds| builds.set(0));
+}
+
+#[cfg(test)]
+fn source_map_builds() -> usize {
+    SOURCE_MAP_BUILDS.with(|builds| builds.get())
+}
+
+fn build_source_map(source: &str, path: &str) -> SourceMap {
+    #[cfg(test)]
+    SOURCE_MAP_BUILDS.with(|builds| builds.set(builds.get() + 1));
+    SourceMap::from_preprocessed(source, path)
+}
+
+/// Diagnostic-only location index for preprocessed text. Most compilations
+/// succeed without diagnostics, so defer its construction until a diagnostic
+/// actually needs a line-marker lookup.
+struct LazySourceMap<'a> {
+    enabled: bool,
+    source: &'a str,
+    path: &'a str,
+    map: OnceCell<SourceMap>,
+}
+
+impl<'a> LazySourceMap<'a> {
+    fn new(enabled: bool, source: &'a str, path: &'a str) -> Self {
+        Self { enabled, source, path, map: OnceCell::new() }
+    }
+
+    fn get(&self) -> Option<&SourceMap> {
+        self.enabled.then(|| self.map.get_or_init(|| build_source_map(self.source, self.path)))
+    }
+}
 
 #[cfg(feature = "internal-cpp")]
 mod stream_check;
@@ -52,10 +94,10 @@ fn check_with_target_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&Wa
         },
     };
     let file = SourceFile::new(path, &source);
-    let map = cpp.map(|_| SourceMap::from_preprocessed(&source, path));
+    let map = LazySourceMap::new(cpp.is_some(), &source, path);
     let mut parser = Parser::new_with_spans(&source).with_gnu_extensions(mode);
     let mut checker = Checker::new(target)
-        .map_err(|error| render_diagnostic(&file, map.as_ref(), &origins, &error, "error", ""))?;
+        .map_err(|error| render_diagnostic(&file, map.get(), &origins, &error, "error", ""))?;
     checker.set_warning_policy(source_warnings.producer_policy(warnings));
     checker.set_pack_policy(mini_c_syntax::pack::SourcePackPolicy::from_preprocessed(&source));
     let mut warning_failed = false;
@@ -76,18 +118,18 @@ fn check_with_target_mode(path:&str,cpp:Option<&preprocess::Config>,warnings:&Wa
                             DiagnosticSeverity::Warning => "warning",
                             DiagnosticSeverity::Note => "note",
                         };
-                        eprintln!("{}", render_diagnostic(&file, map.as_ref(), &origins, &warning.diagnostic, level,
+                        eprintln!("{}", render_diagnostic(&file, map.get(), &origins, &warning.diagnostic, level,
                             &format!(" [-W{}]", warning.warning_group.unwrap_or("unknown"))));
                     }
                 }
             },
             Ok(None) => return if let Err(error) = checker.finish_translation_unit() {
-                Err(render_diagnostic(&file, map.as_ref(), &origins, &error, "error", ""))
+                Err(render_diagnostic(&file, map.get(), &origins, &error, "error", ""))
             } else if warning_failed {
                 Err(format!("{path}: warnings treated as errors"))
             } else { Ok(()) },
             Err(error) => {
-                return Err(render_diagnostic(&file, map.as_ref(), &origins, &error, "error", ""));
+                return Err(render_diagnostic(&file, map.get(), &origins, &error, "error", ""));
             }
         }
     }
@@ -123,7 +165,7 @@ fn check_recovering_mode(path:&str,cpp:Option<&preprocess::Config>,max_errors:us
         },
     };
     let file = SourceFile::new(path, &source);
-    let map = cpp.map(|_| SourceMap::from_preprocessed(&source, path));
+    let map = LazySourceMap::new(cpp.is_some(), &source, path);
     let mut parser = Parser::new_with_spans(&source).with_gnu_extensions(mode);
     let mut checker = Checker::new(Target::default()).expect("valid default target");
     checker.set_pack_policy(mini_c_syntax::pack::SourcePackPolicy::from_preprocessed(&source));
@@ -139,7 +181,7 @@ fn check_recovering_mode(path:&str,cpp:Option<&preprocess::Config>,max_errors:us
                 DiagnosticSeverity::Warning => "warning",
                 DiagnosticSeverity::Note => "note",
             };
-            eprintln!("{}", render_diagnostic(&file, map.as_ref(), &origins, &warning.diagnostic,
+            eprintln!("{}", render_diagnostic(&file, map.get(), &origins, &warning.diagnostic,
                 level, &format!(" [-W{}]", warning.warning_group.unwrap_or("unknown"))));
         }
     }
@@ -148,7 +190,7 @@ fn check_recovering_mode(path:&str,cpp:Option<&preprocess::Config>,max_errors:us
             else { Ok(()) };
     }
     Err(errors.into_iter().map(|error| {
-        render_diagnostic(&file, map.as_ref(), &origins, &error, &format!("error[{}]", error.code.as_str()), "")
+        render_diagnostic(&file, map.get(), &origins, &error, &format!("error[{}]", error.code.as_str()), "")
     }).collect::<Vec<_>>().join("\n"))
 }
 

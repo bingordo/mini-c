@@ -1572,6 +1572,79 @@ ID( beta));
 
     #[cfg(feature = "internal-cpp")]
     #[test]
+    fn cli_builds_preprocessor_source_map_only_for_diagnostics() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-lazy-source-map-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid = dir.join("dense_valid.c");
+        let mut dense = String::new();
+        for i in 0..20_000 {
+            dense.push_str(&format!("int v{i};\n"));
+        }
+        std::fs::write(&valid, dense).unwrap();
+        let invalid = dir.join("invalid.c");
+        std::fs::write(&invalid, "int bad(void) { return missing; }\n").unwrap();
+        let recovering = dir.join("recovering.c");
+        std::fs::write(&recovering, "int a = ;\nint b = ;\n").unwrap();
+
+        let args = vec![OsString::from("-E"), OsString::from("-nostdinc")];
+        let internal = preprocess::Config { executable: "internal".into(), args: args.clone() };
+        let raw_valid = dir.join("raw_valid.c");
+        std::fs::write(&raw_valid, "int raw_ok;\n").unwrap();
+
+        reset_source_map_builds();
+        assert!(check(valid.to_str().unwrap(), Some(&internal)).is_ok());
+        assert_eq!(source_map_builds(), 0, "valid CPP check must not build a SourceMap");
+
+        reset_source_map_builds();
+        assert!(check_recovering(valid.to_str().unwrap(), Some(&internal), 4).is_ok());
+        assert_eq!(source_map_builds(), 0, "valid recovery check must not build a SourceMap");
+
+        reset_source_map_builds();
+        assert!(check(raw_valid.to_str().unwrap(), None).is_ok());
+        assert_eq!(source_map_builds(), 0, "raw mode has no preprocessor SourceMap");
+
+        reset_source_map_builds();
+        let error = check(invalid.to_str().unwrap(), Some(&internal))
+            .expect_err("missing identifier must fail");
+        assert!(error.contains("missing"), "{error}");
+        assert_eq!(source_map_builds(), 1, "diagnostic path builds the map once");
+
+        reset_source_map_builds();
+        let error = check_recovering(invalid.to_str().unwrap(), Some(&internal), 4)
+            .expect_err("recovering diagnostics must fail");
+        assert!(error.contains("missing"), "{error}");
+        assert_eq!(source_map_builds(), 1, "recovery builds one shared map");
+
+        reset_source_map_builds();
+        let error = check_recovering(recovering.to_str().unwrap(), Some(&internal), 4)
+            .expect_err("multiple diagnostics must fail");
+        assert!(error.contains("error"), "{error}");
+        assert_eq!(source_map_builds(), 1, "multiple diagnostics share one map");
+
+        let cc = preprocess::Config { executable: "cc".into(), args };
+        let host_cc = std::process::Command::new(&cc.executable)
+            .arg("--version").output().is_ok();
+        if host_cc {
+            reset_source_map_builds();
+            assert!(check(valid.to_str().unwrap(), Some(&cc)).is_ok());
+            assert_eq!(source_map_builds(), 0, "valid external CPP check must not build a SourceMap");
+
+            reset_source_map_builds();
+            let error = check(invalid.to_str().unwrap(), Some(&cc))
+                .expect_err("missing identifier must fail via external CPP");
+            assert!(error.contains("missing"), "{error}");
+            assert_eq!(source_map_builds(), 1, "external diagnostic builds the map once");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "internal-cpp")]
+    #[test]
     fn cli_large_record_member_lookup_preserves_errors_and_layout() {
         use std::time::{SystemTime, UNIX_EPOCH};
         const N: usize = 64;
