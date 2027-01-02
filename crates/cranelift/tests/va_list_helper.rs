@@ -223,7 +223,7 @@ int main(void) {
     if compiler_available("clang") {
         let clang_output = gcc.with_file_name("clang-oracle");
         let clang_compile = Command::new("clang")
-            .args(["-std=gnu11", "-Wall", "-Werror", "-Wno-gcc-install-dir-libstdcxx"])
+            .args(["-std=gnu11", "-Wall", "-Werror"])
             .arg(&gcc).arg("-o").arg(&clang_output)
             .output().unwrap();
         assert!(clang_compile.status.success(), "Clang oracle rejected fixture: {}",
