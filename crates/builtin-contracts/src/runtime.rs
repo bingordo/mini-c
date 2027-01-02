@@ -43,10 +43,11 @@ impl RuntimeBuiltinId {
 
 /// GNU source spelling recognition, not a linker-symbol rewrite.
 pub fn lookup_runtime_builtin(name: &str) -> Option<RuntimeBuiltinSpec> {
-    [RuntimeBuiltinId::Abort, RuntimeBuiltinId::Exit]
-        .into_iter()
-        .map(RuntimeBuiltinId::contract)
-        .find(|spec| spec.source_name == name)
+    match name {
+        "__builtin_abort" => Some(RuntimeBuiltinId::Abort.contract()),
+        "__builtin_exit" => Some(RuntimeBuiltinId::Exit.contract()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

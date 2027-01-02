@@ -2415,6 +2415,45 @@ int f(void) { return _Alignof(struct F); }"#, false),
 }
 
 #[test]
+fn cli_check_scales_over_ordinary_calls_while_preserving_builtin_diagnostics() {
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-builtin-dispatch-{}-{}.c", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()));
+    let p = path.to_str().unwrap();
+    let mut source = String::from(
+        "static int ordinary(int x) { return x + 1; }\n\
+         int f(int x) {\n",
+    );
+    for _ in 0..10_000 {
+        source.push_str("x = ordinary(x);\n");
+    }
+    source.push_str(
+        "return __builtin_ctz((unsigned)x) + __builtin_popcount((unsigned)x);\n}\n",
+    );
+    std::fs::write(&path, source).unwrap();
+    assert!(check(p, None).is_ok(), "ordinary calls: {:?}", check(p, None));
+
+    for source in [
+        "int f(int a, int b, int *out) { return __builtin_add_overflow(a, b, out); }\n",
+        "void f(void) { __builtin_abort(); }\n",
+        "int f(double x) { return __builtin_isnan(x); }\n",
+    ] {
+        std::fs::write(&path, source).unwrap();
+        assert!(check(p, None).is_ok(), "{source}: {:?}", check(p, None));
+    }
+    for source in [
+        "void f(int *p) { __sync_fetch_and_add(p, 1); }\n",
+        "void f(void) { __builtin_fake(); }\n",
+    ] {
+        std::fs::write(&path, source).unwrap();
+        let failure = check(p, None).unwrap_err();
+        assert!(failure.contains("unsupported compiler builtin"), "{failure}");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn static_assert_checks_block_and_file_scope_conditions() {
     let path = std::env::temp_dir().join(format!("mini-c-static-assert-{}.c", std::process::id()));
     let p = path.to_str().unwrap();

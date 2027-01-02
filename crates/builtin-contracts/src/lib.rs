@@ -242,7 +242,26 @@ pub const ADDRESS_REGISTRY: [BuiltinSpec; 4] = [
 ];
 
 pub fn lookup(name: &str) -> Option<&'static BuiltinSpec> {
-    REGISTRY.iter().chain(ADDRESS_REGISTRY.iter()).find(|entry| entry.name == name)
+    lookup_with(name, |_| {})
+}
+
+/// Registry lookup with a no-op probe in production. Keeping the probe
+/// generic lets tests prove non-reserved names never inspect registry entries
+/// without adding mutable global state or runtime overhead.
+fn lookup_with<F: FnMut(&BuiltinSpec)>(
+    name: &str,
+    mut inspect: F,
+) -> Option<&'static BuiltinSpec> {
+    if !reserved_name(name) {
+        return None;
+    }
+    for entry in REGISTRY.iter().chain(ADDRESS_REGISTRY.iter()) {
+        inspect(entry);
+        if entry.name == name {
+            return Some(entry);
+        }
+    }
+    None
 }
 
 /// Unknown compiler-reserved builtin spellings must be diagnosed rather than
@@ -296,6 +315,7 @@ mod tests {
         let mut names = HashSet::new();
         for spec in REGISTRY.into_iter().chain(ADDRESS_REGISTRY) {
             assert!(names.insert(spec.name), "duplicate builtin {}", spec.name);
+            assert!(reserved_name(spec.name), "{} is not reserved", spec.name);
             assert_eq!(lookup(spec.name), Some(&spec));
             assert!(spec.argument_count > 0 || spec.id == BuiltinId::Unreachable);
             for index in [spec.memory_order_argument, spec.failure_order_argument,
@@ -362,6 +382,25 @@ mod tests {
             assert!(lookup(name).is_none());
         }
         assert!(!reserved_name("user_function"));
+    }
+
+    #[test]
+    fn ordinary_names_bypass_registry_entries() {
+        for name in [
+            "user_function", "main", "printf", "callee", "__builtin", "__atomic",
+            "__sync", "__builtinX", "__atomicX", "__syncX", "",
+        ] {
+            let mut visits = 0;
+            assert!(!reserved_name(name), "{name}");
+            assert!(lookup_with(name, |_| visits += 1).is_none(), "{name}");
+            assert_eq!(visits, 0, "{name} inspected registry entries");
+        }
+        for name in ["__builtin_ctz", "__atomic_load", "__builtin_fake", "__sync_fetch_and_add"] {
+            let mut visits = 0;
+            let found = lookup_with(name, |_| visits += 1);
+            assert!(visits > 0, "{name} must consult the registry");
+            assert_eq!(found.is_some(), lookup(name).is_some(), "{name}");
+        }
     }
 }
 
