@@ -257,13 +257,51 @@ fn aggregate_abi_types(ty: &CType) -> Result<Vec<ir::Type>> {
 }
 
 fn signature(module: &ObjectModule, ty: &CType) -> Result<ir::Signature> {
-    let (params, result) = match ty {
-        CType::Function { params, result } |
-        CType::VariadicFunction { params, result } => (params.as_slice(), result),
-        CType::UnprototypedFunction { result } => (&[][..], result),
-        _ => return Err("function declaration requires a function type".into()),
-    };
-    signature_for_params(module, params, result)
+    match ty {
+        CType::Function { params, result } => signature_for_params(module, params, result),
+        CType::VariadicFunction { params, result } => variadic_signature(module, params, result),
+        CType::UnprototypedFunction { result } => signature_for_params(module, &[], result),
+        _ => Err("function declaration requires a function type".into()),
+    }
+}
+
+/// Count occupied SysV GP and SSE argument registers from a fixed-parameter
+/// signature. StructArgument entries live entirely on the stack.
+fn abi_register_usage(params: &[AbiParam]) -> (usize, usize) {
+    let mut gp = 0usize;
+    let mut sse = 0usize;
+    for param in params {
+        if matches!(param.purpose, ir::ArgumentPurpose::StructArgument(_)) {
+            continue;
+        }
+        if matches!(param.value_type, types::F32 | types::F64) {
+            sse += 1;
+        } else {
+            gp += 1;
+        }
+    }
+    (gp.min(6), sse.min(8))
+}
+
+/// SysV variadic definitions need all incoming GP/SSE register slots (including
+/// unused ones) plus a pointer to the first stack argument. Append capture-only
+/// parameters after the fixed signature: remaining GP value regs, remaining SSE
+/// regs, and a StructArgument(8) pointer to the incoming overflow area.
+fn variadic_signature(module: &ObjectModule, params: &[CType], result: &CType)
+    -> Result<ir::Signature>
+{
+    let mut sig = signature_for_params(module, params, result)?;
+    let (gp_used, sse_used) = abi_register_usage(&sig.params);
+    for _ in gp_used..6 {
+        sig.params.push(AbiParam::new(types::I64));
+    }
+    for _ in sse_used..8 {
+        sig.params.push(AbiParam::new(types::F64));
+    }
+    sig.params.push(AbiParam::special(
+        types::I64, ir::ArgumentPurpose::StructArgument(8),
+    ));
+    Ok(sig)
 }
 
 fn signature_for_params(module: &ObjectModule, params: &[CType], result: &CType) -> Result<ir::Signature> {
@@ -1283,7 +1321,17 @@ impl Compiler {
         self.flush_pending_imports()?;
         let id = self.declare(&function.name, &function.signature, function.linkage, true, label)?;
         let mut ctx = self.module.make_context();
-        ctx.func.signature = signature(&self.module, &function.signature)?;
+        let abi_signature = signature(&self.module, &function.signature)?;
+        let fixed_signature = match &function.signature {
+            CType::VariadicFunction { params, result } =>
+                Some(signature_for_params(&self.module, params, result)?),
+            _ => None,
+        };
+        let fixed_abi_len = fixed_signature.as_ref()
+            .map_or(abi_signature.params.len(), |sig| sig.params.len());
+        let variadic_usage = fixed_signature.as_ref()
+            .map(|sig| abi_register_usage(&sig.params));
+        ctx.func.signature = abi_signature;
         ctx.func.name = ir::UserFuncName::user(0, id.as_u32());
         let config = self.module.target_config();
         {
@@ -1302,10 +1350,12 @@ impl Compiler {
                 scopes: vec![HashMap::new()], loops: Vec::new(), breaks: Vec::new(),
                 switch_labels: Vec::new(), labels, referenced_labels, entry_facts,
                 result_ty: match &function.signature {
-                    CType::Function { result, .. } => result.as_ref().clone(),
+                    CType::Function { result, .. } |
+                    CType::VariadicFunction { result, .. } => result.as_ref().clone(),
                     _ => return Err("function signature expected".into()),
                 },
                 sret_address: None,
+                va_start_state: None,
                 memcpy: &mut self.memcpy,
                 memset: &mut self.memset,
             };
@@ -1321,7 +1371,9 @@ impl Compiler {
                     .ok_or("missing hidden SysV sret parameter")?);
                 next += 1;
             }
-            let CType::Function { params: source_abi_types, .. } = &function.signature else {
+            let (CType::Function { params: source_abi_types, .. } |
+                CType::VariadicFunction { params: source_abi_types, .. }) =
+                &function.signature else {
                 return Err("function signature expected".into());
             };
             for (param, abi_type) in function.params.iter().zip(source_abi_types) {
@@ -1359,8 +1411,48 @@ impl Compiler {
                     next += 1;
                 }
             }
-            if next != params.len() {
+            if next != fixed_abi_len {
                 return Err(format!("ABI parameter mismatch for '{}'", function.name));
+            }
+            if let Some((gp_used, sse_used)) = variadic_usage {
+                let remaining_gp = 6 - gp_used;
+                let remaining_sse = 8 - sse_used;
+                if params.len() != fixed_abi_len + remaining_gp + remaining_sse + 1 {
+                    return Err(format!("variadic ABI parameter mismatch for '{}'", function.name));
+                }
+                // SysV register save area: six GP slots followed by eight
+                // 16-byte SSE slots. Only unconsumed argument registers need
+                // populated values; va_arg starts at the post-named offsets.
+                let save_slot = builder.create_sized_stack_slot(
+                    ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 176, 4));
+                let save_base = builder.ins().stack_addr(types::I64, save_slot, 0);
+                let mut capture = fixed_abi_len;
+                for slot in gp_used..6 {
+                    let value = params[capture];
+                    capture += 1;
+                    let offset = i32::try_from(slot.checked_mul(8)
+                        .ok_or("variadic register-save offset overflow")?)
+                        .map_err(|_| "variadic register-save offset too large")?;
+                    builder.ins().store(ir::MemFlagsData::new(), value, save_base, offset);
+                }
+                for slot in sse_used..8 {
+                    let value = params[capture];
+                    capture += 1;
+                    let offset = i32::try_from(48 + slot.checked_mul(16)
+                        .ok_or("variadic SSE save offset overflow")?)
+                        .map_err(|_| "variadic SSE save offset too large")?;
+                    builder.ins().store(ir::MemFlagsData::new(), value, save_base, offset);
+                }
+                let overflow_arg_area = params[capture];
+                debug_assert_eq!(capture + 1, params.len());
+                lower.va_start_state = Some(VaStartState {
+                    gp_offset: i32::try_from(gp_used * 8)
+                        .map_err(|_| "variadic GP offset too large")?,
+                    fp_offset: i32::try_from(48 + sse_used * 16)
+                        .map_err(|_| "variadic FP offset too large")?,
+                    reg_save_area: save_base,
+                    overflow_arg_area,
+                });
             }
             // Parameter objects are initialized before evaluating their saved
             // extents. A later bound can observe an earlier parameter update.
@@ -1722,6 +1814,14 @@ fn plan_entry_facts(
     result
 }
 
+#[derive(Clone, Copy)]
+struct VaStartState {
+    gp_offset: i32,
+    fp_offset: i32,
+    reg_save_area: Value,
+    overflow_arg_area: Value,
+}
+
 struct Lower<'a> {
     module: &'a mut ObjectModule,
     functions: &'a HashMap<String, KnownFunction>,
@@ -1744,6 +1844,8 @@ struct Lower<'a> {
     result_ty: CType,
     /// The caller-owned return object for a MEMORY-class aggregate.
     sret_address: Option<Value>,
+    /// Initial SysV register-save/overflow state for va_start in this frame.
+    va_start_state: Option<VaStartState>,
     /// Lazily declared libc helpers for copies larger than the inline path.
     memcpy: &'a mut Option<FuncId>,
     memset: &'a mut Option<FuncId>,
@@ -2727,6 +2829,171 @@ impl Lower<'_> {
         Ok(b.use_var(out_var))
     }
 
+    fn lower_va_start(&mut self, b: &mut FunctionBuilder<'_>, list: &CheckedExpr)
+        -> Result<Value>
+    {
+        let state = self.va_start_state
+            .ok_or("__builtin_va_start requires a variadic function definition")?;
+        let tag = self.expression(b, list)?;
+        let gp = b.ins().iconst(types::I32, i64::from(state.gp_offset));
+        let fp = b.ins().iconst(types::I32, i64::from(state.fp_offset));
+        let flags = ir::MemFlagsData::new();
+        b.ins().store(flags, gp, tag, 0);
+        b.ins().store(flags, fp, tag, 4);
+        b.ins().store(flags, state.overflow_arg_area, tag, 8);
+        b.ins().store(flags, state.reg_save_area, tag, 16);
+        Ok(b.ins().iconst(types::I32, 0))
+    }
+
+    fn lower_va_arg_aggregate(&mut self, b: &mut FunctionBuilder<'_>, list: &CheckedExpr,
+        result_ty: &CType) -> Result<Value>
+    {
+        use sysv_aggregate::{AggregateAbi, EightbyteClass};
+        let size_u64 = result_ty.size_bytes(Target::default())
+            .ok_or("incomplete SysV va_arg aggregate")?;
+        let size = u32::try_from(size_u64)
+            .map_err(|_| "SysV va_arg aggregate result too large")?;
+        let rounded = stack_aggregate_size(result_ty)?;
+        if result_ty.align_bytes(Target::default()).is_some_and(|align| align > 8) {
+            return Err("unsupported SysV aggregate-by-value ABI: over-aligned va_arg".into());
+        }
+        let tag = self.expression(b, list)?;
+        let flags = ir::MemFlagsData::new();
+        let overflow = b.ins().load(types::I64, flags, tag, 8);
+        let slot = b.create_sized_stack_slot(ir::StackSlotData::new(
+            ir::StackSlotKind::ExplicitSlot, size, Self::stack_alignment(result_ty)?,
+        ));
+        let dest = b.ins().stack_addr(types::I64, slot, 0);
+        let classes = match aggregate_class(result_ty)? {
+            AggregateAbi::Memory => None,
+            AggregateAbi::Registers(classes) => Some(classes),
+        };
+        let Some(classes) = classes else {
+            self.copy_bytes(b, dest, overflow, size_u64)?;
+            let next = b.ins().iadd_imm_s(overflow, i64::from(rounded));
+            b.ins().store(flags, next, tag, 8);
+            return Ok(dest);
+        };
+        let gp_needed = classes.iter()
+            .filter(|class| **class == EightbyteClass::Integer).count();
+        let sse_needed = classes.iter()
+            .filter(|class| **class == EightbyteClass::Sse).count();
+        let gp_offset = b.ins().load(types::I32, flags, tag, 0);
+        let fp_offset = b.ins().load(types::I32, flags, tag, 4);
+        let reg_save = b.ins().load(types::I64, flags, tag, 16);
+        let gp_ok = b.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual,
+            gp_offset, (48 - gp_needed * 8) as i64);
+        let fp_ok = b.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual,
+            fp_offset, (176 - sse_needed * 16) as i64);
+        let available = b.ins().band(gp_ok, fp_ok);
+        let reg_block = b.create_block();
+        let stack_block = b.create_block();
+        let join = b.create_block();
+        b.ins().brif(available, reg_block, &[], stack_block, &[]);
+
+        b.switch_to_block(reg_block);
+        let mut values = Vec::new();
+        let mut gp_index = 0usize;
+        let mut sse_index = 0usize;
+        for (_start, reg_ty) in aggregate_register_chunks(result_ty)? {
+            let sse = reg_ty == types::F32 || reg_ty == types::F64;
+            let offset = if sse {
+                let offset = b.ins().iadd_imm_s(fp_offset, (sse_index * 16) as i64);
+                sse_index += 1;
+                offset
+            } else {
+                let offset = b.ins().iadd_imm_s(gp_offset, (gp_index * 8) as i64);
+                gp_index += 1;
+                offset
+            };
+            let byte_offset = b.ins().uextend(types::I64, offset);
+            let address = b.ins().iadd(reg_save, byte_offset);
+            values.push(b.ins().load(reg_ty, flags, address, 0));
+        }
+        Self::store_aggregate_registers(b, dest, result_ty, &values)?;
+        if gp_needed != 0 {
+            let next = b.ins().iadd_imm_s(gp_offset, (gp_needed * 8) as i64);
+            b.ins().store(flags, next, tag, 0);
+        }
+        if sse_needed != 0 {
+            let next = b.ins().iadd_imm_s(fp_offset, (sse_needed * 16) as i64);
+            b.ins().store(flags, next, tag, 4);
+        }
+        b.ins().jump(join, &[]);
+
+        b.switch_to_block(stack_block);
+        self.copy_bytes(b, dest, overflow, size_u64)?;
+        let next = b.ins().iadd_imm_s(overflow, i64::from(rounded));
+        b.ins().store(flags, next, tag, 8);
+        b.ins().jump(join, &[]);
+
+        b.switch_to_block(join);
+        Ok(dest)
+    }
+
+    fn lower_va_arg(&mut self, b: &mut FunctionBuilder<'_>, list: &CheckedExpr, result_ty: &CType)
+        -> Result<Value>
+    {
+        if is_aggregate(result_ty) {
+            return self.lower_va_arg_aggregate(b, list, result_ty);
+        }
+        let machine_ty = scalar_type(result_ty)?;
+        let is_fp = matches!(machine_ty, types::F32 | types::F64);
+        let tag = self.expression(b, list)?;
+        let flags = ir::MemFlagsData::new();
+        let gp_offset = b.ins().load(types::I32, flags, tag, 0);
+        let fp_offset = b.ins().load(types::I32, flags, tag, 4);
+        let overflow = b.ins().load(types::I64, flags, tag, 8);
+        let reg_save = b.ins().load(types::I64, flags, tag, 16);
+        let offset = if is_fp { fp_offset } else { gp_offset };
+        let limit = b.ins().iconst(types::I32, if is_fp { 176 } else { 48 });
+        let in_registers = b.ins().icmp(IntCC::UnsignedLessThan, offset, limit);
+        let reg_block = b.create_block();
+        let stack_block = b.create_block();
+        let join = b.create_block();
+        let result = b.declare_var(machine_ty);
+        b.ins().brif(in_registers, reg_block, &[], stack_block, &[]);
+
+        b.switch_to_block(reg_block);
+        let byte_offset = b.ins().uextend(types::I64, offset);
+        let address = b.ins().iadd(reg_save, byte_offset);
+        let value = b.ins().load(machine_ty, flags, address, 0);
+        let next_offset = b.ins().iadd_imm_s(offset, if is_fp { 16 } else { 8 });
+        b.ins().store(flags, next_offset, tag, if is_fp { 4 } else { 0 });
+        b.def_var(result, value);
+        b.ins().jump(join, &[]);
+
+        b.switch_to_block(stack_block);
+        let value = b.ins().load(machine_ty, flags, overflow, 0);
+        let next_overflow = b.ins().iadd_imm_s(overflow, 8);
+        b.ins().store(flags, next_overflow, tag, 8);
+        b.def_var(result, value);
+        b.ins().jump(join, &[]);
+
+        b.switch_to_block(join);
+        Ok(b.use_var(result))
+    }
+
+    fn lower_va_end(&mut self, b: &mut FunctionBuilder<'_>, list: &CheckedExpr)
+        -> Result<Value>
+    {
+        self.expression(b, list)?;
+        Ok(b.ins().iconst(types::I32, 0))
+    }
+
+    fn lower_va_copy(&mut self, b: &mut FunctionBuilder<'_>, dest: &CheckedExpr, src: &CheckedExpr)
+        -> Result<Value>
+    {
+        let dest = self.expression(b, dest)?;
+        let src = self.expression(b, src)?;
+        let flags = ir::MemFlagsData::new();
+        for offset in [0i32, 8, 16] {
+            let value = b.ins().load(types::I64, flags, src, offset);
+            b.ins().store(flags, value, dest, offset);
+        }
+        Ok(b.ins().iconst(types::I32, 0))
+    }
+
     fn expression(&mut self, b: &mut FunctionBuilder<'_>, expr: &CheckedExpr) -> Result<Value> {
         match &expr.kind {
             CheckedExprKind::Initializer(_) | CheckedExprKind::SparseInitializer(_)
@@ -2791,9 +3058,12 @@ impl Lower<'_> {
             }
             CheckedExprKind::BuiltinAtomic(_) => Err(
                 "GNU atomic builtin requires native TypeId atomic legalization; Cranelift cannot emit an ordinary memory access or external call".into()),
-            CheckedExprKind::BuiltinVaStart(_) | CheckedExprKind::BuiltinVaArg { .. }
-            | CheckedExprKind::BuiltinVaEnd(_) => Err(
-                "GNU variadic builtin requires explicit native variadic-frame lowering; Cranelift cannot emit an ordinary call or memory access".into()),
+            CheckedExprKind::BuiltinVaStart(list) => self.lower_va_start(b, list),
+            CheckedExprKind::BuiltinVaArg { list } =>
+                self.lower_va_arg(b, list, &expr.ty),
+            CheckedExprKind::BuiltinVaEnd(list) => self.lower_va_end(b, list),
+            CheckedExprKind::BuiltinVaCopy { dest, src } =>
+                self.lower_va_copy(b, dest, src),
             CheckedExprKind::BuiltinUnreachable => {
                 b.ins().trap(ir::TrapCode::unwrap_user(1));
                 let dead = b.create_block();

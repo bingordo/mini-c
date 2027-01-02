@@ -126,6 +126,8 @@ pub enum CheckedExprKind {
     BuiltinVaArg { list: Box<CheckedExpr> },
     /// GNU `__builtin_va_end(list)` for an rvalue pointer to `__va_list_tag`.
     BuiltinVaEnd(Box<CheckedExpr>),
+    /// GNU `__builtin_va_copy(dest, src)` for two va_list pointers.
+    BuiltinVaCopy { dest: Box<CheckedExpr>, src: Box<CheckedExpr> },
     /// GNU `__builtin_unreachable()`: void, noreturn control-flow terminator.
     BuiltinUnreachable,
     /// Typed GNU atomic builtin. Runtime operands are evaluated once; dynamic
@@ -374,6 +376,8 @@ impl CheckedExpr {
             K::BuiltinVaStart(inner) | K::BuiltinVaArg { list: inner } | K::BuiltinVaEnd(inner) | K::Convert(inner) |
             K::Load(inner) | K::ArrayDecay(inner) | K::Member(inner,_) |
             K::BitFieldMember(inner,..) => inner.contains_memory_qualifier(has),
+            K::BuiltinVaCopy { dest, src } =>
+                dest.contains_memory_qualifier(has) || src.contains_memory_qualifier(has),
             K::BuiltinAtomic(checked) => checked.operands.iter()
                 .any(|e|e.contains_memory_qualifier(has)),
             K::BuiltinUnreachable => false,
@@ -4364,12 +4368,13 @@ impl Checker {
         Ok(())
     }
 
-    /// Normalize the first argument of a variadic builtin to an rvalue pointer
-    /// to the compiler's nominal `__va_list_tag` struct.
+    /// Normalize a va_list operand to an rvalue pointer to the compiler's
+    /// nominal `__va_list_tag` struct. Passing a caller-owned list to an
+    /// ordinary helper that invokes va_arg/va_end/va_copy is valid outside a
+    /// variadic definition; only va_start requires the current variadic frame.
     fn check_va_list_operand(&mut self, arg: &Expr, span: Span, name: &str)
         -> Result<CheckedExpr, Diagnostic>
     {
-        self.check_variadic_builtin_context(span, name)?;
         let at = arg.location().unwrap_or(span);
         let checked = self.check_expr(arg, at)?.rvalue();
         let is_va_list = matches!(checked.ty.unqualified(), CType::Pointer(inner)
@@ -4819,6 +4824,7 @@ impl Checker {
                         return Ok(Some(CheckedExpr::value(ty,CheckedExprKind::BuiltinByteSwap(bits,Box::new(argument)))));
                     }
                     builtins::BuiltinId::BuiltinVaStart => {
+                        self.check_variadic_builtin_context(span, "__builtin_va_start")?;
                         let list = self.check_va_list_operand(&args[0], span,
                             "__builtin_va_start")?;
                         // GNU C requires the last named parameter here,
@@ -4829,6 +4835,7 @@ impl Checker {
                             CheckedExprKind::BuiltinVaStart(Box::new(list)))));
                     }
                     builtins::BuiltinId::BuiltinC23VaStart => {
+                        self.check_variadic_builtin_context(span, name)?;
                         // C23 `va_start` (GCC 15 `<stdarg.h>` spelling
                         // `__builtin_c23_va_start`): the list operand
                         // goes through the same canonical checks as
@@ -4849,6 +4856,16 @@ impl Checker {
                             "__builtin_va_end")?;
                         return Ok(Some(CheckedExpr::value(CType::Void,
                             CheckedExprKind::BuiltinVaEnd(Box::new(list)))));
+                    }
+                    builtins::BuiltinId::BuiltinVaCopy => {
+                        let dest = self.check_va_list_operand(&args[0], span,
+                            "__builtin_va_copy")?;
+                        let src = self.check_va_list_operand(&args[1], span,
+                            "__builtin_va_copy")?;
+                        return Ok(Some(CheckedExpr::value(CType::Void,
+                            CheckedExprKind::BuiltinVaCopy {
+                                dest: Box::new(dest), src: Box::new(src),
+                            })));
                     }
                     builtins::BuiltinId::Unreachable => {
                         return Ok(Some(CheckedExpr::value(CType::Void,
@@ -5172,7 +5189,6 @@ impl Checker {
                 Ok(CheckedExpr { ty, category: Category::LValue, kind, source_span:None })
             },
             Expr::BuiltinVaArg { list, ty } => {
-                self.check_variadic_builtin_context(span, "__builtin_va_arg")?;
                 let list = self.check_va_list_operand(list, span, "__builtin_va_arg")?;
                 let resolved = self.resolve(ty, span)?;
                 let ty = self.complete_tag_type(resolved, span)?;

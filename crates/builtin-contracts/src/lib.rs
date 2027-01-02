@@ -32,6 +32,9 @@ pub enum BuiltinId {
     /// last-parameter operand and checks exactly like `BuiltinVaStart`.
     BuiltinC23VaStart,
     BuiltinVaEnd,
+    /// GNU `__builtin_va_copy(dest, src)`: copies one SysV `__va_list_tag`
+    /// state. Both operands are checked as va_list pointers in any function.
+    BuiltinVaCopy,
     AtomicLoadN,
     AtomicStoreN,
     AtomicExchangeN,
@@ -90,7 +93,7 @@ const fn atomic(id: BuiltinId, name: &'static str, count: usize, order: usize,
 
 /// Fixed scalar-value spellings and signatures. By-address GNU spellings
 /// share the same canonical operation IDs in ADDRESS_REGISTRY below.
-pub const REGISTRY: [BuiltinSpec; 42] = [
+pub const REGISTRY: [BuiltinSpec; 43] = [
     BuiltinSpec {
         id: BuiltinId::Ctz32, name: "__builtin_ctz", argument_count: 1,
         memory_order_argument: None, failure_order_argument: None,
@@ -182,6 +185,11 @@ pub const REGISTRY: [BuiltinSpec; 42] = [
         weak_argument: None, lowering: LoweringClass::VarArgsIrRequired,
     },
     BuiltinSpec {
+        id: BuiltinId::BuiltinVaCopy, name: "__builtin_va_copy", argument_count: 2,
+        memory_order_argument: None, failure_order_argument: None,
+        weak_argument: None, lowering: LoweringClass::VarArgsIrRequired,
+    },
+    BuiltinSpec {
         id: BuiltinId::Unreachable, name: "__builtin_unreachable", argument_count: 0,
         memory_order_argument: None, failure_order_argument: None,
         weak_argument: None, lowering: LoweringClass::NoReturnIrRequired,
@@ -212,7 +220,7 @@ pub const REGISTRY: [BuiltinSpec; 42] = [
 pub fn valid_atomic_orders(id: BuiltinId, success: u8, failure: Option<u8>) -> bool {
     if success > 5 { return false; }
     match id {
-        BuiltinId::Ctz32 | BuiltinId::ByteSwap(_) | BuiltinId::BitCount(..) | BuiltinId::BitManip(..) | BuiltinId::Nan(_) | BuiltinId::IsNan | BuiltinId::IsInfSign | BuiltinId::BuiltinVaStart | BuiltinId::BuiltinC23VaStart | BuiltinId::BuiltinVaEnd | BuiltinId::Unreachable | BuiltinId::AtomicIsLockFree => false,
+        BuiltinId::Ctz32 | BuiltinId::ByteSwap(_) | BuiltinId::BitCount(..) | BuiltinId::BitManip(..) | BuiltinId::Nan(_) | BuiltinId::IsNan | BuiltinId::IsInfSign | BuiltinId::BuiltinVaStart | BuiltinId::BuiltinC23VaStart | BuiltinId::BuiltinVaEnd | BuiltinId::BuiltinVaCopy | BuiltinId::Unreachable | BuiltinId::AtomicIsLockFree => false,
         BuiltinId::AtomicLoadN => failure.is_none() && matches!(success, 0|1|2|5),
         BuiltinId::AtomicStoreN => failure.is_none() && matches!(success, 0|3|5),
         BuiltinId::AtomicCompareExchangeN => {
@@ -362,6 +370,10 @@ mod tests {
                 assert_eq!(spec.lowering,LoweringClass::VarArgsIrRequired);
             } else if spec.id==BuiltinId::BuiltinVaEnd {
                 assert_eq!(spec.argument_count,1);
+                assert_eq!(spec.memory_order_argument,None);
+                assert_eq!(spec.lowering,LoweringClass::VarArgsIrRequired);
+            } else if spec.id==BuiltinId::BuiltinVaCopy {
+                assert_eq!(spec.argument_count,2);
                 assert_eq!(spec.memory_order_argument,None);
                 assert_eq!(spec.lowering,LoweringClass::VarArgsIrRequired);
             } else if spec.id==BuiltinId::Unreachable {

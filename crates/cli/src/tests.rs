@@ -2917,3 +2917,32 @@ int f(void) { _Static_assert(sizeof(struct { char c; int i; }) == 8, "block"); r
     assert!(failure.contains("_Static_assert requires an integer constant expression"), "{failure}");
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn cli_va_list_helpers_accept_valid_va_arg_but_reject_invalid_contexts() {
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-va-list-{}-{}.c", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()));
+    let p = path.to_str().unwrap();
+    let accepted = [
+        "typedef __builtin_va_list va_list;\nstatic int first(va_list ap) { return __builtin_va_arg(ap, int); }\nint f(int n, ...) { va_list ap; __builtin_va_start(ap, n); int r = first(ap); __builtin_va_end(ap); return r; }\n",
+        "typedef __builtin_va_list va_list;\nstatic void copy(va_list dest, va_list src) { va_list tmp; __builtin_va_copy(tmp, src); __builtin_va_end(tmp); }\n",
+        "typedef __builtin_va_list va_list;\nstatic int via_ptr(__builtin_va_list *ap) { return __builtin_va_arg(*ap, int); }\n",
+    ];
+    for source in accepted {
+        std::fs::write(&path, source).unwrap();
+        assert!(check(p, None).is_ok(), "unexpected rejection: {source}: {:?}", check(p, None));
+    }
+    let rejected = [
+        ("typedef __builtin_va_list va_list;\nint f(int x) { va_list ap; __builtin_va_start(ap, x); return 0; }\n", "requires a variadic function definition"),
+        ("typedef __builtin_va_list va_list;\nstatic int first(int x) { return __builtin_va_arg(x, int); }\n", "requires a __builtin_va_list"),
+        ("typedef __builtin_va_list va_list;\nvoid f(va_list ap) { va_list copy; __builtin_va_copy(copy, 1); }\n", "requires a __builtin_va_list"),
+    ];
+    for (source, message) in rejected {
+        std::fs::write(&path, source).unwrap();
+        let failure = check(p, None).unwrap_err();
+        assert!(failure.contains(message), "unexpected failure: {source}: {failure}");
+    }
+    std::fs::remove_file(path).unwrap();
+}
