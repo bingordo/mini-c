@@ -1043,6 +1043,104 @@ int f(int p __attribute__((unused)),
 
     #[cfg(feature = "internal-cpp")]
     #[test]
+    fn internal_cpp_malformed_macro_invocations_fail_like_cc() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-malformed-invocations-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wrong_arity = dir.join("wrong_arity.c");
+        std::fs::write(
+            &wrong_arity,
+            "#define INC(x) ((x)+1)\n\
+             int INC;\n\
+             int read_value(void) { return INC(1,2); }\n",
+        ).unwrap();
+        let unclosed = dir.join("unclosed.c");
+        std::fs::write(
+            &unclosed,
+            "#define F(x) x\nint F;\nint read_value(void) { return F(1",
+        ).unwrap();
+        let bad_commas = dir.join("bad_commas.c");
+        std::fs::write(
+            &bad_commas,
+            "#define F(a,b) 0\nint F;\nint a(void) { return F(1,2,3); }\n",
+        ).unwrap();
+        let bad_zero = dir.join("bad_zero.c");
+        std::fs::write(
+            &bad_zero,
+            "#define F() 0\nint F;\nint a(void) { return F(,); }\n",
+        ).unwrap();
+        let valid_edges = dir.join("valid_edges.c");
+        std::fs::write(
+            &valid_edges,
+            concat!(
+                "#define EMPTY(x) 1\n",
+                "#define JOIN(a,b) a b\n",
+                "#define ZERO() 17\n",
+                "#define VAR(...) 8\n",
+                "int g JOIN(,);\n",
+                "int a = EMPTY();\n",
+                "int b = EMPTY(/**/);\n",
+                "int c = ZERO();\n",
+                "int d = ZERO( );\n",
+                "int e = JOIN(,2);\n",
+                "int f = JOIN(1,);\n",
+                "int h = VAR();\n",
+                "int i = VAR(1,2,3);\n",
+                "int j = VAR(,);\n",
+            ),
+        ).unwrap();
+
+        let args = vec![OsString::from("-E"), OsString::from("-nostdinc")];
+        let internal = preprocess::Config { executable: "internal".into(), args: args.clone() };
+        let streamed = preprocess::Config {
+            executable: "internal-stream".into(), args: args.clone(),
+        };
+        let cc = preprocess::Config {
+            executable: "cc".into(),
+            args: vec![
+                OsString::from("-E"),
+                OsString::from("-std=c11"),
+                OsString::from("-pedantic-errors"),
+            ],
+        };
+        let host_cc = std::process::Command::new(&cc.executable)
+            .arg("--version").output().is_ok();
+        for (label, config) in [("internal", &internal), ("internal-stream", &streamed)] {
+            let error = check(wrong_arity.to_str().unwrap(), Some(config))
+                .expect_err("wrong arity must fail CLI check");
+            assert!(error.contains("argument slots"), "{label} wrong arity: {error}");
+            let error = check(unclosed.to_str().unwrap(), Some(config))
+                .expect_err("unterminated invocation must fail CLI check");
+            assert!(error.contains("unterminated macro invocation"), "{label} unclosed: {error}");
+            for (name, path) in [("bad_commas", &bad_commas), ("bad_zero", &bad_zero)] {
+                let error = check(path.to_str().unwrap(), Some(config))
+                    .expect_err("bad comma/zero-arity invocation must fail CLI check");
+                assert!(error.contains("argument slots"), "{label} {name}: {error}");
+            }
+            let result = check(valid_edges.to_str().unwrap(), Some(config));
+            assert!(result.is_ok(), "{label} valid edges: {result:?}");
+        }
+        if host_cc {
+            for (name, path) in [
+                ("wrong_arity", &wrong_arity),
+                ("unclosed", &unclosed),
+                ("bad_commas", &bad_commas),
+                ("bad_zero", &bad_zero),
+            ] {
+                let result = preprocess::file(path, &cc);
+                assert!(result.is_err(), "host cc accepted malformed invocation {name}: {result:?}");
+            }
+            assert!(preprocess::file(&valid_edges, &cc).is_ok());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "internal-cpp")]
+    #[test]
     fn internal_cpp_line_filename_escapes_preserve_file_builtin_and_diagnostics() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let dir = std::env::temp_dir().join(format!(

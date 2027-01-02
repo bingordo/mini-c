@@ -319,6 +319,29 @@ int answer = HEADER_VALUE + FEATURE;
 }
 
 #[test]
+fn macro_invocation_empty_and_zero_parameter_edges_match_reference() {
+    compare(r#"
+#define EMPTY(x) 1
+#define JOIN(a,b) a b
+#define ZERO() 17
+#define VAR(...) 8
+int a = EMPTY();
+int b = EMPTY(/**/);
+int c = ZERO();
+int d = ZERO( );
+int e = JOIN(,2);
+int f = JOIN(1,);
+int g JOIN(,);
+int h = VAR();
+int i = VAR(1,2,3);
+int j = VAR(,);
+int k = EMPTY
+(
+);
+"#, &[]);
+}
+
+#[test]
 fn multiline_function_macros_and_variadics() {
     compare(r#"
 #define ADD(a,b) ((a)+(b))
@@ -849,10 +872,16 @@ fn macro_and_directive_constraints_are_diagnosed() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("bad.c");
     for (source, diagnostic) in [
+        ("#define INC(x) ((x)+1)\nint INC;\nint read_value(void) { return INC(1,2); }\n", "argument slots"),
         ("#define F(a,b) a+b\nF(1)\n", "argument slots"),
         ("#define F(a) a\nF(1,2)\n", "argument slots"),
+        ("#define F(a,b) a+b\nF(1,2,3)\n", "argument slots"),
         ("#define F() 1\nF(1)\n", "argument slots"),
+        ("#define F() 1\nF(,)\n", "argument slots"),
         ("#define F(a) a\nF(1\n", "unterminated macro invocation"),
+        ("#define F(a) a\nF(\n", "unterminated macro invocation"),
+        ("#define F(a) a\nF((1)\n", "unterminated macro invocation"),
+        ("#define F(a) a\n#if F(1,2)\n#endif\n", "argument slots"),
         ("#define F(x) ## x\n", "cannot begin or end"),
         ("#define F(x) x ##\n", "cannot begin or end"),
         ("#define F(x) # y\n", "must be followed by a macro parameter"),

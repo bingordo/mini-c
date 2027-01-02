@@ -3824,6 +3824,82 @@ ID( beta));
     }
 
     #[test]
+    fn malformed_macro_invocations_diagnose_and_keep_recovery_identifier() {
+        let src = concat!(
+            "#define INC(x) ((x)+1)\n",
+            "int INC;\n",
+            "int read_value(void) { return INC(1,2); }\n",
+        );
+        let (mut sess, id, cap) = seed(src);
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        assert_eq!(
+            joined_text(&pp, &out),
+            "intINC;intread_value(void){returnINC;}",
+            "malformed invocation must recover as the bare macro name"
+        );
+        let diags: Vec<_> = cap.diagnostics().into_iter()
+            .filter(|d| d.level == Level::Error)
+            .collect();
+        assert_eq!(diags.len(), 1, "expected one arity diagnostic: {diags:?}");
+        assert!(diags[0].message.contains("argument slots"), "{:?}", diags[0]);
+        assert!(
+            diags[0].labels.iter().any(|label| label.primary && label.span.file == id),
+            "diagnostic must locate the invocation: {:?}",
+            diags[0]
+        );
+
+        for (source, message, expected) in [
+            ("#define F(x) x\nF(1", "unterminated macro invocation", "F"),
+            ("#define F(x) x\nF((1)", "unterminated macro invocation", "F"),
+            ("#define F() 0\nF(,)\n", "argument slots", "F"),
+            ("#define F(a,b) 0\nF(1,2,3)\n", "argument slots", "F"),
+        ] {
+            let (mut sess, id, cap) = seed(source);
+            let mut pp = Preprocessor::new(&mut sess);
+            let out = pp.run(id);
+            assert_eq!(joined_text(&pp, &out), expected, "{source:?}");
+            let diags: Vec<_> = cap.diagnostics().into_iter()
+                .filter(|d| d.level == Level::Error)
+                .collect();
+            assert_eq!(diags.len(), 1, "{source:?}: {diags:?}");
+            assert!(diags[0].message.contains(message), "{source:?}: {:?}", diags[0]);
+            assert!(
+                diags[0].labels.iter().any(|label| label.primary && label.span.file == id),
+                "{source:?}: diagnostic must be located in the source"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_empty_arguments_and_zero_parameter_macro_edges_preprocess() {
+        let src = concat!(
+            "#define EMPTY(x) 0 x\n",
+            "#define JOIN(a,b) a b\n",
+            "#define ZERO() 17\n",
+            "#define VAR(...) 8\n",
+            "int a = EMPTY();\n",
+            "int b = EMPTY(/**/);\n",
+            "int c = ZERO();\n",
+            "int d = ZERO( );\n",
+            "int e = JOIN(,2);\n",
+            "int f = JOIN(1,);\n",
+            "int g JOIN(,);\n",
+            "int h = VAR();\n",
+            "int i = VAR(1,2,3);\n",
+            "int j = VAR(,);\n",
+        );
+        let (mut sess, id, cap) = seed(src);
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+        assert_eq!(
+            joined_text(&pp, &out),
+            "inta=0;intb=0;intc=17;intd=17;inte=2;intf=1;intg;inth=8;inti=8;intj=8;"
+        );
+        assert!(cap.diagnostics().is_empty(), "valid edges diagnosed: {:?}", cap.diagnostics());
+    }
+
+    #[test]
     fn run_blocks_self_recursion_with_hide_set() {
         // Acceptance (§): `#define FOO FOO` / `FOO` → literal `FOO`.
         let (mut sess, id, cap) = seed("#define FOO FOO\nFOO\n");

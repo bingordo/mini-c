@@ -142,6 +142,32 @@ pub fn start(path: &Path, args: &[OsString]) -> Result<TokenStream, String> {
     })
 }
 
+fn format_error_diagnostics(
+    pp: &rcc_preprocess::Preprocessor<'_>,
+    captured: &rcc_errors::CaptureEmitter,
+) -> Result<Vec<String>, String> {
+    let map = pp.session.source_map.read()
+        .map_err(|e| format!("internal source map lock poisoned: {e}"))?;
+    Ok(captured.diagnostics().into_iter()
+        .filter(|d| matches!(d.level, Level::Error | Level::Bug))
+        .map(|d| {
+            let location = d.labels.iter().find(|label| label.primary)
+                .or_else(|| d.labels.first())
+                .and_then(|label| {
+                    if label.span.file.0 == u32::MAX { return None; }
+                    let name = pp.line_overrides.effective_file(
+                        &map, label.span.file, label.span.lo,
+                    );
+                    let line = pp.line_overrides.effective_line(
+                        &map, label.span.file, label.span.lo,
+                    );
+                    Some(format!("{}:{line}: ", map.file(name).name.display()))
+                }).unwrap_or_default();
+            format!("{location}{}", d.message)
+        })
+        .collect())
+}
+
 fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
     -> Result<(), String>
 {
@@ -170,6 +196,23 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
 
     pp.run_with_context_sink(root, &mut |context, chunk| {
         if output_error.is_some() || disconnected {
+            context.request_cancel();
+            return;
+        }
+        // A malformed macro invocation can emit a recovery identifier that
+        // makes a streaming parser fail before it reaches the trailing
+        // preprocessor error. Report newly captured errors before any
+        // recovery tokens from this chunk so the real diagnostic is retained.
+        let errors = match format_error_diagnostics(context, &captured) {
+            Ok(errors) => errors,
+            Err(error) => {
+                output_error = Some(error);
+                context.request_cancel();
+                return;
+            }
+        };
+        if !errors.is_empty() {
+            output_error = Some(errors.join("\n"));
             context.request_cancel();
             return;
         }
@@ -296,27 +339,7 @@ fn produce(path: &Path, args: &[OsString], sender: &mpsc::SyncSender<Message>)
     if let Some(error) = output_error {
         return Err(error);
     }
-    let errors: Vec<String> = {
-        let map = pp.session.source_map.read()
-            .map_err(|e| format!("internal source map lock poisoned: {e}"))?;
-        captured.diagnostics().into_iter()
-            .filter(|d| matches!(d.level, Level::Error | Level::Bug))
-            .map(|d| {
-                let location = d.labels.iter().find(|label| label.primary)
-                    .or_else(|| d.labels.first())
-                    .and_then(|label| {
-                        if label.span.file.0 == u32::MAX { return None; }
-                        let name = pp.line_overrides.effective_file(
-                            &map, label.span.file, label.span.lo,
-                        );
-                        let line = pp.line_overrides.effective_line(
-                            &map, label.span.file, label.span.lo,
-                        );
-                        Some(format!("{}:{line}: ", map.file(name).name.display()))
-                    }).unwrap_or_default();
-                format!("{location}{}", d.message)
-            }).collect()
-    };
+    let errors = format_error_diagnostics(&pp, &captured)?;
     if !errors.is_empty() {
         return Err(errors.join("\n"));
     }

@@ -1784,6 +1784,75 @@ mod tests {
     }
 
     #[test]
+    fn malformed_invocations_diagnose_and_recover_bare_macro_name() {
+        let (mut sess, cap) = session_with_capture();
+        let mut macros = MacroTable::default();
+        install_fn(&mut sess, &mut macros, "INC", &["x"], "((x)+1)");
+
+        let (call_file, line) = tok_line(&mut sess, "call", "INC(1,2)\n");
+        let out = run_expand(&mut sess, &macros, line);
+        assert_eq!(pp(&sess, &out), "INC");
+        let diags = cap.diagnostics();
+        assert_eq!(diags.len(), 1, "expected one arity diagnostic: {diags:?}");
+        assert_eq!(diags[0].level, Level::Error);
+        assert!(diags[0].message.contains("argument slots"), "{:?}", diags[0].message);
+        let primary = diags[0].labels.iter().find(|label| label.primary)
+            .expect("arity diagnostic has a primary label");
+        assert_eq!(primary.span.file, call_file);
+        assert!(primary.span.lo.0 < primary.span.hi.0, "primary span must locate invocation");
+        assert!(diags[0].labels.iter().any(|label| !label.primary), "definition label missing");
+
+        for (source, message) in [
+            ("INC(1", "unterminated macro invocation"),
+            ("INC((1)", "unterminated macro invocation"),
+            ("INC(1,2,3)", "argument slots"),
+        ] {
+            let (mut sess, cap) = session_with_capture();
+            let mut macros = MacroTable::default();
+            install_fn(&mut sess, &mut macros, "INC", &["x"], "((x)+1)");
+            let (call_file, line) = tok_line(&mut sess, "call", &format!("{source}\n"));
+            let out = run_expand(&mut sess, &macros, line);
+            assert_eq!(pp(&sess, &out), "INC", "recovery token for {source:?}");
+            let diags = cap.diagnostics();
+            assert_eq!(diags.len(), 1, "{source:?}: {diags:?}");
+            assert_eq!(diags[0].level, Level::Error);
+            assert!(diags[0].message.contains(message), "{source:?}: {:?}", diags[0].message);
+            assert!(
+                diags[0].labels.iter().any(|label| label.primary && label.span.file == call_file),
+                "{source:?}: diagnostic must be located in the call file"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_empty_argument_and_zero_parameter_macro_edges() {
+        let (mut sess, cap) = session_with_capture();
+        let mut macros = MacroTable::default();
+        install_fn(&mut sess, &mut macros, "EMPTY", &["x"], "0 x");
+        install_fn(&mut sess, &mut macros, "JOIN", &["a", "b"], "a b");
+        install_fn(&mut sess, &mut macros, "ZERO", &[], "17");
+        install_fn_variadic(&mut sess, &mut macros, "VAR", &[], "8");
+
+        for (source, expected) in [
+            ("EMPTY()\n", "0"),
+            ("EMPTY( )\n", "0"),
+            ("JOIN(,2)\n", "2"),
+            ("JOIN(1,)\n", "1"),
+            ("JOIN(,)\n", ""),
+            ("ZERO()\n", "17"),
+            ("ZERO( )\n", "17"),
+            ("VAR()\n", "8"),
+            ("VAR(,)\n", "8"),
+            ("VAR(1,2,3)\n", "8"),
+        ] {
+            let (_file, line) = tok_line(&mut sess, "call", source);
+            let out = run_expand(&mut sess, &macros, line);
+            assert_eq!(pp(&sess, &out), expected, "{source:?}");
+        }
+        assert!(cap.diagnostics().is_empty(), "valid edges must not diagnose: {:?}", cap.diagnostics());
+    }
+
+    #[test]
     fn nested_parens_in_call_collect_one_arg() {
         // `#define F(x) x` / `F((a, b))` → expands to `(a, b)` (ONE arg).
         let mut sess = fresh_session();
