@@ -1550,7 +1550,26 @@ pub fn compile_source_diagnostic(source: &str) -> std::result::Result<Vec<u8>, C
 }
 
 pub fn compile_source_diagnostic_with_mode(source:&str, mode:mini_c_syntax::parser::GnuExtensions)->std::result::Result<Vec<u8>,CompileError> {
-    let mut parser = Parser::new(source).with_gnu_extensions(mode);
+    // Keep expression spans off the normal successful compilation path. On a
+    // frontend diagnostic, replay with span-aware parsing so every caller sees
+    // the offending expression range regardless of warning rechecks.
+    match compile_source_diagnostic_inner(source, mode, false) {
+        Err(CompileError::Diagnostic(first)) => match compile_source_diagnostic_inner(source, mode, true) {
+            Err(error) => Err(error),
+            Ok(_) => Err(CompileError::Diagnostic(first)),
+        },
+        result => result,
+    }
+}
+
+fn compile_source_diagnostic_inner(
+    source:&str, mode:mini_c_syntax::parser::GnuExtensions, expression_spans: bool,
+) -> std::result::Result<Vec<u8>,CompileError> {
+    let mut parser = if expression_spans {
+        Parser::new_with_spans(source)
+    } else {
+        Parser::new(source)
+    }.with_gnu_extensions(mode);
     let mut checker = Checker::new(Target::default())
         .map_err(CompileError::Diagnostic)?;
     checker.set_pack_policy(mini_c_syntax::pack::SourcePackPolicy::from_preprocessed(source));

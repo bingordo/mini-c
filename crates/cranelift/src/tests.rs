@@ -62,6 +62,91 @@
         assert!(rendered.contains("raw.c:1:"), "{rendered}");
     }
 
+    fn semantic_error_without_warning_recheck(
+        filename: &str, source: &str, preprocessed: bool, origins: &TokenOrigins,
+    ) -> String {
+        let error = compile_source_diagnostic_with_mode(source, GnuExtensions::Enabled)
+            .expect_err("semantic error expected");
+        format_compiler_error(filename, source, preprocessed, origins, error)
+    }
+
+    fn semantic_error_with_warning_recheck(
+        filename: &str, source: &str, preprocessed: bool, origins: &TokenOrigins,
+    ) -> String {
+        let mut policy = WarningPolicy::default();
+        policy.apply_flag("-Wshadow").unwrap();
+        let error = format_semantic_warnings_mode(
+            filename, source, preprocessed, origins, &policy, GnuExtensions::Enabled,
+        ).expect_err("semantic error expected in warning recheck");
+        format_compiler_error(
+            filename, source, preprocessed, origins, CompileError::Diagnostic(error),
+        )
+    }
+
+    #[test]
+    fn native_semantic_diagnostic_locations_match_with_and_without_warnings() {
+        let source = "int f(void) {\n    return missing_name;\n}\n";
+        let fast = semantic_error_without_warning_recheck(
+            "raw.c", source, false, &TokenOrigins::default(),
+        );
+        let warned = semantic_error_with_warning_recheck(
+            "raw.c", source, false, &TokenOrigins::default(),
+        );
+        assert_eq!(fast, warned);
+        assert!(fast.starts_with("raw.c:2:12: error[T0105]"), "{fast}");
+        assert!(fast.contains("2 |     return missing_name;"), "{fast}");
+        assert!(fast.contains("^~~~~~~~~~~~"), "{fast}");
+    }
+
+    #[test]
+    fn native_line_marker_diagnostic_locations_match_with_and_without_warnings() {
+        let source = "# 1 \"top.c\"\n# 8 \"headers/thing.h\" 1\n\
+                      int f(void) {\n    return missing_name;\n}\n";
+        let fast = semantic_error_without_warning_recheck(
+            "input.c", source, true, &TokenOrigins::default(),
+        );
+        let warned = semantic_error_with_warning_recheck(
+            "input.c", source, true, &TokenOrigins::default(),
+        );
+        assert_eq!(fast, warned);
+        assert!(fast.starts_with("headers/thing.h:9: error[T0105]"), "{fast}");
+    }
+
+    #[cfg(feature = "internal-cpp")]
+    #[test]
+    fn native_macro_origin_diagnostic_locations_match_with_and_without_warnings() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-object-diagnostic-origins-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let include = dir.join("include");
+        std::fs::create_dir_all(&include).unwrap();
+        let header = include.join("values.h");
+        std::fs::write(&header, "#define BROKEN missing_name\n").unwrap();
+        let source_path = dir.join("source.c");
+        std::fs::write(&source_path,
+            "#include \"values.h\"\nint f(void) {\n    return BROKEN;\n}\n").unwrap();
+        let config = preprocess::Config {
+            executable: "internal".into(),
+            args: vec![
+                std::ffi::OsString::from("-E"),
+                std::ffi::OsString::from("-nostdinc"),
+                std::ffi::OsString::from(format!("-I{}", include.display())),
+            ],
+        };
+        let (source, origins) = preprocess::file_with_origins(&source_path, &config).unwrap();
+        let fast = semantic_error_without_warning_recheck(
+            source_path.to_str().unwrap(), &source, true, &origins,
+        );
+        let warned = semantic_error_with_warning_recheck(
+            source_path.to_str().unwrap(), &source, true, &origins,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(fast, warned);
+        assert!(fast.starts_with(&format!("{}:1:16: error[T0105]", header.display())), "{fast}");
+        assert!(fast.contains("note: in expansion of macro 'BROKEN'"), "{fast}");
+    }
+
     #[test]
     fn native_driver_forwards_language_standard_to_shared_cpp_config() {
         for executable in ["internal", "cc"] {
