@@ -140,8 +140,9 @@ impl CType {
             Self::Atomic(inner) => matches!(inner.unqualified(),
                 Self::Struct { .. } | Self::Union { .. }) || inner.contains_atomic_aggregate(),
             Self::Qualified(inner) | Self::Volatile(inner) |
-            Self::Pointer(inner) | Self::Array(inner, _) | Self::VariableArray(inner, _) =>
+            Self::Array(inner, _) | Self::VariableArray(inner, _) =>
                 inner.contains_atomic_aggregate(),
+            Self::Pointer(_) => false,
             Self::UnprototypedFunction { result } => result.contains_atomic_aggregate(),
             Self::Function { result, params } | Self::VariadicFunction { result, params } =>
                 result.contains_atomic_aggregate() || params.iter().any(Self::contains_atomic_aggregate),

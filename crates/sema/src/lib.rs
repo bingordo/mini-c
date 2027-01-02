@@ -901,17 +901,23 @@ impl Checker {
         if !matches!(base.unqualified(), CType::Integer { .. } | CType::Pointer(_)) {
             // A complete one-byte aggregate has no extra alignment or
             // representation rounding in the current target data models.
-            // Larger atomics need a target-specific atomic layout contract.
+            // A complete 16-byte aggregate without nested atomics is admitted
+            // for pointer transport and __atomic_compare_exchange_n; all other
+            // storage/access uses remain gated by saw_atomic_aggregate.
             if matches!(base.unqualified(), CType::Struct { .. } | CType::Union { .. })
-                && base.size_bytes(self.target) == Some(1)
-                && base.align_bytes(self.target) == Some(1)
                 && !base.contains_atomic()
+                && ((base.size_bytes(self.target) == Some(1)
+                    && base.align_bytes(self.target) == Some(1))
+                    || (base.size_bytes(self.target) == Some(16)
+                        && base
+                            .align_bytes(self.target)
+                            .is_some_and(u64::is_power_of_two)))
             {
                 self.saw_atomic_aggregate.set(true);
                 return Ok(base.with_atomic());
             }
             return Err(type_error(span,
-                "C11 _Atomic requires supported scalar or one-byte aggregate layout"));
+                "C11 _Atomic requires supported scalar, one-byte aggregate, or 16-byte aggregate layout"));
         }
         let bytes=base.size_bytes(self.target)
             .ok_or_else(||type_error(span,"C11 _Atomic requires complete scalar storage"))?;
@@ -3980,7 +3986,20 @@ impl Checker {
                         "{} requires a pointer to a scalar object", spec.name)));
                 };
                 let pointer=matches!(pointee.unqualified(),CType::Pointer(_));
-                let (bytes,alignment)=self.atomic_object_layout(pointee,spec.name,span)?;
+                let (bytes,alignment)=if spec.id==A::AtomicCompareExchangeN && !by_address
+                    && pointee.is_atomic()
+                    && matches!(pointee.unqualified(), CType::Struct { .. } | CType::Union { .. })
+                    && !pointee.unqualified().contains_atomic()
+                    && pointee.size_bytes(self.target) == Some(16)
+                {
+                    let align=pointee.align_bytes(self.target)
+                        .and_then(|a| u8::try_from(a).ok())
+                        .filter(|a| a.is_power_of_two())
+                        .ok_or_else(|| type_error(span, "unsupported atomic aggregate alignment"))?;
+                    (16, align)
+                } else {
+                    self.atomic_object_layout(pointee,spec.name,span)?
+                };
                 if pointer && matches!(spec.id,A::AtomicFetchAnd|A::AtomicFetchOr|A::AtomicFetchXor) {
                     return Err(type_error(span,"atomic bitwise fetch requires an integer object"));
                 }

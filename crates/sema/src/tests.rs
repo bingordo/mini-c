@@ -4879,9 +4879,44 @@ fn atomic_single_byte_aggregate_declarations_are_layout_checked() {
         "typedef _Atomic struct { _Bool value; } Flag; Flag object;",
         "typedef _Atomic struct { _Bool value; } Flag; int f(void){Flag object;return 0;}",
         "typedef _Atomic struct { _Bool value; } Flag; int f(Flag *p){return p->value;}",
-        "typedef _Atomic struct { _Bool value; } Flag; extern _Bool test(volatile Flag *); int f(void){return test(0);}",
     ] {
         assert!(check(source).is_err(), "unsupported atomic aggregate admitted: {source}");
+    }
+    check("typedef _Atomic struct { _Bool value; } Flag; extern _Bool test(volatile Flag *); int f(void){return test(0);}")
+        .expect("pointer transport to an atomic aggregate parameter is not an atomic access");
+}
+
+#[test]
+fn atomic_sixteen_byte_aggregate_admits_only_compare_exchange_n() {
+    let prefix = "typedef struct { unsigned long lo, hi; } uint128_t;";
+    let ok = format!(
+        "{prefix} _Bool cas(uint128_t *p, uint128_t exp, uint128_t des) {{ \
+         return __atomic_compare_exchange_n((uint128_t _Atomic *)p, &exp, des, 0, 5, 5); }}"
+    );
+    let items = check(&ok).expect("16-byte _Atomic struct CAS should be accepted");
+    let CheckedItem::Function(f) = &items[1] else { panic!("function") };
+    assert_eq!(f.name, "cas");
+    let rejected = [
+        ("uint128_t _Atomic g;", "atomic aggregate storage or executable use requires backend support"),
+        ("void f(void){ uint128_t _Atomic local; }", "atomic aggregate storage or executable use requires backend support"),
+        ("void f(uint128_t _Atomic *p){ *p; }", "atomic aggregate storage or executable use requires backend support"),
+        ("void f(uint128_t _Atomic *p, uint128_t v){ *p = v; }", "atomic aggregate storage or executable use requires backend support"),
+        ("unsigned long f(uint128_t _Atomic *p){ return p->lo; }", "member access of atomic aggregate is unsupported"),
+        ("void f(uint128_t _Atomic *p){ __atomic_load_n(p, 5); }", "requires an integer object or data pointer object"),
+        ("void f(uint128_t _Atomic *p, uint128_t v){ __atomic_store_n(p, v, 5); }", "requires an integer object or data pointer object"),
+        ("void f(uint128_t _Atomic *p, uint128_t v){ __atomic_exchange_n(p, v, 5); }", "requires an integer object or data pointer object"),
+        ("void f(uint128_t _Atomic *p, uint128_t *e, uint128_t *d){ __atomic_compare_exchange(p, e, d, 0, 5, 5); }", "requires an integer object or data pointer object"),
+        ("void f(uint128_t _Atomic *p){ __atomic_c11_is_lock_free(p); }", "requires an integer object or data pointer object"),
+        ("void f(uint128_t *p, uint128_t *e, uint128_t d){ __atomic_compare_exchange_n(p, e, d, 0, 5, 5); }", "requires an integer object or data pointer object"),
+        ("void f(const uint128_t _Atomic *p, uint128_t *e, uint128_t d){ __atomic_compare_exchange_n(p, e, d, 0, 5, 5); }", "requires a writable scalar object"),
+        ("void f(uint128_t _Atomic *p, const uint128_t *e, uint128_t d){ __atomic_compare_exchange_n(p, e, d, 0, 5, 5); }", "matching writable scalar type"),
+        ("typedef struct { _Atomic unsigned long lo; unsigned long hi; } Bad; typedef _Atomic(Bad) ABad;", "C11 _Atomic requires supported scalar, one-byte aggregate, or 16-byte aggregate layout"),
+        ("typedef struct { unsigned long a, b, c; } S24; typedef _Atomic(S24) AS24;", "C11 _Atomic requires supported scalar, one-byte aggregate, or 16-byte aggregate layout"),
+    ];
+    for (body, expected) in rejected {
+        let source = format!("{prefix}{body}");
+        let err = check(&source).expect_err(&format!("unsupported 16-byte atomic admitted: {source}"));
+        assert!(err.message.contains(expected), "{source}: {err:?}");
     }
 }
 
