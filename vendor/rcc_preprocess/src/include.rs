@@ -27,13 +27,6 @@ use crate::guard::detect_guard_iter;
 use crate::Preprocessor;
 
 const MAX_INCLUDE_DEPTH: usize = 64;
-// Permit bounded active self-reentry so macro-controlled self-inclusion still
-// works. LibTomMath's `tommath_class.h` needs four active copies of the same
-// file, and TinyCC's `95_bitfields.c` builds a deeper macro-controlled include
-// tree before reaching its terminal `TEST == N` branches. Keep this budget well
-// below the global include-depth limit so fuzz-discovered cycles still stop
-// before they can grow the compiler stack substantially.
-const MAX_SELF_INCLUDE_ACTIVE: usize = 16;
 
 /// Resolve `name` against C99 §6.10.2 search rules.
 ///
@@ -789,47 +782,52 @@ impl Preprocessor<'_> {
             self.loaded_headers.insert(resolved.clone(), new_file);
         }
 
-        if let Some(&active_count) = self.active_includes.get(&new_file) {
-            let finite_self_include = current_file == new_file
-                && active_count < MAX_SELF_INCLUDE_ACTIVE
-                && self.mark_self_include_reentry(current_file);
-            if !finite_self_include {
-                // Ad-hoc guard detection on cycle entry: a header may
-                // be guarded with `#ifndef X / #define X / ... / #endif`
-                // but the guard cache is populated only after the first
-                // inclusion completes. Cross-file mutual inclusion (e.g.
-                // curl.h → multi.h → curl.h) hits this path before the
-                // guard cache is set. If the file does have a guard and
-                // the guard symbol is already defined, the second
-                // inclusion would expand to nothing — silent skip.
-                if !self.include_guards.contains_key(&new_file)
-                    && !self.guard_scanned.contains_key(&new_file) {
-                    let src = self.session.source_map.read().unwrap().file(new_file).src.clone();
-                    let Some(guard) = self.scan_header_fingerprint_bounded(
-                        new_file, &src, true,
-                    ) else {
-                        return;
-                    };
-                    self.guard_scanned.insert(new_file, ());
-                    if let Some(guard) = guard {
-                        self.include_guards.insert(new_file, guard);
-                    }
+        if self.active_includes.contains_key(&new_file) && self.include_depth_budget_exhausted {
+            // Recovery after the include-depth diagnostic must stay linear;
+            // re-processing a branching recursive header under fresh state
+            // would retry exhausted subtrees exponentially.
+            return;
+        }
+        let include_state = self.current_include_state();
+        if self.active_includes.contains_key(&new_file)
+            && self.include_state_already_active(new_file, include_state)
+        {
+            // Ad-hoc guard detection on cycle entry: a header may
+            // be guarded with `#ifndef X / #define X / ... / #endif`
+            // but the guard cache is populated only after the first
+            // inclusion completes. Cross-file mutual inclusion (e.g.
+            // curl.h → multi.h → curl.h) hits this path before the
+            // guard cache is set. If the file does have a guard and
+            // the guard symbol is already defined, the second
+            // inclusion would expand to nothing — silent skip.
+            if !self.include_guards.contains_key(&new_file)
+                && !self.guard_scanned.contains_key(&new_file) {
+                let src = self.session.source_map.read().unwrap().file(new_file).src.clone();
+                let Some(guard) = self.scan_header_fingerprint_bounded(
+                    new_file, &src, true,
+                ) else {
+                    return;
+                };
+                self.guard_scanned.insert(new_file, ());
+                if let Some(guard) = guard {
+                    self.include_guards.insert(new_file, guard);
                 }
-                if let Some(&guard_sym) = self.include_guards.get(&new_file) {
-                    if self.macros.is_defined(guard_sym) {
-                        return;
-                    }
-                }
-                let edge = (current_file, new_file);
-                if !self.diagnosed_include_cycles.contains_key(&edge) {
-                    self.session.handler.emit(&recursive_include_cycle(directive_span, &resolved));
-                    self.diagnosed_include_cycles.insert(edge, ());
-                }
-                return;
             }
+            if let Some(&guard_sym) = self.include_guards.get(&new_file) {
+                if self.macros.is_defined(guard_sym) {
+                    return;
+                }
+            }
+            let edge = (current_file, new_file);
+            if !self.diagnosed_include_cycles.contains_key(&edge) {
+                self.session.handler.emit(&recursive_include_cycle(directive_span, &resolved));
+                self.diagnosed_include_cycles.insert(edge, ());
+            }
+            return;
         }
 
         if self.include_depth >= MAX_INCLUDE_DEPTH {
+            self.include_depth_budget_exhausted = true;
             self.session.handler.emit(&include_depth_exceeded(
                 directive_span,
                 &resolved,
@@ -839,9 +837,11 @@ impl Preprocessor<'_> {
         }
 
         *self.active_includes.entry(new_file).or_insert(0) += 1;
+        self.push_active_include_state(new_file, include_state);
         self.include_depth += 1;
         self.run_with_sink_budget(new_file, emitted_tokens, sink);
         self.include_depth -= 1;
+        self.pop_active_include_state(new_file);
         if let Some(count) = self.active_includes.get_mut(&new_file) {
             *count -= 1;
             if *count == 0 {
@@ -1821,7 +1821,7 @@ mod tests {
     }
 
     #[test]
-    fn child_header_macro_mutation_does_not_unlock_parent_self_include() {
+    fn child_header_macro_mutation_unlocks_only_one_parent_reentry() {
         let (mut sess, cap) = Session::for_test();
         let root = PathBuf::from("__rcc_vfs__");
         let main_path = root.join("main.c");
@@ -1838,10 +1838,13 @@ mod tests {
         let out = Preprocessor::new(&mut sess).run(main_id);
         let text = joined_token_text(&sess, &out);
 
+        // The child's first definition changes macro state, so one parent
+        // re-entry sees real progress. The repeated identical definition makes
+        // no further progress, and the next re-entry repeats an active state.
         assert_eq!(
             text.matches("parent_tail").count(),
-            1,
-            "child macro mutations must not make parent self-inclusion repeat: {text}"
+            2,
+            "state-changing reentry must be bounded once macro state repeats: {text}"
         );
         let diags = cap.diagnostics();
         assert_eq!(diags.len(), 1, "expected one include-cycle diagnostic: {diags:?}");
@@ -1866,9 +1869,10 @@ mod tests {
         let out = Preprocessor::new(&mut sess).run(main_id);
         let text = joined_token_text(&sess, &out);
 
-        assert!(
-            text.matches("after_branching_self_include").count() <= MAX_SELF_INCLUDE_ACTIVE,
-            "branching self-include should be cut to a linear amount of output: {text}"
+        assert_eq!(
+            text.matches("after_branching_self_include").count(),
+            1,
+            "no-progress branching self-include should be cut at the first recursive edge: {text}"
         );
         let diags = cap.diagnostics();
         assert!(
@@ -1918,6 +1922,147 @@ int second;
         assert!(cap.diagnostics().is_empty(), "finite self-include must not diagnose");
         assert!(text.contains("intfirst;"), "first branch missing from {text}");
         assert!(text.contains("intsecond;"), "second branch missing from {text}");
+    }
+
+    #[test]
+    fn cross_file_state_changing_reentry_finishes() {
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            "a.h",
+            "#if PHASE == 0\n\
+             #undef PHASE\n\
+             #define PHASE 1\n\
+             #include \"b.h\"\n\
+             #else\n\
+             int finished;\n\
+             #endif\n",
+        );
+        write_file(tmp.path(), "b.h", "#include \"a.h\"\n");
+        let (text, diagnostics) = run_source(
+            tmp.path(),
+            "main.c",
+            "#define PHASE 0\n#include \"a.h\"\n",
+        );
+        assert!(diagnostics.is_empty(), "unexpected diagnostics: {diagnostics:?}");
+        assert_eq!(text.matches("finished").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn seventeen_step_conditional_self_include_finishes() {
+        let tmp = TempDir::new().unwrap();
+        let mut header = String::new();
+        for step in 0..17 {
+            let keyword = if step == 0 { "#if" } else { "#elif" };
+            header.push_str(&format!(
+                "{keyword} STEP == {step}\n\
+                 #undef STEP\n\
+                 #define STEP {next}\n\
+                 #include \"repeat.h\"\n",
+                next = step + 1,
+            ));
+        }
+        header.push_str("#else\nint finished;\n#endif\n");
+        write_file(tmp.path(), "repeat.h", &header);
+        let (text, diagnostics) = run_source(
+            tmp.path(),
+            "main.c",
+            "#define STEP 0\n#include \"repeat.h\"\n",
+        );
+        assert!(diagnostics.is_empty(), "unexpected diagnostics: {diagnostics:?}");
+        assert_eq!(text.matches("finished").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn state_changing_recursion_stops_at_include_depth_budget() {
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            "counter.h",
+            "#if __COUNTER__ >= 0\n#include \"counter.h\"\n#else\n#error unreachable\n#endif\n",
+        );
+        let (_text, diagnostics) =
+            run_source(tmp.path(), "main.c", "#include \"counter.h\"\n");
+        assert_eq!(diagnostics.len(), 1, "expected one depth diagnostic: {diagnostics:?}");
+        assert!(
+            diagnostics[0].message.contains("include nesting exceeds"),
+            "unextinguished state-changing recursion must hit the resource budget: {:?}",
+            diagnostics[0]
+        );
+        assert!(
+            !diagnostics[0].message.contains("recursive include cycle"),
+            "state-changing recursion is not a no-progress cycle: {:?}",
+            diagnostics[0]
+        );
+    }
+
+    #[test]
+    fn finite_counter_branching_self_include_is_allowed() {
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            "branch.h",
+            "#if __COUNTER__ < 3\n\
+             #include \"branch.h\"\n\
+             #include \"branch.h\"\n\
+             #else\n\
+             int done;\n\
+             #endif\n",
+        );
+        let (text, diagnostics) =
+            run_source(tmp.path(), "main.c", "#include \"branch.h\"\n");
+        assert!(diagnostics.is_empty(), "unexpected diagnostics: {diagnostics:?}");
+        assert_eq!(text.matches("done").count(), 4, "{text}");
+    }
+
+    #[test]
+    fn state_changing_branching_recursion_stops_at_include_depth_budget() {
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            "branch.h",
+            "#if __COUNTER__ >= 0\n\
+             #include \"branch.h\"\n\
+             #include \"branch.h\"\n\
+             #endif\n",
+        );
+        let (_text, diagnostics) =
+            run_source(tmp.path(), "main.c", "#include \"branch.h\"\n");
+        assert_eq!(diagnostics.len(), 1, "expected one depth diagnostic: {diagnostics:?}");
+        assert!(
+            diagnostics[0].message.contains("include nesting exceeds"),
+            "branching state-changing recursion must hit the resource budget: {:?}",
+            diagnostics[0]
+        );
+    }
+
+    #[test]
+    fn state_reverting_toggle_cycle_is_cut_as_no_progress() {
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            "toggle.h",
+            "#if defined(FLIP) && FLIP == 1\n\
+             #undef FLIP\n\
+             #define FLIP 0\n\
+             #include \"toggle.h\"\n\
+             #elif defined(FLIP) && FLIP == 0\n\
+             #undef FLIP\n\
+             #define FLIP 1\n\
+             #include \"toggle.h\"\n\
+             #else\n\
+             #define FLIP 1\n\
+             #include \"toggle.h\"\n\
+             #endif\n",
+        );
+        let (_text, diagnostics) =
+            run_source(tmp.path(), "main.c", "#include \"toggle.h\"\n");
+        assert_eq!(diagnostics.len(), 1, "expected one cycle diagnostic: {diagnostics:?}");
+        assert!(
+            diagnostics[0].message.contains("recursive include cycle"),
+            "returning to an active semantic state is a no-progress cycle: {:?}",
+            diagnostics[0]
+        );
     }
 
     #[test]

@@ -871,6 +871,74 @@ int f(int p __attribute__((unused)),
 
     #[cfg(feature = "internal-cpp")]
     #[test]
+    fn internal_cpp_finite_conditional_include_recursion_matches_cc() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-finite-includes-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.h"),
+            "#if PHASE == 0\n\
+             #undef PHASE\n\
+             #define PHASE 1\n\
+             #include <b.h>\n\
+             #else\n\
+             int finished;\n\
+             #endif\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("b.h"), "#include <a.h>\n").unwrap();
+        let cross_main = dir.join("cross.c");
+        std::fs::write(&cross_main, "#define PHASE 0\n#include <a.h>\n").unwrap();
+
+        let mut repeat = String::new();
+        for step in 0..17 {
+            let keyword = if step == 0 { "#if" } else { "#elif" };
+            repeat.push_str(&format!(
+                "{keyword} STEP == {step}\n\
+                 #undef STEP\n\
+                 #define STEP {next}\n\
+                 #include <repeat.h>\n",
+                next = step + 1,
+            ));
+        }
+        repeat.push_str("#else\nint finished;\n#endif\n");
+        std::fs::write(dir.join("repeat.h"), repeat).unwrap();
+        let repeat_main = dir.join("repeat_main.c");
+        std::fs::write(&repeat_main, "#define STEP 0\n#include <repeat.h>\n").unwrap();
+
+        let args = vec![
+            OsString::from("-E"),
+            OsString::from("-nostdinc"),
+            OsString::from(format!("-I{}", dir.display())),
+        ];
+        let internal = preprocess::Config { executable: "internal".into(), args: args.clone() };
+        let streamed = preprocess::Config {
+            executable: "internal-stream".into(), args: args.clone(),
+        };
+        let cc = preprocess::Config { executable: "cc".into(), args };
+        let host_cc = std::process::Command::new(&cc.executable)
+            .arg("--version").output().is_ok();
+        for (label, config) in [("internal", &internal), ("internal-stream", &streamed)] {
+            for (fixture, path) in [("cross", &cross_main), ("repeat", &repeat_main)] {
+                let result = check(path.to_str().unwrap(), Some(config));
+                assert!(result.is_ok(), "{label} {fixture}: {result:?}");
+            }
+        }
+        if host_cc {
+            for (fixture, path) in [("cross", &cross_main), ("repeat", &repeat_main)] {
+                let result = check(path.to_str().unwrap(), Some(&cc));
+                assert!(result.is_ok(), "host cc {fixture}: {result:?}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "internal-cpp")]
+    #[test]
     fn internal_cpp_line_filename_escapes_preserve_file_builtin_and_diagnostics() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let dir = std::env::temp_dir().join(format!(
