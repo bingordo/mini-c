@@ -4,6 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::{Arc, Mutex, RwLock};
 
+use mini_c_syntax::diag::DiagnosticSeverity;
+
 use ariadne::{Color, Config, IndexType, Label as ALabel, Report, ReportKind};
 
 use crate::diagnostics::{Diagnostic, Level};
@@ -56,10 +58,10 @@ impl StderrEmitter {
         let sm = self.sm.read().unwrap();
         let color = self.should_colorize();
 
-        let kind = match d.level {
-            Level::Error | Level::Bug => ReportKind::Error,
-            Level::Warning => ReportKind::Warning,
-            Level::Note | Level::Help => ReportKind::Advice,
+        let kind = match d.level.severity() {
+            DiagnosticSeverity::Error => ReportKind::Error,
+            DiagnosticSeverity::Warning => ReportKind::Warning,
+            DiagnosticSeverity::Note => ReportKind::Advice,
         };
 
         let primary = d.labels.iter().find(|l| l.primary).unwrap_or(&d.labels[0]);
@@ -115,10 +117,10 @@ impl StderrEmitter {
         let color = self.should_colorize();
         let config = Config::default().with_color(color).with_index_type(IndexType::Byte);
 
-        let kind = match d.level {
-            Level::Error | Level::Bug => ReportKind::Error,
-            Level::Warning => ReportKind::Warning,
-            Level::Note | Level::Help => ReportKind::Advice,
+        let kind = match d.level.severity() {
+            DiagnosticSeverity::Error => ReportKind::Error,
+            DiagnosticSeverity::Warning => ReportKind::Warning,
+            DiagnosticSeverity::Note => ReportKind::Advice,
         };
 
         let primary_file = d.labels.iter().find(|l| l.primary).unwrap_or(&d.labels[0]).span.file;

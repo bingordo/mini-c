@@ -1,6 +1,7 @@
 //! `Handler`: owns emitters and tracks diagnostic counts.
 
 use crate::span::Span;
+use mini_c_syntax::diag::DiagnosticSeverity;
 
 use crate::diagnostics::builder::DiagnosticBuilder;
 use crate::diagnostics::emitter::Emitter;
@@ -88,10 +89,10 @@ impl Handler {
                 return;
             }
         }
-        match d.level {
-            Level::Error | Level::Bug => self.error_count += 1,
-            Level::Warning => self.warning_count += 1,
-            Level::Note | Level::Help => {}
+        match d.level.severity() {
+            DiagnosticSeverity::Error => self.error_count += 1,
+            DiagnosticSeverity::Warning => self.warning_count += 1,
+            DiagnosticSeverity::Note => {}
         }
         self.emitter.emit(d);
     }
@@ -136,6 +137,18 @@ mod tests {
     use super::*;
     use crate::diagnostics::{codes, CaptureEmitter};
     use crate::span::{BytePos, FileId};
+
+    #[test]
+    fn shared_severity_counts_bug_and_help_consistently() {
+        let cap = CaptureEmitter::new();
+        let mut handler = Handler::with_emitter(Box::new(cap.clone()));
+        for level in [Level::Error, Level::Bug, Level::Warning, Level::Note, Level::Help] {
+            DiagnosticBuilder::new(&mut handler, level, "message").emit();
+        }
+        assert_eq!(handler.error_count(), 2);
+        assert_eq!(handler.warning_count(), 1);
+        assert_eq!(cap.diagnostics().len(), 5);
+    }
 
     #[test]
     fn positioned_warning_uses_primary_not_first_secondary_label() {
