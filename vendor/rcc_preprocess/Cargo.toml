@@ -13,7 +13,8 @@ rcc_span = { path = "../rcc_span" }
 rcc_errors = { path = "../rcc_errors" }
 rcc_session = { path = "../rcc_session" }
 rcc_lexer = { path = "../rcc_lexer" }
-rcc_data_structures = { path = "../rcc_data_structures" }
+rustc-hash = "2"
+mini-c-syntax = { path = "../../crates/syntax" }
 
 [dev-dependencies]
 # Existing vendored unit tests use tempfile for include-tree fixtures.

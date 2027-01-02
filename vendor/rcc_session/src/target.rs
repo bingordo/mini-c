@@ -1,11 +1,7 @@
 //! Target triples and target-dependent C ABI facts.
 //!
-//! This crate is intentionally small and dependency-free so low-level crates
-//! such as `rcc_hir` and `rcc_session` can share one target model without
-//! introducing cycles.
-
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
+//! Preprocessor target metadata, formerly the standalone rcc_target crate.
+//! Kept with the session that owns the target configuration.
 
 /// Target triple (LLVM/Clang spelling).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

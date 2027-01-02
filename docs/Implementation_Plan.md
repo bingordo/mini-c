@@ -211,9 +211,9 @@ The *external* M6 milestone did not require a self-contained C preprocessor. The
 [Candidate research](Internal_CPP_Crate_Review.md) identified several
 standalone Rust preprocessing engines. To keep Mini-C independent of other
 compiler frontends, we have introduced an optional `internal-cpp` Cargo
-feature using a **narrow local patch** of the pinned C99
-`rcc_preprocess` engine inside `vendor/rcc_preprocess`. The remaining rcc
-dependencies stay pinned upstream; Mini-C's checked AST, semantic analyzer,
+feature using a locally maintained fork of the C99
+`rcc_preprocess` engine inside `vendor/rcc_preprocess`. The remaining rcc-derived crates are maintained locally;
+Mini-C's checked AST, semantic analyzer,
 backend interfaces and other compiler crates remain independent of rcc/cinrs.
 
 The experimental `--cpp=internal` mode expands macros and headers without

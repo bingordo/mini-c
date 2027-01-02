@@ -44,7 +44,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use rcc_data_structures::FxHashSet;
+use rustc_hash::FxHashSet;
 use rcc_errors::{
     codes::{E0024, E0025, E0026},
     Diagnostic, Handler, Label, Level,

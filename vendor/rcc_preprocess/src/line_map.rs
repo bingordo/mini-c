@@ -52,7 +52,7 @@
 //! same way it does for a real file. No tokens ever originate from
 //! these virtual files, so the empty `src` never gets indexed.
 
-use rcc_data_structures::FxHashMap;
+use rustc_hash::FxHashMap;
 use rcc_span::{BytePos, FileId, SourceMap};
 
 /// One `#line` override installed at a particular physical line.
