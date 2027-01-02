@@ -554,6 +554,8 @@ pub struct Checker {
     warning_policy: WarningPolicy,
     #[cfg(test)]
     builtin_dispatch_entries: usize,
+    #[cfg(test)]
+    shadow_scope_probes: Cell<usize>,
     pack_policy: std::rc::Rc<RefCell<mini_c_syntax::pack::SourcePackPolicy>>,
     // Suppress runtime operator warnings while checking definitely unevaluated operands.
     suppress_operator_warnings: bool,
@@ -577,6 +579,8 @@ impl Checker {
             warning_policy: WarningPolicy::default(),
             #[cfg(test)]
             builtin_dispatch_entries: 0,
+            #[cfg(test)]
+            shadow_scope_probes: Cell::new(0),
             pack_policy: std::rc::Rc::new(RefCell::new(mini_c_syntax::pack::SourcePackPolicy::default())),
             suppress_operator_warnings: false, emitted_warnings: Vec::new(),
             conversion_warnings: RefCell::new(Vec::new()),
@@ -1297,14 +1301,27 @@ impl Checker {
             return Err(Diagnostic::coded(span, DiagnosticCode::SemanticDuplicateDeclaration, format!("duplicate declaration of '{name}'")));
         }
         // Only a genuinely outer binding counts: the current scope is
-        // checked above, and sibling scopes are not visible.
-        let shadows = self.locals.iter().rev().skip(1).any(|s| s.contains_key(name))
-            || self.globals.contains_key(name);
-        if shadows && self.warning_policy.enabled("shadow") {
-            self.emitted_warnings.push(ReportedDiagnostic::warning(
-                Diagnostic::semantic(span, format!("declaration of '{name}' shadows a previous declaration")),
-                "shadow",
-            ));
+        // checked above, and sibling scopes are not visible. Skip the
+        // enclosing-scope walk entirely unless -Wshadow is requested.
+        if self.warning_policy.enabled("shadow") {
+            #[cfg(test)]
+            let mut probes = 0;
+            let local_shadow = self.locals.iter().rev().skip(1).any(|scope| {
+                #[cfg(test)]
+                {
+                    probes += 1;
+                }
+                scope.contains_key(name)
+            });
+            #[cfg(test)]
+            self.shadow_scope_probes.set(self.shadow_scope_probes.get() + probes);
+            let shadows = local_shadow || self.globals.contains_key(name);
+            if shadows {
+                self.emitted_warnings.push(ReportedDiagnostic::warning(
+                    Diagnostic::semantic(span, format!("declaration of '{name}' shadows a previous declaration")),
+                    "shadow",
+                ));
+            }
         }
         // GCC diagnoses unused automatic bindings even when volatile or
         // atomic stores are observable; only linked aliases are exempt here.
