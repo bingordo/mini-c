@@ -397,6 +397,7 @@ fn linux_multiarch_include_names(target: &TargetInfo) -> Vec<String> {
             Arch::X86_64 => Some("x86_64-linux-gnu"),
             Arch::Aarch64 => Some("aarch64-linux-gnu"),
             Arch::I386 => Some("i386-linux-gnu"),
+            Arch::RiscV64(_) | Arch::Wasm32 => None,
         };
         if let Some(name) = debian_name {
             names.push(name.to_owned());

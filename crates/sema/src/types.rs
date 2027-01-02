@@ -641,7 +641,7 @@ pub struct Target {
 
 impl Default for Target {
     fn default() -> Self {
-        Self { char_is_signed: true, int_bits: 32, long_bits: 64, pointer_bits: 64 }
+        Self::from_data_model(mini_c_syntax::target::DataModel::Lp64)
     }
 }
 
@@ -651,7 +651,17 @@ impl Target {
     /// Selecting a checker target does not imply every operation is lowered
     /// by an experimental code generator.
     pub const fn wasm32() -> Self {
-        Self { char_is_signed: true, int_bits: 32, long_bits: 32, pointer_bits: 32 }
+        Self::from_data_model(mini_c_syntax::target::DataModel::Ilp32)
+    }
+
+    // Keep custom checker targets and the existing signed-char policy intact.
+    const fn from_data_model(model: mini_c_syntax::target::DataModel) -> Self {
+        Self {
+            char_is_signed: true,
+            int_bits: model.int_bits(),
+            long_bits: model.long_bits(),
+            pointer_bits: model.pointer_bits(),
+        }
     }
 
     /// Reject width combinations that the checker's natural-size/alignment model
@@ -706,7 +716,8 @@ impl Target {
     }
 
     pub fn bits(self, rank: IntRank) -> u16 {
-        match rank { IntRank::Bool | IntRank::Char => 8, IntRank::Short => 16, IntRank::Int => self.int_bits, IntRank::Long => self.long_bits, IntRank::LongLong => 64 }
+        use mini_c_syntax::target::{CHAR_BITS, LONG_LONG_BITS, SHORT_BITS};
+        match rank { IntRank::Bool | IntRank::Char => CHAR_BITS, IntRank::Short => SHORT_BITS, IntRank::Int => self.int_bits, IntRank::Long => self.long_bits, IntRank::LongLong => LONG_LONG_BITS }
     }
 
     /// Maximum byte extent representable by this target's unsigned-long size_t.

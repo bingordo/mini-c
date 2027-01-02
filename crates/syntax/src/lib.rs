@@ -15,6 +15,7 @@ pub mod source;
 pub mod source_charset;
 pub mod string_literal;
 pub mod stream;
+pub mod target;
 #[path = "grammar.rs"]
 #[allow(clippy::all)]
 pub mod grammar;
