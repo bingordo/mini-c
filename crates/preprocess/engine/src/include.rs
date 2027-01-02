@@ -454,12 +454,10 @@ fn xcrun_sdk_path() -> Option<PathBuf> {
 fn host_compiler_include_dir() -> Option<PathBuf> {
     let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
     let key = (cc, std::env::var_os("PATH"));
-    static CACHE: std::sync::LazyLock<
-        std::sync::Mutex<std::collections::HashMap<
-            (std::ffi::OsString, Option<std::ffi::OsString>),
-            Option<PathBuf>,
-        >>,
-    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    type HostCompilerKey = (std::ffi::OsString, Option<std::ffi::OsString>);
+    type HostCompilerCache = std::collections::HashMap<HostCompilerKey, Option<PathBuf>>;
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<HostCompilerCache>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(HostCompilerCache::new()));
     let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(cached) = cache.get(&key) {
         return cached.clone();

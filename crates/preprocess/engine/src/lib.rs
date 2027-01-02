@@ -90,6 +90,14 @@ pub enum PackPragmaEvent {
     Set(Option<u32>),
 }
 
+// Per-active-file reclamation progress. Keep the frontier and the next
+// check together so callers cannot accidentally mix different source frames.
+#[derive(Default)]
+struct WindowRetirement {
+    retired: usize,
+    check_at: usize,
+}
+
 enum RawSource<'a> {
     Borrowed(crate::lexer::Tokenizer<'a>),
     Streamed(source_reader::SourceReader<io::BufReader<std::fs::File>>),
@@ -426,14 +434,14 @@ impl<'a> Preprocessor<'a> {
     }
 
     fn retire_source_windows(
-        &self, file: FileId, consumed: usize, retired: &mut usize,
-        check_at: &mut usize, cursor: Option<&expand::ExpansionCursor>,
+        &self, file: FileId, consumed: usize, retirement: &mut WindowRetirement,
+        cursor: Option<&expand::ExpansionCursor>,
         cond: &cond_stack::CondStack, invalid_ucn: Option<Span>,
     ) {
-        if consumed < *check_at { return; }
+        if consumed < retirement.check_at { return; }
         let (frontier, next) = self.session.source_map.read().unwrap().file(file).stream_frontier(consumed);
-        *check_at = next.unwrap_or_else(|| frontier.saturating_add(1));
-        if frontier <= *retired { return; }
+        retirement.check_at = next.unwrap_or_else(|| frontier.saturating_add(1));
+        if frontier <= retirement.retired { return; }
         let mut live = Vec::new();
         let mut retain = |span: Span| {
             if span.file == file {
@@ -448,7 +456,7 @@ impl<'a> Preprocessor<'a> {
         if let Some(span) = invalid_ucn { retain(span); }
         if let Some(cursor) = cursor { cursor.visit_live_spans(retain); }
         self.session.source_map.write().unwrap().retire_stream_windows(file, frontier, &live);
-        *retired = frontier;
+        retirement.retired = frontier;
     }
 
     /// Enable invocation traces for subsequently emitted chunks.
@@ -662,8 +670,7 @@ impl<'a> Preprocessor<'a> {
         // A recursive pass of the same physical source may still need
         // its outer scanner's windows. Only the outermost frame retires.
         let retire_source = streaming && !self.include_stack[..self.include_stack.len() - 1].contains(&root);
-        let mut retired = 0;
-        let mut retire_check_at = 0;
+        let mut retirement = WindowRetirement::default();
         // The expansion cursor may look ahead as far as the next directive,
         // but must not consume or execute it until the region is drained.
         let mut next_directive = None;
@@ -699,7 +706,7 @@ impl<'a> Preprocessor<'a> {
                 }
                 if retire_source {
                     if let Some(last) = last_span.get() {
-                        self.retire_source_windows(root, last.hi.0 as usize, &mut retired, &mut retire_check_at, None, &cond, invalid_ucn.get());
+                        self.retire_source_windows(root, last.hi.0 as usize, &mut retirement, None, &cond, invalid_ucn.get());
                     }
                 }
                 // Child include work has reduced the shared budget while
@@ -714,7 +721,7 @@ impl<'a> Preprocessor<'a> {
             if !cond.is_active() || line.is_empty() {
                 if retire_source {
                     if let Some(last) = last_span.get() {
-                        self.retire_source_windows(root, last.hi.0 as usize, &mut retired, &mut retire_check_at, None, &cond, invalid_ucn.get());
+                        self.retire_source_windows(root, last.hi.0 as usize, &mut retirement, None, &cond, invalid_ucn.get());
                     }
                 }
                 continue;
@@ -801,7 +808,7 @@ impl<'a> Preprocessor<'a> {
                 }
                 self.flush_expanded_text_sink(expanded, traces, emitted_tokens, span, sink);
                 if retire_source {
-                    self.retire_source_windows(root, consumed.get(), &mut retired, &mut retire_check_at, Some(&cursor), &cond, invalid_ucn.get());
+                    self.retire_source_windows(root, consumed.get(), &mut retirement, Some(&cursor), &cond, invalid_ucn.get());
                 }
                 if self.expansion_steps.get() > self.expansion_step_limit {
                     self.halted = true;
@@ -812,7 +819,6 @@ impl<'a> Preprocessor<'a> {
         self.account_stream_bytes(root, streamed_bytes.get(), &mut accounted_bytes);
         self.account_stream_scan(scanned.get(), &mut accounted, last_span.get());
 
-        drop(ls);
         self.emit_lex_diagnostics(&pending_diagnostics);
         if let Some(error) = raw.take_error() {
             if !self.halted {
