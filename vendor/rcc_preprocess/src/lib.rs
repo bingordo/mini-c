@@ -3806,6 +3806,44 @@ ID( beta));
     }
 
     #[test]
+    fn token_spans_keep_logical_lines_across_blanks_and_inactive_groups() {
+        let src = "int a;\n\n\nint b;\n#if 0\nint skipped;\n#endif\nint c;\n";
+        let (mut sess, id, cap) = seed(src);
+        let mut pp = Preprocessor::new(&mut sess);
+        let mut seen: Vec<(String, u32)> = Vec::new();
+        pp.run_with_context_sink(id, &mut |context, chunk| {
+            let map = context.session.source_map.read().unwrap();
+            for token in chunk {
+                if matches!(
+                    token.kind,
+                    PpTokenKind::Whitespace | PpTokenKind::Newline | PpTokenKind::Eof
+                ) {
+                    continue;
+                }
+                let text = {
+                    let file = map.file(token.span.file);
+                    file.src[token.span.lo.0 as usize..token.span.hi.0 as usize].to_string()
+                };
+                let line = context.line_overrides.effective_line(
+                    &map, token.span.file, token.span.lo,
+                );
+                seen.push((text, line));
+            }
+        });
+        assert!(cap.diagnostics().is_empty(), "{:?}", cap.diagnostics());
+        assert_eq!(
+            seen.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(),
+            ["int", "a", ";", "int", "b", ";", "int", "c", ";"]
+        );
+        for (name, expected_line) in [("a", 1), ("b", 4), ("c", 8)] {
+            let line = seen.iter().find(|(text, _)| text == name)
+                .map(|(_, line)| *line)
+                .unwrap_or_else(|| panic!("missing token {name}"));
+            assert_eq!(line, expected_line, "{name}");
+        }
+    }
+
+    #[test]
     fn run_expands_function_like_macro_invocation_across_lines() {
         // C99 macro invocation argument lists are token sequences, not
         // single physical lines. zlib's `Assert(a,\n"msg")` relies on
