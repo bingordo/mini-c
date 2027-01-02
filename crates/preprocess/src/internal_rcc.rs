@@ -932,6 +932,156 @@ mod tests {
     }
 
     #[test]
+    fn include_next_search_origin_matches_cc_in_batch_and_stream() {
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-include-next-origin-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a");
+        let b = dir.join("b");
+        let c = dir.join("c");
+        let src = dir.join("src");
+        let src2 = dir.join("src2");
+        for path in [a.join("sub").join("deep"), b.clone(), c.clone(), src.join("sub"), src2.clone()] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(
+            a.join("sub").join("wrapper.h"),
+            "#ifndef WRAPPER_H\n#define WRAPPER_H\n#include_next <target.h>\nint from_wrapper;\n#endif\n",
+        ).unwrap();
+        std::fs::write(
+            a.join("target.h"),
+            "#ifndef TARGET_H\n#define TARGET_H\nint wrong_root;\n#endif\n",
+        ).unwrap();
+        std::fs::write(
+            b.join("target.h"),
+            "#ifndef TARGET_H\n#define TARGET_H\nint correct_next_root;\n#endif\n",
+        ).unwrap();
+        let subdir_root = src.join("subdir.c");
+        std::fs::write(&subdir_root, "#include <sub/wrapper.h>\n#include <sub/wrapper.h>\n").unwrap();
+
+        std::fs::write(
+            a.join("sub").join("deep").join("chain_wrap.h"),
+            "#include_next <chain_mid.h>\nint from_chain_wrap;\n",
+        ).unwrap();
+        std::fs::write(a.join("chain_mid.h"), "int wrong_a_mid;\n").unwrap();
+        std::fs::write(
+            b.join("chain_mid.h"),
+            "#include_next <chain_target.h>\nint from_chain_mid;\n",
+        ).unwrap();
+        std::fs::write(b.join("chain_target.h"), "int wrong_b_target;\n").unwrap();
+        std::fs::write(c.join("chain_target.h"), "int correct_c_target;\n").unwrap();
+        let chain_root = src.join("chain.c");
+        std::fs::write(&chain_root, "#include <sub/deep/chain_wrap.h>\n").unwrap();
+
+        std::fs::write(
+            src.join("sub").join("quoted_wrap.h"),
+            "#include_next \"quoted_target.h\"\nint from_quoted_wrap;\n",
+        ).unwrap();
+        std::fs::write(src.join("sub").join("quoted_target.h"), "int local_sub_target;\n").unwrap();
+        std::fs::write(a.join("quoted_target.h"), "int first_quoted_target;\n").unwrap();
+        std::fs::write(b.join("quoted_target.h"), "int second_quoted_target;\n").unwrap();
+        let quoted_root = src.join("quoted.c");
+        std::fs::write(&quoted_root, "#include \"sub/quoted_wrap.h\"\n").unwrap();
+
+        std::fs::write(
+            a.join("sub").join("quoted_search_wrap.h"),
+            "#include_next <quoted_search_target.h>\nint from_search_quoted;\n",
+        ).unwrap();
+        std::fs::write(a.join("quoted_search_target.h"), "int wrong_search_target;\n").unwrap();
+        std::fs::write(b.join("quoted_search_target.h"), "int correct_search_target;\n").unwrap();
+        let quoted_search_root = src2.join("quoted_search.c");
+        std::fs::write(&quoted_search_root, "#include \"sub/quoted_search_wrap.h\"\n").unwrap();
+
+        std::fs::write(
+            a.join("sub").join("probe_wrap.h"),
+            concat!(
+                "#if __has_include_next(<target.h>)\nprobe_target_yes\n#else\nprobe_target_no\n#endif\n",
+                "#if __has_include_next(<probe_only_a.h>)\nprobe_onlya_yes\n#else\nprobe_onlya_no\n#endif\n",
+                "int from_probe_wrap;\n",
+            ),
+        ).unwrap();
+        std::fs::write(a.join("probe_only_a.h"), "int only_a;\n").unwrap();
+        let probe_root = src.join("probe.c");
+        std::fs::write(&probe_root, "#include <sub/probe_wrap.h>\n").unwrap();
+
+        struct Case {
+            name: &'static str,
+            root: PathBuf,
+            include_dirs: Vec<PathBuf>,
+            expected: Vec<&'static str>,
+            forbidden: Vec<&'static str>,
+        }
+        let cases = vec![
+            Case { name: "subdir", root: subdir_root, include_dirs: vec![a.clone(), b.clone()],
+                expected: vec!["correct_next_root", "from_wrapper"], forbidden: vec!["wrong_root"] },
+            Case { name: "chain", root: chain_root, include_dirs: vec![a.clone(), b.clone(), c.clone()],
+                expected: vec!["from_chain_wrap", "from_chain_mid", "correct_c_target"],
+                forbidden: vec!["wrong_a_mid", "wrong_b_target"] },
+            Case { name: "quoted", root: quoted_root, include_dirs: vec![a.clone(), b.clone()],
+                expected: vec!["from_quoted_wrap", "first_quoted_target"],
+                forbidden: vec!["local_sub_target", "second_quoted_target"] },
+            Case { name: "quoted_search", root: quoted_search_root, include_dirs: vec![a.clone(), b.clone()],
+                expected: vec!["from_search_quoted", "correct_search_target"],
+                forbidden: vec!["wrong_search_target"] },
+            Case { name: "probe", root: probe_root, include_dirs: vec![a.clone(), b.clone()],
+                expected: vec!["probe_target_yes", "probe_onlya_no", "from_probe_wrap"],
+                forbidden: vec!["probe_target_no", "probe_onlya_yes"] },
+        ];
+        for Case { name, root, include_dirs, expected, forbidden } in cases {
+            let mut args = vec![OsString::from("-E"), OsString::from("-nostdinc")];
+            for include_dir in &include_dirs {
+                args.push(OsString::from(format!("-I{}", include_dir.display())));
+            }
+            let batch = file(&root, &args)
+                .unwrap_or_else(|error| panic!("{name}: internal batch failed: {error}"));
+            for needle in &expected {
+                assert!(batch.contains(needle), "{name}: missing {needle}: {batch}");
+            }
+            for needle in &forbidden {
+                assert!(!batch.contains(needle), "{name}: leaked {needle}: {batch}");
+            }
+            let streamed = stream::start(&root, &args)
+                .expect("start include_next stream")
+                .map(|token| token.expect("stream token").spelling.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            for needle in &expected {
+                assert!(streamed.contains(needle), "{name}: stream missing {needle}: {streamed}");
+            }
+            for needle in &forbidden {
+                assert!(!streamed.contains(needle), "{name}: stream leaked {needle}: {streamed}");
+            }
+            let external = crate::file(&root, &crate::Config {
+                executable: OsString::from("cc"),
+                args: args.clone(),
+            });
+            match external {
+                Ok(output) => {
+                    let tokens = |text: &str| {
+                        mini_c_syntax::lexer::scan(text)
+                            .unwrap_or_else(|error| panic!("{name}: scan failed: {error:?}"))
+                            .into_iter()
+                            .map(|token| token.text.to_string())
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(
+                        tokens(&batch),
+                        tokens(&output),
+                        "{name}: internal:\n{batch}\nGCC:\n{output}",
+                    );
+                }
+                Err(crate::Error::Io(error))
+                    if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("{name}: host cc failed: {error}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn materialized_marker_and_blank_line_structure_matches_cc() {
         let dir = std::env::temp_dir().join(format!(
             "mini-c-marker-oracle-{}-{}",

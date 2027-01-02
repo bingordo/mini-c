@@ -140,6 +140,17 @@ fn line_source_window(
     (text, lo - local_lo)
 }
 
+/// Where an active source file was found, for GNU `#include_next` ordering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IncludeOrigin {
+    /// The file was not found through a search-path entry (primary source,
+    /// absolute include, or quoted include from the current directory).
+    /// `#include_next` starts at the beginning of the include search list.
+    Start,
+    /// The file was found at `index` in the effective include search list.
+    SearchPath { index: usize, root: PathBuf },
+}
+
 /// Semantic preprocessing state captured when an included header becomes active.
 ///
 /// Re-entering an active header is meaningful only when one of the values that
@@ -197,6 +208,8 @@ pub struct Preprocessor<'a> {
     macro_state_digest: [u64; 2],
     /// Current include expansion stack of source frames.
     include_stack: Vec<FileId>,
+    /// Search origin parallel to [`Self::include_stack`].
+    include_origins: Vec<IncludeOrigin>,
     include_depth: usize,
     /// Set once the include-depth budget is exhausted. Further recursive
     /// re-entry is suppressed so error recovery cannot re-enter the same
@@ -299,6 +312,7 @@ impl<'a> Preprocessor<'a> {
             has_include_operators: if_eval::HasIncludeOperators::ALL,
             macro_state_digest: [0, 0],
             include_stack: Vec::new(),
+            include_origins: Vec::new(),
             include_depth: 0,
             include_depth_budget_exhausted: false,
             macro_stack: FxHashMap::default(),
@@ -559,6 +573,19 @@ impl<'a> Preprocessor<'a> {
     where
         F: FnMut(&Self, Vec<PpToken>),
     {
+        self.run_with_sink_budget_from(root, IncludeOrigin::Start, emitted_tokens, sink);
+    }
+
+    pub(crate) fn run_with_sink_budget_from<F>(
+        &mut self,
+        root: FileId,
+        origin: IncludeOrigin,
+        emitted_tokens: &mut usize,
+        sink: &mut F,
+    )
+    where
+        F: FnMut(&Self, Vec<PpToken>),
+    {
         if self.cancelled.get() {
             return;
         }
@@ -597,6 +624,7 @@ impl<'a> Preprocessor<'a> {
             RawSource::Borrowed(rcc_lexer::Tokenizer::new(root, &src))
         };
         self.include_stack.push(root);
+        self.include_origins.push(origin);
         self.line_overrides.enter_file(root);
 
         let scanned = Cell::new(0usize);
@@ -824,7 +852,16 @@ impl<'a> Preprocessor<'a> {
             }
         }
         self.include_stack.pop();
+        self.include_origins.pop();
         self.line_overrides.leave_file();
+    }
+
+    /// Return the search origin of the innermost active frame for `file`.
+    pub(crate) fn active_include_origin(&self, file: FileId) -> IncludeOrigin {
+        self.include_stack.iter().zip(&self.include_origins).rev()
+            .find(|(active, _)| **active == file)
+            .map(|(_, origin)| origin.clone())
+            .unwrap_or(IncludeOrigin::Start)
     }
 
     /// Move lexical errors produced by the active file's incremental
@@ -2400,13 +2437,12 @@ impl<'a> Preprocessor<'a> {
     fn eval_if_line(&mut self, line: &[PpToken], _src: SourceWindow<'_>) -> Option<bool> {
         let tail = &line[2..];
         let current_file = line[0].span.file;
-        let (current_path, current_dir) = {
+        let current_origin = self.active_include_origin(current_file);
+        let current_dir = {
             let sm = self.session.source_map.read().unwrap();
-            let name = sm.file(current_file).name.clone();
-            let dir = name.parent()
+            sm.file(current_file).name.parent()
                 .map(std::path::Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."));
-            (name, dir)
+                .unwrap_or_else(|| PathBuf::from("."))
         };
         let gnu_va_args_elision = self.session.opts.gnu_va_args_elision;
         let has_include_operators = self.has_include_operators;
@@ -2417,7 +2453,7 @@ impl<'a> Preprocessor<'a> {
                     name, system, &current_dir, opts, |path| path.is_file(),
                 ).is_some(),
                 if_eval::HasIncludeOperator::IncludeNext => include::resolve_header_next_for_options(
-                    name, &current_path, &current_dir, opts, |path| path.is_file(),
+                    name, &current_origin, &current_dir, opts, |path| path.is_file(),
                 ).is_some(),
             }
         };

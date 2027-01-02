@@ -1631,6 +1631,93 @@ ID( beta));
 
     #[cfg(feature = "internal-cpp")]
     #[test]
+    fn cli_include_next_subdirectory_origin_matches_cc() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-include-next-cli-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let a = dir.join("a");
+        let b = dir.join("b");
+        let src = dir.join("src");
+        let quoted = dir.join("quoted");
+        std::fs::create_dir_all(a.join("sub")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(src.join("q").join("sub")).unwrap();
+        std::fs::create_dir_all(&quoted).unwrap();
+
+        std::fs::write(
+            a.join("sub").join("wrapper.h"),
+            concat!(
+                "#ifndef CLI_WRAPPER_H\n#define CLI_WRAPPER_H\n",
+                "#if !__has_include_next(<next_only_b.h>)\n",
+                "#error probe missed successor search root\n",
+                "#endif\n",
+                "#include_next <target.h>\n",
+                "int from_cli_wrapper;\n#endif\n",
+            ),
+        ).unwrap();
+        std::fs::write(a.join("target.h"), "int wrong_root = ;\n").unwrap();
+        std::fs::write(b.join("target.h"), "int correct_next_root;\n").unwrap();
+        std::fs::write(b.join("next_only_b.h"), "int next_only_b;\n").unwrap();
+        let root = src.join("main.c");
+        std::fs::write(
+            &root,
+            "#include <sub/wrapper.h>\n#include <sub/wrapper.h>\nint use(void) { return correct_next_root + from_cli_wrapper; }\n",
+        ).unwrap();
+
+        // Quoted wrapper found from the source directory: GCC starts
+        // include_next at the first search path, not the wrapper directory.
+        std::fs::write(
+            src.join("q").join("sub").join("qwrap.h"),
+            "#include_next \"q_target.h\"\nint from_quoted_wrapper;\n",
+        ).unwrap();
+        std::fs::write(
+            src.join("q").join("sub").join("q_target.h"),
+            "int wrong_local_target = ;\n",
+        ).unwrap();
+        std::fs::write(a.join("q_target.h"), "int first_root_target;\n").unwrap();
+        std::fs::write(b.join("q_target.h"), "int wrong_second_target = ;\n").unwrap();
+        let quoted_root = quoted.join("main.c");
+        std::fs::write(
+            &quoted_root,
+            "#include \"../src/q/sub/qwrap.h\"\nint use_q(void) { return first_root_target + from_quoted_wrapper; }\n",
+        ).unwrap();
+
+        let args_for = |include_dirs: &[&std::path::Path]| -> Vec<OsString> {
+            let mut args = vec![OsString::from("-E"), OsString::from("-nostdinc")];
+            for include_dir in include_dirs {
+                args.push(OsString::from(format!("-I{}", include_dir.display())));
+            }
+            args
+        };
+        let batch = preprocess::Config {
+            executable: "internal".into(),
+            args: args_for(&[&a, &b]),
+        };
+        let streamed = preprocess::Config {
+            executable: "internal-stream".into(),
+            args: batch.args.clone(),
+        };
+        let cc = preprocess::Config { executable: "cc".into(), args: batch.args.clone() };
+        let host_cc = std::process::Command::new(&cc.executable)
+            .arg("--version").output().is_ok();
+        for (path, label) in [(&root, "subdir"), (&quoted_root, "quoted")] {
+            for (mode, config) in [("internal", &batch), ("internal-stream", &streamed)] {
+                let result = check(path.to_str().unwrap(), Some(config));
+                assert!(result.is_ok(), "{label} {mode}: {result:?}");
+            }
+            if host_cc {
+                let result = check(path.to_str().unwrap(), Some(&cc));
+                assert!(result.is_ok(), "{label} host cc: {result:?}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "internal-cpp")]
+    #[test]
     fn raw_and_internal_cpp_unterminated_comments_fail_like_cc() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let dir = std::env::temp_dir().join(format!(

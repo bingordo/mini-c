@@ -24,9 +24,16 @@ use rcc_session::{Arch, Environment, Options, Os, TargetInfo};
 use rcc_span::{FileId, Span};
 
 use crate::guard::detect_guard_iter;
-use crate::Preprocessor;
+use crate::{IncludeOrigin, Preprocessor};
 
 const MAX_INCLUDE_DEPTH: usize = 64;
+
+/// A resolved header plus the search-list origin used for nested
+/// `#include_next` directives.
+struct ResolvedHeader {
+    path: PathBuf,
+    origin: IncludeOrigin,
+}
 
 /// Resolve `name` against C99 §6.10.2 search rules.
 ///
@@ -51,90 +58,66 @@ pub fn resolve_header(
     resolve_header_with(name, system, current_dir, include_paths, Path::is_file)
 }
 
-fn resolve_header_with<F>(
+fn resolve_header_with_origin<F>(
     name: &str,
     system: bool,
     current_dir: &Path,
     include_paths: &[PathBuf],
     mut exists: F,
-) -> Option<PathBuf>
+) -> Option<ResolvedHeader>
 where
     F: FnMut(&Path) -> bool,
 {
     let as_path = Path::new(name);
     if as_path.is_absolute() {
-        return if exists(as_path) { Some(as_path.to_path_buf()) } else { None };
+        return exists(as_path).then(|| ResolvedHeader {
+            path: as_path.to_path_buf(), origin: IncludeOrigin::Start,
+        });
     }
 
     if !system {
         let candidate = current_dir.join(as_path);
         if exists(&candidate) {
-            return Some(candidate);
+            return Some(ResolvedHeader { path: candidate, origin: IncludeOrigin::Start });
         }
     }
 
-    for dir in include_paths {
+    for (index, dir) in include_paths.iter().enumerate() {
         let candidate = dir.join(as_path);
         if exists(&candidate) {
-            return Some(candidate);
+            return Some(ResolvedHeader {
+                path: candidate,
+                origin: IncludeOrigin::SearchPath { index, root: dir.clone() },
+            });
         }
     }
 
     None
 }
 
-fn resolve_header_next_with<F>(
+fn resolve_header_with<F>(
     name: &str,
-    current_file: &Path,
+    system: bool,
     current_dir: &Path,
     include_paths: &[PathBuf],
-    mut exists: F,
-) -> (Option<PathBuf>, PathBuf)
+    exists: F,
+) -> Option<PathBuf>
 where
     F: FnMut(&Path) -> bool,
 {
-    let as_path = Path::new(name);
-    if as_path.is_absolute() {
-        return (exists(as_path).then(|| as_path.to_path_buf()), current_dir.to_path_buf());
-    }
-
-    let (start, skipped) = include_next_start(name, current_file, current_dir, include_paths);
-
-    for dir in include_paths.iter().skip(start) {
-        let candidate = dir.join(as_path);
-        if exists(&candidate) {
-            return (Some(candidate), skipped);
-        }
-    }
-
-    (None, skipped)
+    resolve_header_with_origin(name, system, current_dir, include_paths, exists)
+        .map(|resolved| resolved.path)
 }
 
-fn include_next_start(
-    name: &str,
-    current_file: &Path,
+fn include_next_bound<'a>(
+    origin: &'a IncludeOrigin,
     current_dir: &Path,
-    include_paths: &[PathBuf],
-) -> (usize, PathBuf) {
-    let as_path = Path::new(name);
-    let matched_root = include_paths
-        .iter()
-        .position(|dir| same_path(&dir.join(as_path), current_file))
-        .or_else(|| include_paths.iter().position(|dir| same_directory(dir, current_dir)));
-
-    match matched_root {
-        Some(idx) => (idx + 1, include_paths[idx].clone()),
-        None => (0, current_dir.to_path_buf()),
-    }
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
+) -> (usize, PathBuf, Option<&'a Path>) {
+    match origin {
+        IncludeOrigin::Start => (0, current_dir.to_path_buf(), None),
+        IncludeOrigin::SearchPath { index, root } => (
+            index.saturating_add(1), root.clone(), Some(root.as_path()),
+        ),
     }
 }
 
@@ -217,75 +200,144 @@ pub(crate) fn resolve_header_for_options<F>(
     system: bool,
     current_dir: &Path,
     opts: &Options,
-    mut exists: F,
+    exists: F,
 ) -> Option<PathBuf>
+where
+    F: FnMut(&Path) -> bool,
+{
+    resolve_header_for_options_with_origin(name, system, current_dir, opts, exists)
+        .map(|resolved| resolved.path)
+}
+
+/// Resolve an include and retain the search-list origin of the hit for any
+/// nested `#include_next`.
+fn resolve_header_for_options_with_origin<F>(
+    name: &str,
+    system: bool,
+    current_dir: &Path,
+    opts: &Options,
+    mut exists: F,
+) -> Option<ResolvedHeader>
 where
     F: FnMut(&Path) -> bool,
 {
     let as_path = Path::new(name);
     if as_path.is_absolute() {
-        return exists(as_path).then(|| as_path.to_path_buf());
+        return exists(as_path).then(|| ResolvedHeader {
+            path: as_path.to_path_buf(), origin: IncludeOrigin::Start,
+        });
     }
     let quick_paths = configured_include_search_paths(opts);
-    if let Some(found) = resolve_header_with(name, system, current_dir, &quick_paths, &mut exists) {
+    if let Some(found) = resolve_header_with_origin(
+        name, system, current_dir, &quick_paths, &mut exists,
+    ) {
         return Some(found);
     }
     if !opts.auto_system_include_paths {
         return None;
     }
+    let mut full_index = quick_paths.len();
     for dir in discover_system_include_paths(&opts.target, opts.sysroot.as_deref()) {
         if quick_paths.contains(&dir) {
             continue;
         }
+        let index = full_index;
+        full_index += 1;
         let candidate = dir.join(as_path);
         if exists(&candidate) {
-            return Some(candidate);
+            return Some(ResolvedHeader {
+                path: candidate,
+                origin: IncludeOrigin::SearchPath { index, root: dir },
+            });
         }
     }
     None
 }
 
 /// Resolve a GNU `#include_next`-style probe without eagerly probing host
-/// compiler include roots when the current file is matched by configured
-/// search paths and the successor header is already found there.
+/// compiler include roots when a quick-path hit is found.
 pub(crate) fn resolve_header_next_for_options<F>(
     name: &str,
-    current_file: &Path,
+    origin: &IncludeOrigin,
+    current_dir: &Path,
+    opts: &Options,
+    exists: F,
+) -> Option<PathBuf>
+where
+    F: FnMut(&Path) -> bool,
+{
+    resolve_header_next_for_options_with_origin(name, origin, current_dir, opts, exists)
+        .0.map(|resolved| resolved.path)
+}
+
+/// Resolve `#include_next` from the active file's recorded search origin and
+/// return the search origin of the selected successor header.
+fn resolve_header_next_for_options_with_origin<F>(
+    name: &str,
+    origin: &IncludeOrigin,
     current_dir: &Path,
     opts: &Options,
     mut exists: F,
-) -> Option<PathBuf>
+) -> (Option<ResolvedHeader>, PathBuf)
 where
     F: FnMut(&Path) -> bool,
 {
     let as_path = Path::new(name);
     if as_path.is_absolute() {
-        return exists(as_path).then(|| as_path.to_path_buf());
+        return (
+            exists(as_path).then(|| ResolvedHeader {
+                path: as_path.to_path_buf(), origin: IncludeOrigin::Start,
+            }),
+            current_dir.to_path_buf(),
+        );
     }
+    let (start_index, skipped_dir, skip_root) = include_next_bound(origin, current_dir);
     let quick_paths = configured_include_search_paths(opts);
-    let (start, _) = include_next_start(name, current_file, current_dir, &quick_paths);
-    if start > 0 {
-        for dir in quick_paths.iter().skip(start) {
+    for (index, dir) in quick_paths.iter().enumerate() {
+        if index < start_index {
+            continue;
+        }
+        if skip_root.is_some_and(|root| same_directory(dir, root)) {
+            continue;
+        }
+        let candidate = dir.join(as_path);
+        if exists(&candidate) {
+            return (
+                Some(ResolvedHeader {
+                    path: candidate,
+                    origin: IncludeOrigin::SearchPath { index, root: dir.clone() },
+                }),
+                skipped_dir,
+            );
+        }
+    }
+    if opts.auto_system_include_paths {
+        let mut full_index = quick_paths.len();
+        for dir in discover_system_include_paths(&opts.target, opts.sysroot.as_deref()) {
+            if quick_paths.contains(&dir) {
+                continue;
+            }
+            let index = full_index;
+            full_index += 1;
+            if index < start_index {
+                continue;
+            }
+            if skip_root.is_some_and(|root| same_directory(&dir, root)) {
+                continue;
+            }
             let candidate = dir.join(as_path);
             if exists(&candidate) {
-                return Some(candidate);
+                return (
+                    Some(ResolvedHeader {
+                        path: candidate,
+                        origin: IncludeOrigin::SearchPath { index, root: dir },
+                    }),
+                    skipped_dir,
+                );
             }
         }
-        if opts.auto_system_include_paths {
-            for dir in discover_system_include_paths(&opts.target, opts.sysroot.as_deref()) {
-                if quick_paths.contains(&dir) {
-                    continue;
-                }
-                let candidate = dir.join(as_path);
-                if exists(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
-        return None;
     }
-    let paths = include_search_paths_for_options(opts);
-    resolve_header_next_with(name, current_file, current_dir, &paths, &mut exists).0
+    (None, skipped_dir)
 }
 
 /// Discover target-default system include directories.
@@ -558,14 +610,16 @@ impl Preprocessor<'_> {
                 .unwrap_or_else(|| PathBuf::from("."))
         };
         let Some(resolved) =
-            resolve_header_for_options(name, is_system, &current_dir, &self.session.opts,
+            resolve_header_for_options_with_origin(name, is_system, &current_dir, &self.session.opts,
                 |path| path.is_file() || self.session.has_virtual_file(path))
         else {
             self.session.handler.emit(&cannot_find_header(directive_span, name, is_system));
             return;
         };
 
-        self.process_resolved_include_with_sink(resolved, is_system, directive_span, current_file, emitted_tokens, sink)
+        self.process_resolved_include_with_sink(
+            resolved, is_system, directive_span, current_file, emitted_tokens, sink,
+        )
     }
 
     /// Resolve, load, and recursively preprocess a GNU `#include_next`.
@@ -601,21 +655,20 @@ impl Preprocessor<'_> {
         F: FnMut(&Self, Vec<PpToken>),
     {
         let name = strip_header_delimiters(header);
-
-        let (current_path, current_dir): (PathBuf, PathBuf) = {
+        let current_dir = {
             let sm = self.session.source_map.read().unwrap();
-            let file = sm.file(current_file);
-            (
-                file.name.clone(),
-                file.name.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")),
-            )
+            sm.file(current_file).name.parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."))
         };
-        let include_paths = include_search_paths_for_options(&self.session.opts);
-
-        let (resolved, skipped_dir) =
-            resolve_header_next_with(name, &current_path, &current_dir, &include_paths, |path| {
-                path.is_file() || self.session.has_virtual_file(path)
-            });
+        let origin = self.active_include_origin(current_file);
+        let (resolved, skipped_dir) = resolve_header_next_for_options_with_origin(
+            name,
+            &origin,
+            &current_dir,
+            &self.session.opts,
+            |path| path.is_file() || self.session.has_virtual_file(path),
+        );
         let Some(resolved) = resolved else {
             self.session.handler.emit(&cannot_find_include_next(
                 directive_span,
@@ -625,7 +678,9 @@ impl Preprocessor<'_> {
             return;
         };
 
-        self.process_resolved_include_with_sink(resolved, is_system, directive_span, current_file, emitted_tokens, sink)
+        self.process_resolved_include_with_sink(
+            resolved, is_system, directive_span, current_file, emitted_tokens, sink,
+        )
     }
 
     /// Rescan a header to fingerprint its canonical include-guard shape.
@@ -711,7 +766,7 @@ impl Preprocessor<'_> {
 
     fn process_resolved_include_with_sink<F>(
         &mut self,
-        resolved: PathBuf,
+        resolved: ResolvedHeader,
         is_system: bool,
         directive_span: Span,
         current_file: FileId,
@@ -721,6 +776,7 @@ impl Preprocessor<'_> {
     where
         F: FnMut(&Self, Vec<PpToken>),
     {
+        let ResolvedHeader { path: resolved, origin } = resolved;
         self.session.record_source_dependency(resolved.clone(), is_system);
 
         // Dedupe on the resolved path: if this header was already
@@ -839,7 +895,7 @@ impl Preprocessor<'_> {
         *self.active_includes.entry(new_file).or_insert(0) += 1;
         self.push_active_include_state(new_file, include_state);
         self.include_depth += 1;
-        self.run_with_sink_budget(new_file, emitted_tokens, sink);
+        self.run_with_sink_budget_from(new_file, origin, emitted_tokens, sink);
         self.include_depth -= 1;
         self.pop_active_include_state(new_file);
         if let Some(count) = self.active_includes.get_mut(&new_file) {
@@ -1309,6 +1365,293 @@ mod tests {
     }
 
     #[test]
+    fn include_next_uses_subdirectory_search_origin_for_different_header() {
+        let tmp = TempDir::new().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        fs::create_dir_all(a.join("sub")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        write_file(
+            &a.join("sub"),
+            "wrapper.h",
+            "#ifndef WRAPPER_H\n#define WRAPPER_H\n#include_next <target.h>\nint from_wrapper;\n#endif\n",
+        );
+        write_file(
+            &a,
+            "target.h",
+            "#ifndef TARGET_H\n#define TARGET_H\nint wrong_root;\n#endif\n",
+        );
+        write_file(
+            &b,
+            "target.h",
+            "#ifndef TARGET_H\n#define TARGET_H\nint correct_next_root;\n#endif\n",
+        );
+        let root = write_file(
+            tmp.path(),
+            "main.c",
+            "#include <sub/wrapper.h>\n#include <sub/wrapper.h>\n",
+        );
+        let (text, diags) = run_path_with_include_paths(&root, vec![a.clone(), b.clone()]);
+        assert!(text.contains("correct_next_root"), "{text}");
+        assert!(text.contains("from_wrapper"), "{text}");
+        assert!(!text.contains("wrong_root"), "must skip matching -I root: {text}");
+        assert_eq!(text.matches("from_wrapper").count(), 1, "wrapper guard: {text}");
+        assert_eq!(text.matches("correct_next_root").count(), 1, "target guard: {text}");
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let ordinary = write_file(tmp.path(), "ordinary.c", "#include <target.h>\n");
+        let (text, diags) = run_path_with_include_paths(&ordinary, vec![a, b]);
+        assert!(text.contains("wrong_root"), "ordinary include order: {text}");
+        assert!(!text.contains("correct_next_root"), "{text}");
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn include_next_tracks_chained_origins_through_nested_subdirectories() {
+        let tmp = TempDir::new().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        let c = tmp.path().join("c");
+        fs::create_dir_all(a.join("sub").join("deep")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::create_dir_all(&c).unwrap();
+        write_file(
+            &a.join("sub").join("deep"),
+            "wrapper.h",
+            "#include_next <mid.h>\nint from_wrapper;\n",
+        );
+        write_file(&a, "mid.h", "int wrong_a_mid;\n");
+        write_file(&b, "mid.h", "#include_next <target.h>\nint from_mid;\n");
+        write_file(&b, "target.h", "int wrong_b_target;\n");
+        write_file(&c, "target.h", "int correct_c_target;\n");
+        let root = write_file(tmp.path(), "main.c", "#include <sub/deep/wrapper.h>\n");
+        let (text, diags) =
+            run_path_with_include_paths(&root, vec![a, b, c]);
+        assert!(text.contains("from_wrapper"), "{text}");
+        assert!(text.contains("from_mid"), "{text}");
+        assert!(text.contains("correct_c_target"), "{text}");
+        assert!(!text.contains("wrong_a_mid"), "{text}");
+        assert!(!text.contains("wrong_b_target"), "{text}");
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn include_next_from_quoted_current_dir_wrapper_starts_at_search_beginning() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(a.join("sub")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        write_file(
+            &src.join("sub"),
+            "wrapper.h",
+            "#include_next \"target.h\"\nint from_current_wrapper;\n",
+        );
+        write_file(&src.join("sub"), "target.h", "int local_sub_target;\n");
+        write_file(&a, "target.h", "int first_root_target;\n");
+        write_file(&b, "target.h", "int second_root_target;\n");
+        let root = write_file(&src, "main.c", "#include \"sub/wrapper.h\"\n");
+        let (text, diags) =
+            run_path_with_include_paths(&root, vec![a.clone(), b.clone()]);
+        assert!(text.contains("from_current_wrapper"), "{text}");
+        assert!(text.contains("first_root_target"), "{text}");
+        assert!(!text.contains("local_sub_target"), "{text}");
+        assert!(!text.contains("second_root_target"), "{text}");
+        assert!(diags.is_empty(), "{diags:?}");
+
+        // Quoted include that falls through to -I a records a's search index.
+        let src2 = tmp.path().join("src2");
+        fs::create_dir_all(&src2).unwrap();
+        write_file(
+            &a.join("sub"),
+            "target.h",
+            "int local_a_sub_target;\n",
+        );
+        write_file(
+            &a.join("sub"),
+            "quoted_wrapper.h",
+            "#include_next \"target.h\"\nint from_search_quoted;\n",
+        );
+        let root2 = write_file(&src2, "main.c", "#include \"sub/quoted_wrapper.h\"\n");
+        let (text, diags) = run_path_with_include_paths(&root2, vec![a, b]);
+        assert!(text.contains("from_search_quoted"), "{text}");
+        assert!(text.contains("second_root_target"), "{text}");
+        assert!(!text.contains("first_root_target"), "{text}");
+        assert!(!text.contains("local_a_sub_target"), "{text}");
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn include_next_skips_duplicate_search_roots_like_gcc() {
+        let tmp = TempDir::new().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        fs::create_dir_all(a.join("sub")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        write_file(
+            &a.join("sub"),
+            "wrapper.h",
+            "#include_next <target.h>\nint from_dup_wrapper;\n",
+        );
+        write_file(&a, "target.h", "int wrong_dup_target;\n");
+        write_file(&b, "target.h", "int correct_dup_target;\n");
+        let root = write_file(tmp.path(), "main.c", "#include <sub/wrapper.h>\n");
+        let (text, diags) =
+            run_path_with_include_paths(&root, vec![a.clone(), a.clone(), b]);
+        assert!(text.contains("correct_dup_target"), "{text}");
+        assert!(!text.contains("wrong_dup_target"), "{text}");
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let (text, diags) = run_path_with_include_paths(&root, vec![a.clone(), a]);
+        assert!(text.contains("from_dup_wrapper"), "{text}");
+        assert!(!text.contains("wrong_dup_target"), "{text}");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].message.contains("target.h"), "{:?}", diags[0]);
+    }
+
+    #[test]
+    fn include_next_keeps_user_and_isystem_search_order() {
+        let src = TempDir::new().unwrap();
+        let user = TempDir::new().unwrap();
+        let sys_first = TempDir::new().unwrap();
+        let sys_second = TempDir::new().unwrap();
+        fs::create_dir_all(sys_first.path().join("sub")).unwrap();
+        write_file(
+            &sys_first.path().join("sub"),
+            "wrapper.h",
+            "#include_next <target.h>\nint from_isystem_wrapper;\n",
+        );
+        write_file(user.path(), "target.h", "int wrong_user_target;\n");
+        write_file(sys_first.path(), "target.h", "int wrong_first_system_target;\n");
+        write_file(sys_second.path(), "target.h", "int correct_second_system_target;\n");
+        let (mut sess, main_id, cap) = seed_session_with_system_paths(
+            src.path(),
+            vec![user.path().to_path_buf()],
+            vec![sys_first.path().to_path_buf(), sys_second.path().to_path_buf()],
+        );
+        let span = dummy_span(main_id);
+        let tokens = Preprocessor::new(&mut sess)
+            .process_include("<sub/wrapper.h>", true, span, main_id);
+        let text = joined_token_text(&sess, &tokens);
+        assert!(text.contains("from_isystem_wrapper"), "{text}");
+        assert!(text.contains("correct_second_system_target"), "{text}");
+        assert!(!text.contains("wrong_user_target"), "{text}");
+        assert!(!text.contains("wrong_first_system_target"), "{text}");
+        assert!(cap.diagnostics().is_empty(), "{:?}", cap.diagnostics());
+    }
+
+    #[test]
+    fn include_next_absolute_and_primary_sources_start_at_search_beginning() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(a.join("sub")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        write_file(
+            &a.join("sub"),
+            "wrapper.h",
+            "#include_next <target.h>\nint from_abs_wrapper;\n",
+        );
+        write_file(&a, "target.h", "int first_abs_target;\n");
+        write_file(&b, "target.h", "int second_abs_target;\n");
+        let root = write_file(
+            &src,
+            "main.c",
+            &format!("#include \"{}\"\n", a.join("sub").join("wrapper.h").display()),
+        );
+        let (text, diags) =
+            run_path_with_include_paths(&root, vec![a.clone(), b.clone()]);
+        assert!(text.contains("first_abs_target"), "{text}");
+        assert!(!text.contains("second_abs_target"), "{text}");
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let cliff = write_file(&src, "rootnext.c", "#include_next <target.h>\n");
+        let (text, diags) = run_path_with_include_paths(&cliff, vec![a, b]);
+        assert!(text.contains("first_abs_target"), "{text}");
+        assert!(!text.contains("second_abs_target"), "{text}");
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn has_include_next_uses_subdirectory_search_origin() {
+        let tmp = TempDir::new().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        fs::create_dir_all(a.join("sub")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        write_file(
+            &a.join("sub"),
+            "wrapper.h",
+            concat!(
+                "#if __has_include_next(<target.h>)\n",
+                "probe_target_yes\n",
+                "#else\n",
+                "probe_target_no\n",
+                "#endif\n",
+                "#if __has_include_next(<only_a.h>)\n",
+                "probe_onlya_yes\n",
+                "#else\n",
+                "probe_onlya_no\n",
+                "#endif\n",
+                "int from_probe_wrapper;\n",
+            ),
+        );
+        write_file(&a, "target.h", "int wrong_a_target;\n");
+        write_file(&b, "target.h", "int correct_b_target;\n");
+        write_file(&a, "only_a.h", "int only_a;\n");
+        let root = write_file(tmp.path(), "main.c", "#include <sub/wrapper.h>\n");
+        let (text, diags) = run_path_with_include_paths(&root, vec![a, b]);
+        assert!(text.contains("probe_target_yes"), "{text}");
+        assert!(text.contains("probe_onlya_no"), "{text}");
+        assert!(!text.contains("probe_target_no"), "{text}");
+        assert!(!text.contains("probe_onlya_yes"), "{text}");
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn include_next_subdir_origin_works_for_streamed_root() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(a.join("sub")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        write_file(
+            &a.join("sub"),
+            "wrapper.h",
+            "#include_next <target.h>\nint from_streamed_wrapper;\n",
+        );
+        write_file(&a, "target.h", "int wrong_stream_target;\n");
+        write_file(&b, "target.h", "int correct_stream_target;\n");
+        let root = write_file(&src, "main.c", "#include <sub/wrapper.h>\n");
+        let (mut sess, cap) = Session::for_test();
+        sess.opts.include_paths = vec![a, b];
+        let root_id = sess.source_map.write().unwrap().add_stream_file(root);
+        let mut pp = Preprocessor::new(&mut sess);
+        let mut text = String::new();
+        pp.run_with_context_sink(root_id, &mut |context, chunk| {
+            let map = context.session.source_map.read().unwrap();
+            for token in chunk {
+                let lo = token.span.lo.0 as usize;
+                let hi = token.span.hi.0 as usize;
+                let (source, start, end) = map.file(token.span.file)
+                    .source_origin(lo..hi).expect("live token source");
+                text.push_str(&source[start..end]);
+                text.push(' ');
+            }
+        });
+        assert!(text.contains("from_streamed_wrapper"), "{text}");
+        assert!(text.contains("correct_stream_target"), "{text}");
+        assert!(!text.contains("wrong_stream_target"), "{text}");
+        assert!(cap.diagnostics().is_empty(), "{:?}", cap.diagnostics());
+    }
+
+    #[test]
     fn ordinary_include_keeps_first_include_dir() {
         let src_dir = TempDir::new().unwrap();
         let first_dir = TempDir::new().unwrap();
@@ -1479,6 +1822,21 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    fn run_path_with_include_paths(
+        path: &Path,
+        include_paths: Vec<PathBuf>,
+    ) -> (String, Vec<rcc_errors::Diagnostic>) {
+        let cap = CaptureEmitter::new();
+        let opts = Options { include_paths, auto_system_include_paths: false, ..Options::default() };
+        let mut sess =
+            Session::with_handler(opts, Handler::with_emitter(Box::new(cap.clone())));
+        let root = sess.source_map.write().unwrap().load_file(path).expect("load root");
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(root);
+        let text = joined_token_text(&sess, &out);
+        (text, cap.diagnostics())
     }
 
     fn run_source(dir: &Path, name: &str, source: &str)
