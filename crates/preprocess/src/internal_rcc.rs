@@ -798,7 +798,8 @@ mod tests {
         let map = crate::source_map::SourceMap::from_preprocessed(
             &output, macro_file.to_str().unwrap(),
         );
-        let macro_offset = output.find("42").expect("macro replacement");
+        // Match the token line, not a coincidental "42" in a filename marker.
+        let macro_offset = output.find("\n42\n").expect("macro replacement token line") + 1;
         assert_eq!(map.origin(macro_offset).line, 1, "{output}");
         let semi = macro_offset + output[macro_offset..].find(';').expect("macro semicolon");
         assert_eq!(map.origin(semi).line, 3, "{output}");
