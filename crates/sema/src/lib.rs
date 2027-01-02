@@ -27,10 +27,13 @@ use mini_c_syntax::diag::{Diagnostic, DiagnosticCode, ReportedDiagnostic, Warnin
 /// Bound semantic recursion independently of parser nesting. A long
 /// left-associative expression is parsed iteratively but checked recursively.
 const MAX_RECURSION_DEPTH: usize = 512;
+/// Aggregate records at least this large receive a lazily cached member-name
+/// index. Smaller records stay on the allocation-free linear scan.
+const MEMBER_INDEX_THRESHOLD: usize = 16;
 use mini_c_syntax::stream::{ExternalItem, ItemSource};
 
 pub use types::{CType, IntRank, Target};
-use types::type_error;
+use types::{type_error, StructMember};
 use warnings::UsageBinding;
 
 /// Backend-private, per-function ELF object for C99's implicit
@@ -519,6 +522,10 @@ pub struct Checker {
     tags: RefCell<Vec<HashMap<String, TagEntry>>>,
     /// Stable definition lookup independent of currently visible shadowing tags.
     tag_definitions: RefCell<HashMap<u64, CType>>,
+    /// Lazy name-to-slot indexes for immutable aggregate layouts, keyed by
+    /// nominal record identity so clones, qualifiers and nested references
+    /// share one immutable member list and lookup table.
+    member_indices: RefCell<HashMap<u64, HashMap<String, usize>>>,
     /// Resolved common specifiers for comma declaration groups. Keeps one
     /// nominal identity for an inline aggregate/enum definition shared by
     /// several declarators.
@@ -560,6 +567,16 @@ pub struct Checker {
     builtin_dispatch_entries: usize,
     #[cfg(test)]
     shadow_scope_probes: Cell<usize>,
+    #[cfg(test)]
+    member_index_builds: Cell<usize>,
+    #[cfg(test)]
+    member_index_build_scans: Cell<usize>,
+    #[cfg(test)]
+    member_index_lookups: Cell<usize>,
+    #[cfg(test)]
+    member_linear_comparisons: Cell<usize>,
+    #[cfg(test)]
+    complete_record_type_calls: Cell<usize>,
     pack_policy: std::rc::Rc<RefCell<mini_c_syntax::pack::SourcePackPolicy>>,
     // Suppress runtime operator warnings while checking definitely unevaluated operands.
     suppress_operator_warnings: bool,
@@ -577,7 +594,7 @@ struct TagRollbackLog {
 
 impl Checker {
     pub fn new(target: Target) -> Result<Self, Diagnostic> {
-        Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), declaration_groups: RefCell::new(HashMap::new()), globals: HashMap::new(), symbol_attributes: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, expr_depth: 0, stmt_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, tag_rollback_log: RefCell::new(None), statement_undo: Vec::new(),
+        Ok(Self { target: target.validate()?, next_tag_identity: Cell::new(1), saw_atomic_aggregate: Cell::new(false), next_static_compound_identity: Cell::new(1), next_block_static_identity: 1, next_inferred_local_identity: 0, tags: RefCell::new(vec![HashMap::new()]), tag_definitions: RefCell::new(HashMap::new()), member_indices: RefCell::new(HashMap::new()), declaration_groups: RefCell::new(HashMap::new()), globals: HashMap::new(), symbol_attributes: HashMap::new(), next_vla_bound: 0, capturing_vla_bounds: None, vm_scopes: vm_scope::VmScopes::default(), checking_inline_body: false, inline_body_violation: RefCell::new(None), locals: Vec::new(), result_ty: None, current_signature: None, loop_depth: 0, expr_depth: 0, stmt_depth: 0, switches: Vec::new(), function_labels: HashMap::new(), rollback_log: None, tag_rollback_log: RefCell::new(None), statement_undo: Vec::new(),
             recovery_errors: None, recovery_damaged_item: false, recovery_dependency: Cell::new(false), recovery_item_invalid: false,
             recovery_invalid_globals: HashMap::new(), recovery_limit: 0,
             warning_policy: WarningPolicy::default(),
@@ -585,6 +602,16 @@ impl Checker {
             builtin_dispatch_entries: 0,
             #[cfg(test)]
             shadow_scope_probes: Cell::new(0),
+            #[cfg(test)]
+            member_index_builds: Cell::new(0),
+            #[cfg(test)]
+            member_index_build_scans: Cell::new(0),
+            #[cfg(test)]
+            member_index_lookups: Cell::new(0),
+            #[cfg(test)]
+            member_linear_comparisons: Cell::new(0),
+            #[cfg(test)]
+            complete_record_type_calls: Cell::new(0),
             pack_policy: std::rc::Rc::new(RefCell::new(mini_c_syntax::pack::SourcePackPolicy::default())),
             suppress_operator_warnings: false, emitted_warnings: Vec::new(),
             conversion_warnings: RefCell::new(Vec::new()),
@@ -878,8 +905,80 @@ impl Checker {
                 Box::new(self.complete_tag_type(*element, span)?), count)),
             CType::VariableArray(element, id) => Ok(CType::VariableArray(
                 Box::new(self.complete_tag_type(*element, span)?), id)),
+            other @ (CType::Struct { .. } | CType::Union { .. }) => {
+                #[cfg(test)]
+                self.complete_record_type_calls
+                    .set(self.complete_record_type_calls.get() + 1);
+                Ok(other)
+            }
             other => Ok(other),
         }
+    }
+
+    /// Complete a member-selection base once. Already complete struct/union
+    /// types keep their existing layout and qualifiers without re-entering
+    /// tag completion or cloning their member vector.
+    fn complete_member_object_type(&self, ty: CType, span: Span) -> Result<CType, Diagnostic> {
+        if matches!(ty.unqualified(), CType::Struct { .. } | CType::Union { .. }) {
+            Ok(ty)
+        } else {
+            self.complete_tag_type(ty, span)
+        }
+    }
+
+    /// Resolve one named member slot in an immutable aggregate layout.
+    /// Large records build a name-to-slot map once per nominal identity;
+    /// small records retain the allocation-free linear scan.
+    fn aggregate_member_slot(
+        &self, identity: u64, members: &[StructMember], name: &str,
+    ) -> Option<usize> {
+        if name.is_empty() {
+            return None;
+        }
+        if identity != 0 && members.len() >= MEMBER_INDEX_THRESHOLD {
+            {
+                let indices = self.member_indices.borrow();
+                if let Some(slot) = indices.get(&identity)
+                    .and_then(|index| index.get(name).copied())
+                {
+                    #[cfg(test)]
+                    self.member_index_lookups
+                        .set(self.member_index_lookups.get() + 1);
+                    return Some(slot);
+                }
+            }
+            let mut index = HashMap::with_capacity(members.len());
+            for (slot, member) in members.iter().enumerate() {
+                #[cfg(test)]
+                self.member_index_build_scans
+                    .set(self.member_index_build_scans.get() + 1);
+                if !member.name.is_empty() {
+                    // First named occurrence wins, matching linear `find`.
+                    index.entry(member.name.clone()).or_insert(slot);
+                }
+            }
+            let slot = index.get(name).copied();
+            self.member_indices.borrow_mut().insert(identity, index);
+            #[cfg(test)]
+            {
+                self.member_index_builds.set(self.member_index_builds.get() + 1);
+                self.member_index_lookups.set(self.member_index_lookups.get() + 1);
+            }
+            return slot;
+        }
+        #[cfg(test)]
+        let mut comparisons = 0usize;
+        let slot = members.iter().position(|member| {
+            #[cfg(test)]
+            {
+                comparisons += 1;
+            }
+            member.name == name
+        });
+        #[cfg(test)]
+        self.member_linear_comparisons
+            .set(self.member_linear_comparisons.get() + comparisons);
+        slot
     }
 
     fn try_complete_tag_type(&self, ty: CType) -> Result<CType, Diagnostic> {
@@ -1641,9 +1740,9 @@ impl Checker {
         let mut slots = Vec::with_capacity(path.len());
         for part in path {
             let (index, next) = match (part, current.unqualified()) {
-                (Designator::Field(name), CType::Struct { members, .. } |
-                    CType::Union { members, .. }) => {
-                    let i = members.iter().position(|m| m.name == *name)
+                (Designator::Field(name), CType::Struct { identity, members, .. } |
+                    CType::Union { identity, members, .. }) => {
+                    let i = self.aggregate_member_slot(*identity, members, name.as_str())
                         .ok_or_else(|| type_error(span,
                             format!("unknown initializer member '{name}'")))?;
                     (i, &members[i].ty)
@@ -1706,12 +1805,13 @@ impl Checker {
                     inner.as_ref().clone()
                 } else { base_ty };
                 let complete = self.try_complete_tag_type(object_ty).ok()?;
-                let members = match complete.unqualified() {
-                    CType::Struct { members, .. } | CType::Union { members, .. } => members,
+                let (identity, members) = match complete.unqualified() {
+                    CType::Struct { identity, members, .. }
+                    | CType::Union { identity, members, .. } => (*identity, members),
                     _ => return None,
                 };
-                members.iter().find(|member| member.name.as_str() == field.as_str())
-                    .map(|member| member.ty.clone())
+                let slot = self.aggregate_member_slot(identity, members, field.as_str())?;
+                Some(members[slot].ty.clone())
             }
             Expr::Index(base, offset) => {
                 for operand in [base.as_ref(), offset.as_ref()] {
@@ -2134,9 +2234,9 @@ impl Checker {
                             (Designator::Index(index), CType::Array(_, _)) =>
                                 usize::try_from(self.initializer_index(index, span)?)
                                     .map_err(|_| type_error(span, "array designator index too large"))?,
-                            (Designator::Field(field), CType::Struct { members, .. } |
-                                CType::Union { members, .. }) =>
-                                members.iter().position(|m| &m.name == field)
+                            (Designator::Field(field), CType::Struct { identity, members, .. } |
+                                CType::Union { identity, members, .. }) =>
+                                self.aggregate_member_slot(*identity, members, field.as_str())
                                     .ok_or_else(|| type_error(span,
                                         format!("unknown initializer member '{field}'")))?,
                             (Designator::Field(_), _) => return Err(type_error(span,
@@ -5282,12 +5382,12 @@ impl Checker {
             }
             Expr::Member(base, name, arrow) => {
                 let base = self.check_expr(base, span)?;
-                let object = if *arrow {
+                let mut object = if *arrow {
                     let base = base.rvalue();
                     let CType::Pointer(inner) = &base.ty else {
                         return Err(Diagnostic::coded(span, DiagnosticCode::SemanticInvalidMemberAccess, "arrow operator requires a pointer to struct"));
                     };
-                    let complete = self.complete_tag_type(inner.as_ref().clone(), span)?;
+                    let complete = self.complete_member_object_type(inner.as_ref().clone(), span)?;
                     if !matches!(complete.unqualified(), CType::Struct { .. } | CType::Union { .. }) {
                         return Err(Diagnostic::coded(span, DiagnosticCode::SemanticInvalidMemberAccess, "arrow operator requires a pointer to struct or union"));
                     }
@@ -5309,17 +5409,21 @@ impl Checker {
                     }
                     base
                 };
-                let mut object = object;
-                object.ty = self.complete_tag_type(object.ty.clone(), span)?;
+                if !*arrow {
+                    let ty = std::mem::replace(&mut object.ty, CType::Void);
+                    object.ty = self.complete_member_object_type(ty, span)?;
+                }
                 if object.ty.is_atomic() {
                     return Err(type_error(span, "member access of atomic aggregate is unsupported"));
                 }
-                let members = match object.ty.unqualified() {
-                    CType::Struct { members, .. } | CType::Union { members, .. } => members,
+                let (identity, members) = match object.ty.unqualified() {
+                    CType::Struct { identity, members, .. }
+                    | CType::Union { identity, members, .. } => (*identity, members),
                     _ => return Err(Diagnostic::coded(span, DiagnosticCode::SemanticInvalidMemberAccess, "member access requires a struct or union")),
                 };
-                let field = members.iter().find(|m| m.name == *name).ok_or_else(||
+                let slot = self.aggregate_member_slot(identity, members, name).ok_or_else(||
                     Diagnostic::coded(span, DiagnosticCode::SemanticUnknownMember, format!("unknown struct member '{name}'")))?;
+                let field = &members[slot];
                 // A member of a const aggregate is itself nonmodifiable.
                 // Array member qualification applies to its element type.
                 // Qualification of an aggregate lvalue propagates to its

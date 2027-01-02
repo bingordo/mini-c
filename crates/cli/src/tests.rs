@@ -1572,6 +1572,65 @@ ID( beta));
 
     #[cfg(feature = "internal-cpp")]
     #[test]
+    fn cli_large_record_member_lookup_preserves_errors_and_layout() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        const N: usize = 64;
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-member-lookup-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut fields = String::new();
+        let mut designators = String::new();
+        let mut reads = String::new();
+        for i in 0..N {
+            fields.push_str(&format!(" int f{i};"));
+            designators.push_str(&format!(" .f{i} = {i},"));
+            reads.push_str(&format!(" total += p->f{i};"));
+        }
+        let source = format!(
+            "struct Inner {{ int a; int b; }};\n\
+             union Slot {{ int small; long wide; }};\n\
+             struct Record {{\n\
+                 const int tag;\n\
+                 struct Inner inner;\n\
+                 union Slot slot;\n\
+                 volatile int observed;{fields}\n\
+             }};\n\
+             int sum(struct Record *p) {{\n\
+                 int total = 0;\n\
+                 total += p->tag;\n\
+                 total += p->inner.a + p->inner.b;\n\
+                 total += p->slot.small + p->observed;\n\
+                 {reads}\n\
+                 return total;\n\
+             }}\n\
+             struct Record global = {{\n\
+                 .tag = 1, .inner = {{ 2, 3 }}, .slot = {{ 4 }}, .observed = 5,\n\
+                 {designators}\n\
+             }};\n"
+        );
+        let path = dir.join("large_record.c");
+        std::fs::write(&path, &source).unwrap();
+        let args: Vec<OsString> = ["-E", "-nostdinc"].into_iter().map(OsString::from).collect();
+        let internal = preprocess::Config { executable: "internal".into(), args };
+        assert!(check(path.to_str().unwrap(), None).is_ok(), "raw CLI large record");
+        assert!(check(path.to_str().unwrap(), Some(&internal)).is_ok(), "internal CLI large record");
+
+        let bad = dir.join("unknown_member.c");
+        let bad_source = source.replace("total += p->f63;", "total += p->missing;");
+        std::fs::write(&bad, bad_source).unwrap();
+        for (label, config) in [("raw", None), ("internal", Some(&internal))] {
+            let error = check(bad.to_str().unwrap(), config)
+                .expect_err("large record unknown member must fail");
+            assert!(error.contains("unknown struct member 'missing'"), "{label}: {error}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "internal-cpp")]
+    #[test]
     fn raw_and_internal_cpp_unterminated_comments_fail_like_cc() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let dir = std::env::temp_dir().join(format!(

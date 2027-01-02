@@ -330,6 +330,66 @@ fn nested_structs_and_arrays_compile() {
 }
 
 #[test]
+fn large_record_member_reads_and_designators_execute() {
+    use std::process::Command;
+    const N: usize = 64;
+    let mut fields = String::new();
+    let mut designators = String::new();
+    let mut reads = String::new();
+    for i in 0..N {
+        fields.push_str(&format!(" int f{i};"));
+        designators.push_str(&format!(" .f{i} = {i},"));
+        reads.push_str(&format!(" total += p->f{i};"));
+    }
+    let expected: usize = 1 + 2 + 3 + 4 + 5 + (0..N).sum::<usize>();
+    let last = N - 1;
+    let source = format!(
+        "struct Inner {{ int a; int b; }};\n\
+         union Slot {{ int small; long wide; }};\n\
+         struct Record {{\n\
+             const int tag;\n\
+             struct Inner inner;\n\
+             union Slot slot;\n\
+             int observed;{fields}\n\
+         }};\n\
+         int sum(struct Record *p) {{\n\
+             int total = 0;\n\
+             total += p->tag;\n\
+             total += p->inner.a + p->inner.b;\n\
+             total += p->slot.small + p->observed;\n\
+             {reads}\n\
+             return total;\n\
+         }}\n\
+         int main(void) {{\n\
+             struct Record r = {{\n\
+                 .tag = 1, .inner = {{ 2, 3 }}, .slot = {{ 4 }}, .observed = 5,\n\
+                 {designators}\n\
+             }};\n\
+             return sum(&r) != {expected} || r.f0 != 0 || r.f{last} != {last};\n\
+         }}\n"
+    );
+    let object = compile_source(&source).expect("compile large-record fixture");
+    let dir = std::env::temp_dir().join(format!(
+        "minic-member-lookup-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("native.o"), object).unwrap();
+    let link = Command::new("cc").current_dir(&dir)
+        .args(["native.o", "-o", "native"])
+        .output().unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(dir.join("native")).output().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(
+        run.status.success(),
+        "large-record runtime check failed: {:?} {}",
+        run.status, String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
 fn tentative_global_structure_compiles() {
     emits_elf("struct Record { char a; int b; long c; } global; int main(void) { global.b=17; global.c=19; return global.a+global.b+global.c-36; }");
 }
