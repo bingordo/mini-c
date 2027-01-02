@@ -14,7 +14,7 @@ use crate::diagnostics::{CaptureEmitter, Handler, StderrEmitter};
 use crate::span::{Interner, SourceMap};
 pub mod target;
 pub use target::{
-    Arch, DataModel, Endianness, Environment, Os, TargetError, TargetInfo, TargetTriple,
+    Arch, DataModel, Endianness, Environment, Os, RiscVIsa, TargetError, TargetInfo, TargetTriple,
 };
 
 /// C language standard mode selected by `-std=...`.

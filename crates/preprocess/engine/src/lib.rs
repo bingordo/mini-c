@@ -25,7 +25,7 @@ use rustc_hash::FxHashMap;
 // expansion boundary until a resumable Prosser cursor is available.
 const SAFE_FLUSH_TOKENS: usize = 4_096;
 use crate::lexer::{PpToken, PpTokenKind, Punct};
-use crate::session::{Arch, DataModel, Endianness, Os, Session, WarningConfig};
+use crate::session::{Arch, DataModel, Endianness, Os, RiscVIsa, Session, WarningConfig};
 use crate::span::{BytePos, FileId, Span, Symbol};
 
 pub mod cond_stack;
@@ -1438,17 +1438,22 @@ impl<'a> Preprocessor<'a> {
     }
 
     fn install_target_predefined(&mut self) {
+        use mini_c_syntax::target::{CHAR_BITS, LONG_LONG_BITS};
         let target = self.session.opts.target.clone();
+        let pointer_bytes = u64::from(target.data_model.pointer_bits() / CHAR_BITS);
+        let int_bytes = u64::from(target.data_model.int_bits() / CHAR_BITS);
+        let long_bytes = u64::from(target.data_model.long_bits() / CHAR_BITS);
+        let long_long_bytes = u64::from(LONG_LONG_BITS / CHAR_BITS);
 
         self.install_static_predefined(
             "__SIZEOF_POINTER__",
-            &target.layouts.pointer.size.to_string(),
+            &pointer_bytes.to_string(),
         );
-        self.install_static_predefined("__SIZEOF_INT__", &target.layouts.int.size.to_string());
-        self.install_static_predefined("__SIZEOF_LONG__", &target.layouts.long.size.to_string());
+        self.install_static_predefined("__SIZEOF_INT__", &int_bytes.to_string());
+        self.install_static_predefined("__SIZEOF_LONG__", &long_bytes.to_string());
         self.install_static_predefined(
             "__SIZEOF_LONG_LONG__",
-            &target.layouts.long_long.size.to_string(),
+            &long_long_bytes.to_string(),
         );
 
         if target.data_model == DataModel::Lp64 {
@@ -1456,27 +1461,26 @@ impl<'a> Preprocessor<'a> {
             self.install_static_predefined("_LP64", "1");
         }
 
-        // These preprocessing-only triples carry the selected RV64 ISA.
-        // The placeholder Arch is not a native code-generation target.
-        let rv64 = target.triple.as_str().split('-').next().unwrap_or("");
-        if matches!(rv64, "rv64i" | "rv64izmmul" | "rv64im" | "rv64izba") {
-            self.install_static_predefined("__riscv", "1");
-            self.install_static_predefined("__riscv_xlen", "64");
-            self.install_static_predefined("__riscv_float_abi_soft", "1");
-            self.install_static_predefined("__riscv_i", "2001000");
-            if matches!(rv64, "rv64im" | "rv64izmmul") {
-                self.install_static_predefined("__riscv_mul", "1");
+        match target.arch {
+            Arch::RiscV64(isa) => {
+                self.install_static_predefined("__riscv", "1");
+                self.install_static_predefined("__riscv_xlen", "64");
+                self.install_static_predefined("__riscv_float_abi_soft", "1");
+                self.install_static_predefined("__riscv_i", "2001000");
+                if matches!(isa, RiscVIsa::IM | RiscVIsa::IZmmul) {
+                    self.install_static_predefined("__riscv_mul", "1");
+                }
+                match isa {
+                    RiscVIsa::IM => {
+                        self.install_static_predefined("__riscv_m", "2000000");
+                        self.install_static_predefined("__riscv_div", "1");
+                        self.install_static_predefined("__riscv_muldiv", "1");
+                    }
+                    RiscVIsa::IZmmul => self.install_static_predefined("__riscv_zmmul", "1000000"),
+                    RiscVIsa::IZba => self.install_static_predefined("__riscv_zba", "1000000"),
+                    RiscVIsa::I => {}
+                }
             }
-            if rv64 == "rv64im" {
-                self.install_static_predefined("__riscv_m", "2000000");
-                self.install_static_predefined("__riscv_div", "1");
-                self.install_static_predefined("__riscv_muldiv", "1");
-            } else if rv64 == "rv64izmmul" {
-                self.install_static_predefined("__riscv_zmmul", "1000000");
-            } else if rv64 == "rv64izba" {
-                self.install_static_predefined("__riscv_zba", "1000000");
-            }
-        } else { match target.arch {
             Arch::X86_64 => {
                 self.install_static_predefined("__x86_64__", "1");
                 self.install_static_predefined("__amd64__", "1");
@@ -1487,8 +1491,10 @@ impl<'a> Preprocessor<'a> {
             Arch::I386 => {
                 self.install_static_predefined("__i386__", "1");
             }
-        }
-
+            Arch::Wasm32 => {
+                self.install_static_predefined("__wasm32__", "1");
+                self.install_static_predefined("__ILP32__", "1");
+            }
         }
 
         match target.os {
@@ -1501,7 +1507,7 @@ impl<'a> Preprocessor<'a> {
             }
             Os::Windows => {
                 self.install_static_predefined("_WIN32", "1");
-                if target.pointer_width == 64 {
+                if target.data_model.pointer_bits() == 64 {
                     self.install_static_predefined("_WIN64", "1");
                 }
             }
@@ -1531,21 +1537,21 @@ impl<'a> Preprocessor<'a> {
         // definitions to opts.gnu_builtin_libcalls: that option controls
         // callable __builtin_* aliases, not target ABI properties.
         self.install_static_predefined(
-            "__CHAR_BIT__", &(target.layouts.char_.size * 8).to_string(),
+            "__CHAR_BIT__", &(CHAR_BITS).to_string(),
         );
         let signed_max = |bytes: u64| (1_u128 << (bytes * 8 - 1) as u32) - 1;
         self.install_static_predefined(
-            "__INT_MAX__", &format!("0x{:x}", signed_max(target.layouts.int.size)),
+            "__INT_MAX__", &format!("0x{:x}", signed_max(int_bytes)),
         );
         self.install_static_predefined(
-            "__LONG_MAX__", &format!("0x{:x}L", signed_max(target.layouts.long.size)),
+            "__LONG_MAX__", &format!("0x{:x}L", signed_max(long_bytes)),
         );
         self.install_static_predefined(
-            "__LONG_LONG_MAX__", &format!("0x{:x}LL", signed_max(target.layouts.long_long.size)),
+            "__LONG_LONG_MAX__", &format!("0x{:x}LL", signed_max(long_long_bytes)),
         );
-        let size_type = if target.layouts.pointer.size == target.layouts.long.size {
+        let size_type = if pointer_bytes == long_bytes {
             "long unsigned int"
-        } else if target.layouts.pointer.size == target.layouts.long_long.size {
+        } else if pointer_bytes == long_long_bytes {
             "long long unsigned int"
         } else {
             "unsigned int"

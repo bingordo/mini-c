@@ -8,7 +8,9 @@ use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc};
 
 use mini_c_pp_engine::diagnostics::Level;
 use mini_c_pp_engine::lexer::PpTokenKind;
-use mini_c_pp_engine::session::{Arch, DataModel, Endianness, Environment, Os, Session, TargetTriple};
+use mini_c_pp_engine::session::{Session, TargetInfo};
+#[cfg(test)]
+use mini_c_pp_engine::session::Arch;
 
 // Both adapters snapshot traces while the source map is still live.
 macro_rules! capture_expansion {
@@ -86,7 +88,6 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<mini_c_pp_engine::se
     // with no system include roots. Keep user -isystem directories ahead
     // of the discovered target/host defaults.
     let mut no_stdinc = false;
-    let mut wasm32_target = false;
     let mut gnu_dialect = None;
     // GCC applies -D and -U in command-line order. The pinned rcc Options
     // instead processes every -D before every -U, so normalize each name to
@@ -131,47 +132,8 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<mini_c_pp_engine::se
             };
             continue;
         }
-        if let Some(arch @ ("x86_64" | "aarch64")) = arg.strip_prefix("--cpp-target=") {
-            opts.target = mini_c_pp_engine::session::TargetInfo::from_triple(
-                &TargetTriple::new(format!("{arch}-unknown-linux-gnu")),
-            ).map_err(|error| error.to_string())?;
-            wasm32_target = false;
-            continue;
-        }
-        if let Some(isa @ ("rv64i" | "rv64izmmul" | "rv64im" | "rv64izba")) = arg.strip_prefix("--cpp-target=") {
-            // The pinned target library has no RISC-V variant. Use its LP64
-            // layout with a preprocessing-only triple; predefined installation
-            // recognizes this triple instead of the placeholder architecture.
-            opts.target = mini_c_pp_engine::session::TargetInfo::baseline();
-            opts.target.triple = TargetTriple::new(format!("{isa}-unknown-none"));
-            opts.target.os = Os::None;
-            opts.target.env = Environment::Unknown;
-            wasm32_target = false;
-            continue;
-        }
-        if arg == "--cpp-target=wasm32" {
-            opts.target = mini_c_pp_engine::session::TargetInfo::baseline();
-            // The reused rcc frontend currently has no Wasm architecture
-            // variant. Its target layout and OS are public data: configure
-            // the exact ILP32 C sizes here and suppress the temporary i386
-            // predefine after installation. This target is preprocessing-only;
-            // it never authorizes rcc native codegen for wasm32.
-            let target=&mut opts.target;
-            target.triple=TargetTriple::new("wasm32-unknown-unknown");
-            target.arch=Arch::I386;
-            target.os=Os::None;
-            target.env=Environment::Unknown;
-            target.data_model=DataModel::Ilp32;
-            target.pointer_width=32;
-            target.endianness=Endianness::Little;
-            target.layouts.pointer.size=4;
-            target.layouts.pointer.align=4;
-            target.layouts.long.size=4;
-            target.layouts.long.align=4;
-            target.layouts.builtin_va_list.size=4;
-            target.layouts.builtin_va_list.align=4;
-            target.llvm_data_layout="e-m:e-p:32:32-i64:64-n32:64-S128";
-            wasm32_target=true;
+        if let Some(name) = arg.strip_prefix("--cpp-target=") {
+            opts.target = TargetInfo::from_driver_name(name).map_err(|error| error.to_string())?;
             continue;
         }
         if arg == "-nostdinc" {
@@ -232,11 +194,6 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<mini_c_pp_engine::se
         }
     }
 
-    if wasm32_target {
-        // rcc has not added Arch::Wasm32 yet: remove the temporary i386
-        // target spelling so source sees no contradictory host predefines.
-        opts.cli_undefines.push("__i386__".into());
-    }
     Ok(opts)
 }
 
@@ -657,7 +614,7 @@ mod tests {
     #[test]
     fn named_variadic_dialect_policy_is_explicit() {
         let enabled = |args: &[&str]| {
-            options_from_args(&args.iter().map(OsString::from).collect::<Vec<_>>())
+            options_from_args(&args.iter().map(|arg| OsString::from(*arg)).collect::<Vec<_>>())
                 .unwrap().gnu_named_variadic
         };
         assert!(!enabled(&[]));
@@ -1197,6 +1154,7 @@ int zba;
             let args = [OsString::from(format!("--cpp-target={isa}"))];
             let opts = options_from_args(&args).unwrap();
             assert!(opts.system_include_paths.is_empty());
+            assert!(matches!(opts.target.arch, Arch::RiscV64(_)));
             let tokens = stream::start(&root, &args).unwrap()
                 .map(|token| token.map(|t| t.spelling.to_string()))
                 .collect::<Result<Vec<_>, _>>().unwrap();
@@ -1217,8 +1175,8 @@ int zba;
             let args = [OsString::from("-nostdinc"), OsString::from(format!("--cpp-target={name}"))];
             let opts = options_from_args(&args).unwrap();
             assert_eq!(opts.target.arch, arch);
-            assert_eq!(opts.target.pointer_width, 64);
-            assert_eq!(opts.target.layouts.long.size, 8);
+            assert_eq!(opts.target.data_model.pointer_bits(), 64);
+            assert_eq!(opts.target.data_model.long_bits(), 64);
             let dir = std::env::temp_dir().join(format!("mini-c-target-{name}-{}-{}", std::process::id(),
                 SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
             std::fs::create_dir_all(&dir).unwrap();
@@ -1237,11 +1195,10 @@ int zba;
         let opts=options_from_args(&[
             OsString::from("-E"),OsString::from("-nostdinc"),
             OsString::from("--cpp-target=wasm32"),
-            OsString::from("-D__wasm32__=1"),
         ]).unwrap();
-        assert_eq!(opts.target.pointer_width,32);
-        assert_eq!(opts.target.layouts.long.size,4);
-        assert_eq!(opts.target.layouts.pointer.size,4);
+        assert_eq!(opts.target.data_model.pointer_bits(),32);
+        assert_eq!(opts.target.data_model.long_bits(),32);
+        assert_eq!(opts.target.arch, Arch::Wasm32);
         assert_eq!(opts.target.os,mini_c_pp_engine::session::Os::None);
 
         let dir=std::env::temp_dir().join(format!(
@@ -1269,13 +1226,29 @@ int zba;
         let result=file(&root,&[
             OsString::from("-E"),OsString::from("-nostdinc"),
             OsString::from("--cpp-target=wasm32"),
-            OsString::from("-D__wasm32__=1"),
-            OsString::from("-D__ILP32__=1"),
         ]);
         let _=std::fs::remove_dir_all(dir);
         let output=result.expect("wasm32 internal C preprocessing");
         assert!(output.contains("result = 4 + 4") ||
             output.contains("result = 4+4"),"{output}");
+    }
+
+    #[test]
+    fn cpp_target_switches_and_undefines_use_final_architecture() {
+        let dump = |args: &[&str]| {
+            predefined_macro_dump(&args.iter().map(OsString::from).collect::<Vec<_>>()).unwrap()
+        };
+        let wasm = dump(&["--cpp-target=rv64im", "--cpp-target=wasm32", "-U__ILP32__"]);
+        assert!(wasm.contains("#define __wasm32__ 1"));
+        assert!(!wasm.contains("#define __ILP32__"));
+        assert!(!wasm.contains("#define __riscv"));
+        assert!(!wasm.contains("#define __i386__"));
+        let rv = dump(&["--cpp-target=wasm32", "--cpp-target=rv64izmmul"]);
+        assert!(rv.contains("#define __riscv_zmmul 1000000"));
+        assert!(!rv.contains("#define __wasm32__"));
+        assert!(!rv.contains("#define __ILP32__"));
+        assert!(!rv.contains("#define __riscv_div"));
+        assert!(options_from_args(&[OsString::from("--cpp-target=rv64unknown")]).is_err());
     }
 
     #[test]
