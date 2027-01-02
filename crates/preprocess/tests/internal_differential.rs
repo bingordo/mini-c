@@ -262,6 +262,50 @@ int inert=FIRST;
 }
 
 #[test]
+fn macro_argument_prescan_runs_once_per_invocation() {
+    compare_mode(
+        "#define PAIR(x) x,x\nPAIR(__COUNTER__)\n__COUNTER__\n",
+        &[],
+        ReferenceMode::Gnu99,
+    );
+}
+
+#[test]
+fn macro_argument_prescan_mixes_with_stringize_paste_and_variadics() {
+    compare_mode(
+        r#"
+#define PAIR(x) x,x
+#define PAIR_STR(x) x #x x
+#define PAIR_PASTE(x) x ## _tail, x, #x, x
+#define FIRST(x) #x x
+#define PASTE_FIRST(x) x ## _p, x
+#define VAR(...) __VA_ARGS__, __VA_ARGS__
+#define VSTR(...) __VA_ARGS__ #__VA_ARGS__ __VA_ARGS__
+#define ID(x) x
+#define TWICE(x) x x
+#define UNUSED(x) 42
+#define STR(x) #x
+#define CAT(a,b) a##b
+PAIR_STR(__COUNTER__)
+PAIR_PASTE(__COUNTER__)
+FIRST(__COUNTER__)
+PASTE_FIRST(__COUNTER__)
+VAR(__COUNTER__)
+VSTR(__COUNTER__)
+PAIR(ID(__COUNTER__))
+PAIR(TWICE(__COUNTER__))
+ID(__COUNTER__)
+UNUSED(__COUNTER__)
+STR(__COUNTER__)
+CAT(__COUNTER__,x)
+__COUNTER__
+"#,
+        &[],
+        ReferenceMode::Gnu99,
+    );
+}
+
+#[test]
 fn includes_conditions_and_cli_definitions() {
     compare(r#"
 #include <data.h>

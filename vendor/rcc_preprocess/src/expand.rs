@@ -595,7 +595,9 @@ impl Expander<'_> {
     ///   Multi-token re-lex → E0025.
     /// - **Parameter reference** (identifier is a formal, and not
     ///   adjacent to `##`): replaced by the *fully-expanded* actual
-    ///   argument (pre-scan).
+    ///   argument (pre-scan), cached lazily per actual argument slot
+    ///   for this invocation so repeated occurrences share one prescan
+    ///   while raw arguments remain available to `#` and `##`.
     ///
     /// At the end, union `hide` into every output token's hide set
     /// (the `HSADD(HS, OS)` step).
@@ -640,6 +642,11 @@ impl Expander<'_> {
         self.check_paste_positions(body);
 
         let mut out: Vec<ExpToken> = Vec::with_capacity(body.len());
+        // Lazily cached, fully prescanned actual arguments for this macro
+        // invocation. Raw `args` stay untouched for `#` and `##`; each
+        // ordinary parameter occurrence reuses the same prescan instead of
+        // re-expanding side-effecting builtins such as `__COUNTER__`.
+        let mut expanded_args: Vec<Option<Vec<ExpToken>>> = Vec::new();
         // Tracks whether the *most recently processed slot* contributed
         // zero tokens to `out`. Used to implement the §6.10.3.3p2
         // empty-operand rule: a `##` whose LHS slot vanished pastes as
@@ -838,11 +845,16 @@ impl Expander<'_> {
                         args[idx].clone()
                     } else {
                         // Pre-scan (fully expand) the actual argument
-                        // before splicing it in. The expanded tokens
-                        // inherit HS via HSADD at the end, blocking
-                        // the current macro from re-expanding through
-                        // them.
-                        self.expand(args[idx].clone())
+                        // once per invocation, lazily. Reusing the
+                        // cached sequence preserves side effects such as
+                        // `__COUNTER__` across repeated occurrences.
+                        if expanded_args.len() <= idx {
+                            expanded_args.resize(idx + 1, None);
+                        }
+                        if expanded_args[idx].is_none() {
+                            expanded_args[idx] = Some(self.expand(args[idx].clone()));
+                        }
+                        expanded_args[idx].as_ref().expect("prescanned argument").clone()
                     };
                     let boundary = slot_boundary(i, &tok, invocation_ws, &mut pending_ws);
                     if !self.substitution_room(out.len(), toks.len(), tok.span) {
@@ -1732,6 +1744,43 @@ mod tests {
             })
             .collect();
         assert_eq!(joined, "((1)>(2)?(1):(2))");
+    }
+
+    #[test]
+    fn cached_argument_reuse_preserves_trace_and_hide_semantics() {
+        let mut sess = fresh_session();
+        let mut macros = MacroTable::default();
+        install_fn(&mut sess, &mut macros, "F", &["x"], "x x");
+        install_object(&mut sess, &mut macros, "INNER", "value");
+
+        let (_file, line) = tok_line(&mut sess, "call", "F(INNER)\n");
+        let sm_arc = Arc::clone(&sess.source_map);
+        let line_map = LineMap::new();
+        let (out, traces) = expand_line_with_trace(
+            &sm_arc,
+            &mut sess.interner,
+            &mut sess.handler,
+            &macros,
+            &line_map,
+            line,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(pp(&sess, &out), "value value");
+        assert_eq!(traces.len(), 2);
+        for trace in traces {
+            let frame = trace.expect("cached argument token trace");
+            assert_eq!(sess.interner.get(frame.name), "INNER");
+            assert_eq!(
+                sess.interner.get(frame.parent.as_ref().expect("outer invocation").name),
+                "F"
+            );
+        }
+
+        let (_file, line) = tok_line(&mut sess, "nested-call", "F(F(1))\n");
+        let out = run_expand(&mut sess, &macros, line);
+        assert_eq!(pp(&sess, &out), "1 1 1 1");
     }
 
     #[test]

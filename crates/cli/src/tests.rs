@@ -939,6 +939,102 @@ int f(int p __attribute__((unused)),
 
     #[cfg(feature = "internal-cpp")]
     #[test]
+    fn internal_cpp_macro_argument_prescan_matches_cc() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "mini-c-argument-prescan-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let direct = concat!(
+            "#define PAIR(x) x,x\n",
+            "PAIR(__COUNTER__)\n",
+            "__COUNTER__\n",
+        );
+        let mixed = concat!(
+            "#define PAIR(x) x,x\n",
+            "#define PAIR_STR(x) x #x x\n",
+            "#define PAIR_PASTE(x) x ## _tail, x, #x, x\n",
+            "#define FIRST(x) #x x\n",
+            "#define PASTE_FIRST(x) x ## _p, x\n",
+            "#define VAR(...) __VA_ARGS__, __VA_ARGS__\n",
+            "#define VSTR(...) __VA_ARGS__ #__VA_ARGS__ __VA_ARGS__\n",
+            "#define ID(x) x\n",
+            "#define TWICE(x) x x\n",
+            "#define UNUSED(x) 42\n",
+            "#define STR(x) #x\n",
+            "#define CAT(a,b) a##b\n",
+            "PAIR_STR(__COUNTER__)\n",
+            "PAIR_PASTE(__COUNTER__)\n",
+            "FIRST(__COUNTER__)\n",
+            "PASTE_FIRST(__COUNTER__)\n",
+            "VAR(__COUNTER__)\n",
+            "VSTR(__COUNTER__)\n",
+            "PAIR(ID(__COUNTER__))\n",
+            "PAIR(TWICE(__COUNTER__))\n",
+            "ID(__COUNTER__)\n",
+            "UNUSED(__COUNTER__)\n",
+            "STR(__COUNTER__)\n",
+            "CAT(__COUNTER__,x)\n",
+            "__COUNTER__\n",
+        );
+        let expected_mixed = concat!(
+            "0\"__COUNTER__\"0",
+            "__COUNTER___tail,1,\"__COUNTER__\",1",
+            "\"__COUNTER__\"2",
+            "__COUNTER___p,3",
+            "4,4",
+            "5\"__COUNTER__\"5",
+            "6,6",
+            "77,77",
+            "8",
+            "42",
+            "\"__COUNTER__\"",
+            "__COUNTER__x",
+            "9",
+        );
+        let batch = preprocess::Config {
+            executable: "internal".into(),
+            args: vec!["-E".into(), "-nostdinc".into()],
+        };
+        let cc = preprocess::Config {
+            executable: "cc".into(),
+            args: vec!["-E".into(), "-P".into(), "-nostdinc".into(), "-std=gnu11".into()],
+        };
+        let host_cc = std::process::Command::new(&cc.executable)
+            .arg("--version").output().is_ok();
+        let compact = |text: &str| -> String {
+            text.lines()
+                .filter(|line| !line.trim_start().starts_with("# "))
+                .flat_map(str::chars)
+                .filter(|ch| !ch.is_whitespace())
+                .collect()
+        };
+        for (name, source, expected) in [
+            ("direct.c", direct, "0,01"),
+            ("mixed.c", mixed, expected_mixed),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, source).unwrap();
+            let output = preprocess::file(&path, &batch).expect("batch internal preprocessing");
+            assert_eq!(compact(&output), expected, "internal batch {name}: {output}");
+            let streamed: Vec<_> = preprocess::internal_rcc::stream::start(&path, &batch.args)
+                .expect("start internal stream")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect internal stream");
+            let streamed: String = streamed.iter().map(|token| token.spelling.as_ref()).collect();
+            assert_eq!(streamed, expected, "internal stream {name}");
+            if host_cc {
+                let cc_output = preprocess::file(&path, &cc).expect("host cc preprocessing");
+                assert_eq!(compact(&cc_output), expected, "host cc {name}: {cc_output}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "internal-cpp")]
+    #[test]
     fn internal_cpp_line_filename_escapes_preserve_file_builtin_and_diagnostics() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let dir = std::env::temp_dir().join(format!(

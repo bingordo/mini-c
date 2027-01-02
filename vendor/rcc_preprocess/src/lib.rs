@@ -4214,6 +4214,83 @@ ID( beta));
     }
 
     #[test]
+    fn macro_argument_prescan_is_cached_per_invocation() {
+        let (mut sess, id, cap) = seed(
+            "#define PAIR(x) x,x\nPAIR(__COUNTER__)\n__COUNTER__\n",
+        );
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+
+        assert_eq!(joined_text(&pp, &out), "0,01");
+        assert!(cap.diagnostics().is_empty(), "unexpected diagnostics: {:?}", cap.diagnostics());
+    }
+
+    #[test]
+    fn macro_argument_prescan_mixes_with_stringize_paste_and_variadics() {
+        let src = concat!(
+            "#define PAIR(x) x,x\n",
+            "#define PAIR_STR(x) x #x x\n",
+            "#define PAIR_PASTE(x) x ## _tail, x, #x, x\n",
+            "#define FIRST(x) #x x\n",
+            "#define PASTE_FIRST(x) x ## _p, x\n",
+            "#define VAR(...) __VA_ARGS__, __VA_ARGS__\n",
+            "#define VSTR(...) __VA_ARGS__ #__VA_ARGS__ __VA_ARGS__\n",
+            "#define ID(x) x\n",
+            "#define TWICE(x) x x\n",
+            "#define UNUSED(x) 42\n",
+            "#define STR(x) #x\n",
+            "#define CAT(a,b) a##b\n",
+            "PAIR_STR(__COUNTER__)\n",
+            "PAIR_PASTE(__COUNTER__)\n",
+            "FIRST(__COUNTER__)\n",
+            "PASTE_FIRST(__COUNTER__)\n",
+            "VAR(__COUNTER__)\n",
+            "VSTR(__COUNTER__)\n",
+            "PAIR(ID(__COUNTER__))\n",
+            "PAIR(TWICE(__COUNTER__))\n",
+            "ID(__COUNTER__)\n",
+            "UNUSED(__COUNTER__)\n",
+            "STR(__COUNTER__)\n",
+            "CAT(__COUNTER__,x)\n",
+            "__COUNTER__\n",
+        );
+        let (mut sess, id, cap) = seed(src);
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+
+        assert_eq!(
+            joined_text(&pp, &out),
+            concat!(
+                "0\"__COUNTER__\"0",
+                "__COUNTER___tail,1,\"__COUNTER__\",1",
+                "\"__COUNTER__\"2",
+                "__COUNTER___p,3",
+                "4,4",
+                "5\"__COUNTER__\"5",
+                "6,6",
+                "77,77",
+                "8",
+                "42",
+                "\"__COUNTER__\"",
+                "__COUNTER__x",
+                "9",
+            )
+        );
+        assert!(cap.diagnostics().is_empty(), "unexpected diagnostics: {:?}", cap.diagnostics());
+    }
+
+    #[test]
+    fn named_variadic_argument_prescan_is_cached_per_invocation() {
+        let src = "#define NAMED(args...) args, args\nNAMED(__COUNTER__)\n__COUNTER__\n";
+        let (mut sess, id, cap) = seed_gnu(src);
+        let mut pp = Preprocessor::new(&mut sess);
+        let out = pp.run(id);
+
+        assert_eq!(joined_text(&pp, &out), "0,01");
+        assert!(cap.diagnostics().is_empty(), "unexpected diagnostics: {:?}", cap.diagnostics());
+    }
+
+    #[test]
     fn streamed_root_releases_consumed_windows_and_keeps_live_macro_spans() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("root.c");
