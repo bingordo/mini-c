@@ -552,6 +552,8 @@ pub struct Checker {
     recovery_invalid_globals: HashMap<String, Symbol>,
     recovery_limit: usize,
     warning_policy: WarningPolicy,
+    #[cfg(test)]
+    builtin_dispatch_entries: usize,
     pack_policy: std::rc::Rc<RefCell<mini_c_syntax::pack::SourcePackPolicy>>,
     // Suppress runtime operator warnings while checking definitely unevaluated operands.
     suppress_operator_warnings: bool,
@@ -573,6 +575,8 @@ impl Checker {
             recovery_errors: None, recovery_damaged_item: false, recovery_dependency: Cell::new(false), recovery_item_invalid: false,
             recovery_invalid_globals: HashMap::new(), recovery_limit: 0,
             warning_policy: WarningPolicy::default(),
+            #[cfg(test)]
+            builtin_dispatch_entries: 0,
             pack_policy: std::rc::Rc::new(RefCell::new(mini_c_syntax::pack::SourcePackPolicy::default())),
             suppress_operator_warnings: false, emitted_warnings: Vec::new(),
             conversion_warnings: RefCell::new(Vec::new()),
@@ -4620,6 +4624,234 @@ impl Checker {
         checked
     }
 
+    /// Resolve reserved compiler builtin spellings before ordinary C lookup.
+    /// The caller gates on `builtins::reserved_name`, so ordinary named calls
+    /// never enter this path or inspect builtin registries.
+    fn check_reserved_builtin_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<CheckedExpr>, Diagnostic> {
+        #[cfg(test)]
+        {
+            self.builtin_dispatch_entries += 1;
+        }
+        if let Some((op, fixed)) = builtins::overflow_builtin(name) {
+            return self.check_overflow_builtin(op, fixed, args, span).map(Some);
+        }
+        if let Some(spec) = builtins::runtime::lookup_runtime_builtin(name) {
+            if args.len() != spec.parameters.len() {
+                return Err(Diagnostic::coded(span,
+                    DiagnosticCode::SemanticWrongArgumentCount,
+                    format!("{name} expects exactly {} arguments", spec.parameters.len())));
+            }
+            let params: Vec<_> = spec.parameters.iter().map(|param| match param {
+                builtins::runtime::RuntimeParameter::SignedInt => CType::int(),
+            }).collect();
+            let mut checked_args = Vec::with_capacity(args.len());
+            for (arg, ty) in args.iter().zip(&params) {
+                let at = arg.location().unwrap_or(span);
+                let typed = self.check_expr(arg, at)?;
+                checked_args.push(self.convert_for_assignment(typed, ty, arg, at)?);
+            }
+            let callee = CheckedExpr {
+                ty: CType::Function { result: Box::new(CType::Void), params },
+                category: Category::Function,
+                kind: CheckedExprKind::Name(format!(".mini_c_runtime.{}", spec.source_name)),
+                source_span: Some(span),
+            };
+            return Ok(Some(CheckedExpr::value(CType::Void,
+                CheckedExprKind::Call(Box::new(callee), checked_args))));
+        }
+        if let Some(spec) = builtins::lookup(name) {
+            if matches!(spec.lowering, builtins::LoweringClass::AtomicIrRequired
+                | builtins::LoweringClass::AtomicCapabilityQuery
+                | builtins::LoweringClass::FloatNan
+                | builtins::LoweringClass::FloatClassify
+                | builtins::LoweringClass::VarArgsIrRequired
+                | builtins::LoweringClass::NoReturnIrRequired)
+                || self.lookup(name).is_none()
+            {
+                // C23 `__builtin_c23_va_start` admits the list
+                // operand alone or with the optional unevaluated
+                // last-parameter operand; every other builtin
+                // keeps its exact registered arity.
+                if spec.id == builtins::BuiltinId::BuiltinC23VaStart {
+                    if !(1..=spec.argument_count).contains(&args.len()) {
+                        return Err(Diagnostic::coded(span,
+                            DiagnosticCode::SemanticWrongArgumentCount,
+                            format!("{name} expects one or two arguments")));
+                    }
+                } else if args.len() != spec.argument_count {
+                    return Err(Diagnostic::coded(span,
+                        DiagnosticCode::SemanticWrongArgumentCount,
+                        if spec.argument_count == 1 {
+                            format!("{name} expects exactly one argument")
+                        } else {
+                            format!("{name} expects exactly {} arguments", spec.argument_count)
+                        }));
+                }
+                match spec.id {
+                    builtins::BuiltinId::AtomicIsLockFree =>
+                        return self.check_atomic_lock_free(&args[0],span).map(Some),
+                    builtins::BuiltinId::IsInfSign => {
+                        let arg=&args[0];
+                        let at=arg.location().unwrap_or(span);
+                        let checked=self.check_expr(arg,at)?.rvalue();
+                        if !matches!(checked.ty.unqualified(),
+                            CType::Floating(mini_c_syntax::ast::FloatRank::Float |
+                                            mini_c_syntax::ast::FloatRank::Double))
+                        {
+                            return Err(type_error(at,
+                                "__builtin_isinf_sign requires a float or double argument"));
+                        }
+                        return Ok(Some(CheckedExpr::value(CType::int(),
+                            CheckedExprKind::BuiltinIsInfSign(Box::new(checked)))));
+                    }
+                    builtins::BuiltinId::IsNan => {
+                        let arg=&args[0];
+                        let at=arg.location().unwrap_or(span);
+                        let checked=self.check_expr(arg,at)?.rvalue();
+                        if !matches!(checked.ty.unqualified(),
+                            CType::Floating(mini_c_syntax::ast::FloatRank::Float |
+                                            mini_c_syntax::ast::FloatRank::Double))
+                        {
+                            return Err(type_error(at,
+                                "__builtin_isnan requires a float or double argument"));
+                        }
+                        return Ok(Some(CheckedExpr::value(CType::int(),
+                            CheckedExprKind::BuiltinIsNan(Box::new(checked)))));
+                    }
+                    builtins::BuiltinId::Nan(bits) => {
+                        let arg=&args[0];
+                        if !matches!(arg.without_location(), Expr::StringLiteral(bytes) if bytes.as_slice()==[0]) {
+                            return Err(type_error(arg.location().unwrap_or(span),
+                                format!("{name} requires an empty string-literal NaN payload")));
+                        }
+                        let rank=if bits==32 {
+                            mini_c_syntax::ast::FloatRank::Float
+                        } else {
+                            mini_c_syntax::ast::FloatRank::Double
+                        };
+                        return Ok(Some(CheckedExpr::value(CType::Floating(rank),
+                            CheckedExprKind::FloatLiteral("NaN".to_owned()))));
+                    }
+                    builtins::BuiltinId::Ctz32 => {
+                        let argument = &args[0];
+                        let argument_span = argument.location().unwrap_or(span);
+                        let typed = self.check_expr(argument, argument_span)?.rvalue();
+                        if !typed.ty.is_integer() {
+                            return Err(Diagnostic::coded(argument_span,
+                                DiagnosticCode::SemanticInvalidOperatorOperands,
+                                "__builtin_ctz requires an integer argument"));
+                        }
+                        // The backend already implements this
+                        // single-evaluation unsigned-int builtin.
+                        let uint = CType::Integer {
+                            rank: IntRank::Int, unsigned: true,
+                        };
+                        let argument = self.convert(typed, &uint);
+                        return Ok(Some(CheckedExpr::value(CType::int(),
+                            CheckedExprKind::BuiltinCtz(Box::new(argument)))));
+                    }
+                    builtins::BuiltinId::BitCount(kind,rank) => {
+                        let argument=&args[0];
+                        let at=argument.location().unwrap_or(span);
+                        let typed=self.check_expr(argument,at)?.rvalue();
+                        if !typed.ty.is_integer() {
+                            return Err(type_error(at,format!("{name} requires an integer argument")));
+                        }
+                        let argument=self.convert(typed,&CType::Integer{rank,unsigned:true});
+                        return Ok(Some(CheckedExpr::value(CType::int(),CheckedExprKind::BuiltinBitCount(kind,Box::new(argument)))));
+                    }
+                    builtins::BuiltinId::ByteSwap(bits) => {
+                        let argument = &args[0];
+                        let at = argument.location().unwrap_or(span);
+                        let typed = self.check_expr(argument, at)?.rvalue();
+                        if !typed.ty.is_integer() {
+                            return Err(type_error(at, format!("{name} requires an integer argument")));
+                        }
+                        let rank = [IntRank::Short,IntRank::Int,IntRank::Long,IntRank::LongLong]
+                            .into_iter().find(|&rank| self.target.bits(rank)==u16::from(bits))
+                            .ok_or_else(||type_error(at,format!("{name} requires exact unsigned {bits}-bit type")))?;
+                        let ty=CType::Integer{rank,unsigned:true};
+                        let argument=self.convert(typed,&ty);
+                        return Ok(Some(CheckedExpr::value(ty,CheckedExprKind::BuiltinByteSwap(bits,Box::new(argument)))));
+                    }
+                    builtins::BuiltinId::BuiltinVaStart => {
+                        let list = self.check_va_list_operand(&args[0], span,
+                            "__builtin_va_start")?;
+                        // GNU C requires the last named parameter here,
+                        // but it is checked as an unevaluated operand.
+                        self.check_expr(&args[1],
+                            args[1].location().unwrap_or(span))?;
+                        return Ok(Some(CheckedExpr::value(CType::Void,
+                            CheckedExprKind::BuiltinVaStart(Box::new(list)))));
+                    }
+                    builtins::BuiltinId::BuiltinC23VaStart => {
+                        // C23 `va_start` (GCC 15 `<stdarg.h>` spelling
+                        // `__builtin_c23_va_start`): the list operand
+                        // goes through the same canonical checks as
+                        // the GNU builtin, and the optional second
+                        // source argument remains an unevaluated
+                        // operand that is checked only when present.
+                        let list = self.check_va_list_operand(&args[0], span,
+                            name)?;
+                        if args.len() == 2 {
+                            self.check_expr(&args[1],
+                                args[1].location().unwrap_or(span))?;
+                        }
+                        return Ok(Some(CheckedExpr::value(CType::Void,
+                            CheckedExprKind::BuiltinVaStart(Box::new(list)))));
+                    }
+                    builtins::BuiltinId::BuiltinVaEnd => {
+                        let list = self.check_va_list_operand(&args[0], span,
+                            "__builtin_va_end")?;
+                        return Ok(Some(CheckedExpr::value(CType::Void,
+                            CheckedExprKind::BuiltinVaEnd(Box::new(list)))));
+                    }
+                    builtins::BuiltinId::Unreachable => {
+                        return Ok(Some(CheckedExpr::value(CType::Void,
+                            CheckedExprKind::BuiltinUnreachable)));
+                    }
+                    builtins::BuiltinId::BitManip(kind,bits) => {
+                        let rank=[IntRank::Int,IntRank::Long,IntRank::LongLong]
+                            .into_iter().find(|&rank| self.target.bits(rank)==u16::from(bits))
+                            .ok_or_else(||type_error(span,format!("{name} requires an exact {bits}-bit integer type")))?;
+                        let ty=CType::Integer{rank,unsigned:true};
+                        let mut checked=Vec::with_capacity(args.len());
+                        for argument in args {
+                            let at=argument.location().unwrap_or(span);
+                            let value=self.check_expr(argument,at)?.rvalue();
+                            if !value.ty.is_integer() {
+                                return Err(type_error(at,format!("{name} requires integer arguments")));
+                            }
+                            checked.push(self.convert(value,&ty));
+                        }
+                        return Ok(Some(CheckedExpr::value(ty,
+                            CheckedExprKind::BuiltinBitManip(kind,bits,checked))));
+                    }
+                    _ => return self.check_atomic_builtin(spec, args, span).map(Some),
+                }
+            }
+        } else if name == "__builtin_va_arg" {
+            return Err(Diagnostic::coded(span,
+                DiagnosticCode::SemanticInvalidOperatorOperands,
+                "__builtin_va_arg requires its type-name syntax and is not an ordinary call"));
+        } else if !(name.starts_with("__builtin_") && self.lookup(name).is_some_and(|symbol|
+            symbol.kind == SymbolKind::Function && symbol.linkage == Linkage::Internal
+            && symbol.defined)) {
+            // Unknown reserved names still fail closed. A previously
+            // defined internal C helper (e.g. mrustc's clz64) has a
+            // checked body and is not an unresolved intrinsic.
+            return Err(Diagnostic::coded(span,
+                DiagnosticCode::SemanticInvalidOperatorOperands,
+                format!("unsupported compiler builtin {name}; no implicit external call")));
+        }
+        Ok(None)
+    }
+
     fn check_expr(&mut self, expr: &Expr, span: Span) -> Result<CheckedExpr, Diagnostic> {
         if self.expr_depth >= MAX_RECURSION_DEPTH {
             return Err(type_error(span,
@@ -5469,218 +5701,11 @@ impl Checker {
                 // lowering admission. Never turn an unimplemented GNU atomic
                 // into a plain external call, regardless of a visible symbol.
                 if let Expr::Name(name) = callee.without_location() {
-                    if let Some((op, fixed)) = builtins::overflow_builtin(name) {
-                        return self.check_overflow_builtin(op, fixed, args, span);
-                    }
-                    if let Some(spec) = builtins::runtime::lookup_runtime_builtin(name) {
-                        if args.len() != spec.parameters.len() {
-                            return Err(Diagnostic::coded(span,
-                                DiagnosticCode::SemanticWrongArgumentCount,
-                                format!("{name} expects exactly {} arguments", spec.parameters.len())));
+                    // Ordinary user functions must not scan builtin registries.
+                    if builtins::reserved_name(name) {
+                        if let Some(checked) = self.check_reserved_builtin_call(name, args, span)? {
+                            return Ok(checked);
                         }
-                        let params: Vec<_> = spec.parameters.iter().map(|param| match param {
-                            builtins::runtime::RuntimeParameter::SignedInt => CType::int(),
-                        }).collect();
-                        let mut checked_args = Vec::with_capacity(args.len());
-                        for (arg, ty) in args.iter().zip(&params) {
-                            let at = arg.location().unwrap_or(span);
-                            let typed = self.check_expr(arg, at)?;
-                            checked_args.push(self.convert_for_assignment(typed, ty, arg, at)?);
-                        }
-                        let callee = CheckedExpr {
-                            ty: CType::Function { result: Box::new(CType::Void), params },
-                            category: Category::Function,
-                            kind: CheckedExprKind::Name(format!(".mini_c_runtime.{}", spec.source_name)),
-                            source_span: Some(span),
-                        };
-                        return Ok(CheckedExpr::value(CType::Void,
-                            CheckedExprKind::Call(Box::new(callee), checked_args)));
-                    }
-                    if let Some(spec) = builtins::lookup(name) {
-                        if matches!(spec.lowering, builtins::LoweringClass::AtomicIrRequired
-                            | builtins::LoweringClass::AtomicCapabilityQuery
-                            | builtins::LoweringClass::FloatNan
-                            | builtins::LoweringClass::FloatClassify
-                            | builtins::LoweringClass::VarArgsIrRequired
-                            | builtins::LoweringClass::NoReturnIrRequired)
-                            || self.lookup(name).is_none()
-                        {
-                            // C23 `__builtin_c23_va_start` admits the list
-                            // operand alone or with the optional unevaluated
-                            // last-parameter operand; every other builtin
-                            // keeps its exact registered arity.
-                            if spec.id == builtins::BuiltinId::BuiltinC23VaStart {
-                                if !(1..=spec.argument_count).contains(&args.len()) {
-                                    return Err(Diagnostic::coded(span,
-                                        DiagnosticCode::SemanticWrongArgumentCount,
-                                        format!("{name} expects one or two arguments")));
-                                }
-                            } else if args.len() != spec.argument_count {
-                                return Err(Diagnostic::coded(span,
-                                    DiagnosticCode::SemanticWrongArgumentCount,
-                                    if spec.argument_count == 1 {
-                                        format!("{name} expects exactly one argument")
-                                    } else {
-                                        format!("{name} expects exactly {} arguments", spec.argument_count)
-                                    }));
-                            }
-                            match spec.id {
-                                builtins::BuiltinId::AtomicIsLockFree =>
-                                    return self.check_atomic_lock_free(&args[0],span),
-                                builtins::BuiltinId::IsInfSign => {
-                                    let arg=&args[0];
-                                    let at=arg.location().unwrap_or(span);
-                                    let checked=self.check_expr(arg,at)?.rvalue();
-                                    if !matches!(checked.ty.unqualified(),
-                                        CType::Floating(mini_c_syntax::ast::FloatRank::Float |
-                                                        mini_c_syntax::ast::FloatRank::Double))
-                                    {
-                                        return Err(type_error(at,
-                                            "__builtin_isinf_sign requires a float or double argument"));
-                                    }
-                                    return Ok(CheckedExpr::value(CType::int(),
-                                        CheckedExprKind::BuiltinIsInfSign(Box::new(checked))));
-                                }
-                                builtins::BuiltinId::IsNan => {
-                                    let arg=&args[0];
-                                    let at=arg.location().unwrap_or(span);
-                                    let checked=self.check_expr(arg,at)?.rvalue();
-                                    if !matches!(checked.ty.unqualified(),
-                                        CType::Floating(mini_c_syntax::ast::FloatRank::Float |
-                                                        mini_c_syntax::ast::FloatRank::Double))
-                                    {
-                                        return Err(type_error(at,
-                                            "__builtin_isnan requires a float or double argument"));
-                                    }
-                                    return Ok(CheckedExpr::value(CType::int(),
-                                        CheckedExprKind::BuiltinIsNan(Box::new(checked))));
-                                }
-                                builtins::BuiltinId::Nan(bits) => {
-                                    let arg=&args[0];
-                                    if !matches!(arg.without_location(), Expr::StringLiteral(bytes) if bytes.as_slice()==[0]) {
-                                        return Err(type_error(arg.location().unwrap_or(span),
-                                            format!("{name} requires an empty string-literal NaN payload")));
-                                    }
-                                    let rank=if bits==32 {
-                                        mini_c_syntax::ast::FloatRank::Float
-                                    } else {
-                                        mini_c_syntax::ast::FloatRank::Double
-                                    };
-                                    return Ok(CheckedExpr::value(CType::Floating(rank),
-                                        CheckedExprKind::FloatLiteral("NaN".to_owned())));
-                                }
-                                builtins::BuiltinId::Ctz32 => {
-                                    let argument = &args[0];
-                                    let argument_span = argument.location().unwrap_or(span);
-                                    let typed = self.check_expr(argument, argument_span)?.rvalue();
-                                    if !typed.ty.is_integer() {
-                                        return Err(Diagnostic::coded(argument_span,
-                                            DiagnosticCode::SemanticInvalidOperatorOperands,
-                                            "__builtin_ctz requires an integer argument"));
-                                    }
-                                    // The backend already implements this
-                                    // single-evaluation unsigned-int builtin.
-                                    let uint = CType::Integer {
-                                        rank: IntRank::Int, unsigned: true,
-                                    };
-                                    let argument = self.convert(typed, &uint);
-                                    return Ok(CheckedExpr::value(CType::int(),
-                                        CheckedExprKind::BuiltinCtz(Box::new(argument))));
-                                }
-                                builtins::BuiltinId::BitCount(kind,rank) => {
-                                    let argument=&args[0];
-                                    let at=argument.location().unwrap_or(span);
-                                    let typed=self.check_expr(argument,at)?.rvalue();
-                                    if !typed.ty.is_integer() {
-                                        return Err(type_error(at,format!("{name} requires an integer argument")));
-                                    }
-                                    let argument=self.convert(typed,&CType::Integer{rank,unsigned:true});
-                                    return Ok(CheckedExpr::value(CType::int(),CheckedExprKind::BuiltinBitCount(kind,Box::new(argument))));
-                                }
-                                builtins::BuiltinId::ByteSwap(bits) => {
-                                    let argument = &args[0];
-                                    let at = argument.location().unwrap_or(span);
-                                    let typed = self.check_expr(argument, at)?.rvalue();
-                                    if !typed.ty.is_integer() {
-                                        return Err(type_error(at, format!("{name} requires an integer argument")));
-                                    }
-                                    let rank = [IntRank::Short,IntRank::Int,IntRank::Long,IntRank::LongLong]
-                                        .into_iter().find(|&rank| self.target.bits(rank)==u16::from(bits))
-                                        .ok_or_else(||type_error(at,format!("{name} requires exact unsigned {bits}-bit type")))?;
-                                    let ty=CType::Integer{rank,unsigned:true};
-                                    let argument=self.convert(typed,&ty);
-                                    return Ok(CheckedExpr::value(ty,CheckedExprKind::BuiltinByteSwap(bits,Box::new(argument))));
-                                }
-                                builtins::BuiltinId::BuiltinVaStart => {
-                                    let list = self.check_va_list_operand(&args[0], span,
-                                        "__builtin_va_start")?;
-                                    // GNU C requires the last named parameter here,
-                                    // but it is checked as an unevaluated operand.
-                                    self.check_expr(&args[1],
-                                        args[1].location().unwrap_or(span))?;
-                                    return Ok(CheckedExpr::value(CType::Void,
-                                        CheckedExprKind::BuiltinVaStart(Box::new(list))));
-                                }
-                                builtins::BuiltinId::BuiltinC23VaStart => {
-                                    // C23 `va_start` (GCC 15 `<stdarg.h>` spelling
-                                    // `__builtin_c23_va_start`): the list operand
-                                    // goes through the same canonical checks as
-                                    // the GNU builtin, and the optional second
-                                    // source argument remains an unevaluated
-                                    // operand that is checked only when present.
-                                    let list = self.check_va_list_operand(&args[0], span,
-                                        name)?;
-                                    if args.len() == 2 {
-                                        self.check_expr(&args[1],
-                                            args[1].location().unwrap_or(span))?;
-                                    }
-                                    return Ok(CheckedExpr::value(CType::Void,
-                                        CheckedExprKind::BuiltinVaStart(Box::new(list))));
-                                }
-                                builtins::BuiltinId::BuiltinVaEnd => {
-                                    let list = self.check_va_list_operand(&args[0], span,
-                                        "__builtin_va_end")?;
-                                    return Ok(CheckedExpr::value(CType::Void,
-                                        CheckedExprKind::BuiltinVaEnd(Box::new(list))));
-                                }
-                                builtins::BuiltinId::Unreachable => {
-                                    return Ok(CheckedExpr::value(CType::Void,
-                                        CheckedExprKind::BuiltinUnreachable));
-                                }
-                                builtins::BuiltinId::BitManip(kind,bits) => {
-                                    let rank=[IntRank::Int,IntRank::Long,IntRank::LongLong]
-                                        .into_iter().find(|&rank| self.target.bits(rank)==u16::from(bits))
-                                        .ok_or_else(||type_error(span,format!("{name} requires an exact {bits}-bit integer type")))?;
-                                    let ty=CType::Integer{rank,unsigned:true};
-                                    let mut checked=Vec::with_capacity(args.len());
-                                    for argument in args {
-                                        let at=argument.location().unwrap_or(span);
-                                        let value=self.check_expr(argument,at)?.rvalue();
-                                        if !value.ty.is_integer() {
-                                            return Err(type_error(at,format!("{name} requires integer arguments")));
-                                        }
-                                        checked.push(self.convert(value,&ty));
-                                    }
-                                    return Ok(CheckedExpr::value(ty,
-                                        CheckedExprKind::BuiltinBitManip(kind,bits,checked)));
-                                }
-                                _ => return self.check_atomic_builtin(spec, args, span),
-                            }
-                        }
-                    } else if name == "__builtin_va_arg" {
-                        return Err(Diagnostic::coded(span,
-                            DiagnosticCode::SemanticInvalidOperatorOperands,
-                            "__builtin_va_arg requires its type-name syntax and is not an ordinary call"));
-                    } else if builtins::reserved_name(name)
-                        && !(name.starts_with("__builtin_") && self.lookup(name).is_some_and(|symbol|
-                            symbol.kind == SymbolKind::Function && symbol.linkage == Linkage::Internal
-                            && symbol.defined)) {
-                        // Unknown reserved names still fail closed. A previously
-                        // defined internal C helper (e.g. mrustc's clz64) has a
-                        // checked body and is not an unresolved intrinsic.
-                        return Err(Diagnostic::coded(span,
-                            DiagnosticCode::SemanticInvalidOperatorOperands,
-                            format!("unsupported compiler builtin {name}; no implicit external call")));
                     }
                 }
                 let callee_span = callee.location().unwrap_or(span);

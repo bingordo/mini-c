@@ -6218,6 +6218,96 @@ fn defined_internal_builtin_named_helpers_use_checked_calls() {
 }
 
 #[test]
+fn ordinary_named_calls_bypass_builtin_dispatch_at_scale() {
+    let mut source = String::from(
+        "static int ordinary(int x) { return x + 1; }\n\
+         int f(int x) {\n",
+    );
+    for _ in 0..10_000 {
+        source.push_str("x = ordinary(x);\n");
+    }
+    source.push_str("return x; }\n");
+    let mut parser = Parser::new(&source);
+    let mut checker = Checker::new(Target::default()).unwrap();
+    check_stream(&mut parser, &mut checker, |_| Ok(())).unwrap();
+    assert_eq!(checker.builtin_dispatch_entries, 0,
+        "ordinary named calls entered builtin dispatch");
+
+    let mut parser = Parser::new("int f(int x) { return __builtin_ctz(x); }");
+    let mut checker = Checker::new(Target::default()).unwrap();
+    check_stream(&mut parser, &mut checker, |_| Ok(())).unwrap();
+    assert_eq!(checker.builtin_dispatch_entries, 1,
+        "reserved builtin spelling must still enter builtin dispatch");
+}
+
+#[test]
+fn all_supported_builtin_spellings_remain_reserved_and_resolve() {
+    for spec in builtins::REGISTRY.iter().chain(builtins::ADDRESS_REGISTRY.iter()) {
+        assert!(builtins::reserved_name(spec.name), "{}", spec.name);
+        assert_eq!(builtins::lookup(spec.name).map(|entry| entry.name), Some(spec.name));
+    }
+    for (name, symbol) in [("__builtin_abort", "abort"), ("__builtin_exit", "exit")] {
+        assert!(builtins::reserved_name(name));
+        assert_eq!(builtins::runtime::lookup_runtime_builtin(name)
+            .map(|spec| spec.library_symbol), Some(symbol));
+    }
+    for op in ["add", "sub", "mul"] {
+        let generic = format!("__builtin_{op}_overflow");
+        assert!(builtins::reserved_name(&generic));
+        assert!(builtins::overflow_builtin(&generic).is_some());
+        for sign in ["s", "u"] {
+            for suffix in ["", "l", "ll"] {
+                let name = format!("__builtin_{sign}{op}{suffix}_overflow");
+                assert!(builtins::reserved_name(&name));
+                assert!(builtins::overflow_builtin(&name).is_some(), "{name}");
+            }
+        }
+    }
+    for name in ["__sync_fetch_and_add", "__builtin_fake", "__atomic_unknown"] {
+        assert!(builtins::reserved_name(name));
+        assert!(builtins::lookup(name).is_none());
+    }
+}
+
+#[test]
+fn ordinary_internal_and_declared_builtin_spellings_keep_distinct_paths() {
+    let items = check("int ordinary(int x) { return x; } int f(int x) { return ordinary(x); }").unwrap();
+    let CheckedItem::Function(fun) = &items[1] else { panic!("function"); };
+    let CheckedStmt::Block(stmts) = &fun.body else { panic!("body"); };
+    let CheckedStmt::Return(Some(result)) = &stmts[0] else { panic!("return"); };
+    assert!(matches!(result.kind, CheckedExprKind::Call(..)),
+        "ordinary named call must remain an ordinary call");
+
+    let items = check(
+        "static inline unsigned long __builtin_clz64(unsigned long v) { return v ? 0 : 1; } \
+         unsigned long f(unsigned long v) { return __builtin_clz64(v); }"
+    ).unwrap();
+    let CheckedItem::Function(fun) = &items[1] else { panic!("function"); };
+    let CheckedStmt::Block(stmts) = &fun.body else { panic!("body"); };
+    let CheckedStmt::Return(Some(result)) = &stmts[0] else { panic!("return"); };
+    assert!(matches!(result.kind, CheckedExprKind::Call(..)),
+        "defined internal helper must remain an ordinary checked call");
+
+    let items = check(
+        "extern int __builtin_ctz(int); int f(int x) { return __builtin_ctz(x); }"
+    ).unwrap();
+    let CheckedItem::Function(fun) = &items[1] else { panic!("function"); };
+    let CheckedStmt::Block(stmts) = &fun.body else { panic!("body"); };
+    let CheckedStmt::Return(Some(result)) = &stmts[0] else { panic!("return"); };
+    assert!(matches!(result.kind, CheckedExprKind::Call(..)),
+        "declared external with builtin spelling must use ordinary call checking");
+
+    let items = check("int f(int x) { return __builtin_ctz(x); }").unwrap();
+    let CheckedItem::Function(fun) = &items[0] else { panic!("function"); };
+    let CheckedStmt::Block(stmts) = &fun.body else { panic!("body"); };
+    let CheckedStmt::Return(Some(result)) = &stmts[0] else { panic!("return"); };
+    assert!(matches!(result.kind, CheckedExprKind::BuiltinCtz(_)),
+        "supported reserved builtin must still resolve as a builtin");
+    reject("void f(void) { __builtin_fake(); }", "unsupported compiler builtin");
+    reject("void f(int *p) { __sync_fetch_and_add(p, 1); }", "unsupported compiler builtin");
+}
+
+#[test]
 fn c11_lock_free_query_checks_atomic_layout_and_preserves_operand() {
     for ty in ["_Atomic int","_Atomic long","_Atomic(int*)","const _Atomic short"] {
         let source=format!("void f({ty} *p){{__atomic_c11_is_lock_free(p);}}");
