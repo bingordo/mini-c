@@ -3005,3 +3005,51 @@ fn cli_va_list_helpers_accept_valid_va_arg_but_reject_invalid_contexts() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn cli_target_validation_rejects_unrepresentable_models_and_preserves_layouts() {
+    let path = std::env::temp_dir().join(format!("mini-c-target-validate-{}.c", std::process::id()));
+    let p = path.to_str().unwrap();
+    std::fs::write(&path, "int f(void) { return sizeof(int); }\n").unwrap();
+    for (target, width_field) in [
+        (Target { int_bits: 17, ..Target::default() }, "int_bits"),
+        (Target { int_bits: 24, ..Target::default() }, "int_bits"),
+        (Target { long_bits: 24, ..Target::default() }, "long_bits"),
+        (Target { pointer_bits: 16, ..Target::wasm32() }, "pointer_bits"),
+        (Target { pointer_bits: 32, ..Target::default() }, "pointer_bits"),
+    ] {
+        let first = check_with_target_mode(
+            p, None, &WarningPolicy::default(), GnuExtensions::Enabled, target
+        ).expect_err("invalid target must fail CLI validation");
+        let second = check_with_target_mode(
+            p, None, &WarningPolicy::default(), GnuExtensions::Enabled, target
+        ).expect_err("invalid target diagnostics must be deterministic");
+        assert_eq!(first, second, "{target:?}");
+        assert!(first.contains("invalid target:"), "{target:?}: {first}");
+        assert!(first.contains(width_field), "{target:?}: {first}");
+    }
+
+    for target in [
+        Target::default(),
+        Target::wasm32(),
+        Target { char_is_signed: false, int_bits: 16, long_bits: 32, pointer_bits: 32 },
+        Target { char_is_signed: true, int_bits: 16, long_bits: 32, pointer_bits: 64 },
+        Target { char_is_signed: true, int_bits: 32, long_bits: 32, pointer_bits: 64 },
+        Target { char_is_signed: true, int_bits: 64, long_bits: 64, pointer_bits: 64 },
+    ] {
+        let source = format!(concat!(
+            "_Static_assert(sizeof(int) == {}, \"int\");",
+            "_Static_assert(sizeof(long) == {}, \"long\");",
+            "_Static_assert(sizeof(void *) == {}, \"pointer\");",
+            "_Static_assert(sizeof(long double) == 16, \"long double\");",
+            "struct Layout {{ char c; short s; int i; long l; long long ll;",
+            " void *p; double d; long double ld; }};",
+            "int probe(void) {{ return sizeof(struct Layout); }}"
+        ), target.int_bits / 8, target.long_bits / 8, target.pointer_bits / 8);
+        std::fs::write(&path, source).unwrap();
+        check_with_target_mode(
+            p, None, &WarningPolicy::default(), GnuExtensions::Enabled, target
+        ).unwrap_or_else(|error| panic!("{target:?}: {error}"));
+    }
+    std::fs::remove_file(path).unwrap();
+}

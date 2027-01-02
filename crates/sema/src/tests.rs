@@ -4504,6 +4504,57 @@ fn wasm32_target_rejects_invalid_pointer_width() {
 }
 
 #[test]
+fn checker_target_validation_rejects_unrepresentable_models_and_accepts_matrix() {
+    let invalid = [
+        Target { int_bits: 17, ..Target::default() },
+        Target { int_bits: 24, ..Target::default() },
+        Target { int_bits: 48, ..Target::default() },
+        Target { long_bits: 24, ..Target::default() },
+        Target { long_bits: 48, ..Target::default() },
+        Target { int_bits: 64, long_bits: 32, ..Target::default() },
+        Target { pointer_bits: 16, ..Target::wasm32() },
+        Target { pointer_bits: 48, ..Target::wasm32() },
+        Target { pointer_bits: 32, ..Target::default() },
+    ];
+    for target in invalid {
+        let first = Checker::new(target).err().expect("invalid target must be rejected");
+        let second = Checker::new(target).err().expect("invalid target must stay rejected");
+        assert!(first.message.starts_with("invalid target:"), "{target:?}: {first:?}");
+        assert_eq!(first.message, second.message, "deterministic diagnostic for {target:?}");
+    }
+
+    let valid = [
+        Target::default(),
+        Target::wasm32(),
+        Target { char_is_signed: true, int_bits: 16, long_bits: 16, pointer_bits: 32 },
+        Target { char_is_signed: false, int_bits: 16, long_bits: 32, pointer_bits: 32 },
+        Target { char_is_signed: true, int_bits: 16, long_bits: 32, pointer_bits: 64 },
+        Target { char_is_signed: true, int_bits: 32, long_bits: 32, pointer_bits: 64 },
+        Target { char_is_signed: true, int_bits: 64, long_bits: 64, pointer_bits: 64 },
+        Target { char_is_signed: false, int_bits: 16, long_bits: 64, pointer_bits: 64 },
+    ];
+    for target in valid {
+        let source = format!(concat!(
+            "_Static_assert(sizeof(int) == {}, \"int\");",
+            "_Static_assert(sizeof(long) == {}, \"long\");",
+            "_Static_assert(sizeof(void *) == {}, \"pointer\");",
+            "_Static_assert(sizeof(long double) == 16, \"long double\");",
+            "struct Layout {{ char c; short s; int i; long l; long long ll;",
+            " void *p; double d; long double ld; }};",
+            "int probe(void) {{ return sizeof(struct Layout); }}"
+        ), target.int_bits / 8, target.long_bits / 8, target.pointer_bits / 8);
+        let mut parser = Parser::new(&source);
+        let mut checker = Checker::new(target)
+            .unwrap_or_else(|error| panic!("{target:?}: {error:?}"));
+        let mut items = Vec::new();
+        check_stream(&mut parser, &mut checker, |item| { items.push(item); Ok(()) })
+            .unwrap_or_else(|error| panic!("{target:?}: {error:?}"));
+        assert!(items.iter().any(|item| matches!(item,
+            CheckedItem::Function(function) if function.name == "probe")), "{target:?}");
+    }
+}
+
+#[test]
 fn asm2_checked_basic_asm_retains_opaque_effect_and_exact_template() {
     let items = check(r#"int f(void) { __asm__ volatile ("nop" "\n" "mfence"); return 7; }"#)
         .expect("basic asm should parse and type-check");
