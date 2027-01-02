@@ -1,0 +1,84 @@
+//! Static initializer constants must match GCC's C11 constant-expression
+//! boundaries and emit the same numeric values at runtime.
+use mini_c_cranelift::compile_source;
+use std::{fs, path::PathBuf, process::Command};
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "minic-static-initializer-{label}-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn static_initializer_constants_match_gcc_and_execute() {
+    let cases = [
+        ("extern double runtime(void); double bad = runtime();\n", false),
+        ("struct S { int x; }; extern struct S get(void); struct S also_bad = get();\n", false),
+        ("struct S { double x; }; extern double runtime(void); static struct S bad = { runtime() };\n", false),
+        ("static int ok = 1.75; int main(void) { return ok; }\n", true),
+        ("static int ok = 1.75 + 0.25; int main(void) { return ok; }\n", true),
+        ("static int ok = (int)(1.5f + 0.5f); int main(void) { return ok; }\n", true),
+        ("struct S { int x; }; static struct S s = { 1.75 }; int main(void) { return s.x; }\n", true),
+        ("struct S { int x; }; extern struct S get(void); int main(void) { struct S local = get(); return local.x; }\n", true),
+    ];
+    let dir = temp_dir("oracle");
+    let cc_available = Command::new("cc").arg("--version").output().is_ok();
+    for (index, (source, accepted)) in cases.iter().enumerate() {
+        let native_accepted = compile_source(source).is_ok();
+        assert_eq!(native_accepted, *accepted, "native case {index}: {source}");
+        if cc_available {
+            let file = dir.join(format!("case{index}.c"));
+            fs::write(&file, source).unwrap();
+            let gcc = Command::new("cc")
+                .args(["-std=c11", "-pedantic-errors", "-fsyntax-only"])
+                .arg(&file)
+                .output().unwrap();
+            assert_eq!(gcc.status.success(), *accepted,
+                "GCC oracle case {index}: {source}\n{}",
+                String::from_utf8_lossy(&gcc.stderr));
+        }
+    }
+    fs::remove_dir_all(&dir).unwrap();
+
+    let source = r#"
+struct S { int x; double y; };
+static int ok = 1.75;
+static int ok_expr = 1.75 + 0.25;
+static int ok_cast = (int)(1.5f + 0.5f);
+static double widened = 1 + 2;
+static double half = 1.0 / 2.0;
+static _Bool flag = 0.5;
+static struct S record = { 1.75, 2 };
+int main(void) {
+    return ok != 1 || ok_expr != 2 || ok_cast != 2 || widened != 3.0
+        || half != 0.5 || flag != 1 || record.x != 1 || record.y != 2.0;
+}
+"#;
+    let object = compile_source(source).expect("static conversion fixture compiles");
+    let dir = temp_dir("run");
+    let source_path = dir.join("fixture.c");
+    fs::write(&source_path, source).unwrap();
+    fs::write(dir.join("native.o"), object).unwrap();
+    let link = Command::new("cc").current_dir(&dir)
+        .args(["native.o", "-o", "native"])
+        .output().unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(dir.join("native")).output().unwrap();
+    assert!(run.status.success(),
+        "native static initializer fixture failed: {:?}",
+        run.status);
+
+    let gcc_exe = dir.join("gcc_oracle");
+    let gcc = Command::new("cc")
+        .args(["-std=c11", "-pedantic-errors"])
+        .arg(&source_path).arg("-o").arg(&gcc_exe)
+        .output().unwrap();
+    assert!(gcc.status.success(), "GCC executable oracle: {}",
+        String::from_utf8_lossy(&gcc.stderr));
+    let gcc_run = Command::new(&gcc_exe).output().unwrap();
+    assert!(gcc_run.status.success(), "GCC executable oracle exited {:?}", gcc_run.status);
+    fs::remove_dir_all(&dir).unwrap();
+}

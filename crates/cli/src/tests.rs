@@ -2656,6 +2656,35 @@ fn cli_check_scales_over_ordinary_calls_while_preserving_builtin_diagnostics() {
 }
 
 #[test]
+fn cli_static_initializer_constants_and_runtime_boundaries() {
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-static-initializer-{}-{}.c", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()));
+    let p = path.to_str().unwrap();
+    let cases = [
+        ("extern double runtime(void); double bad = runtime();\n", false),
+        ("struct S { int x; }; extern struct S get(void); struct S also_bad = get();\n", false),
+        ("struct S { double x; }; extern double runtime(void); static struct S bad = { runtime() };\n", false),
+        ("static int ok = 1.75; int main(void) { return ok; }\n", true),
+        ("static int ok = 1.75 + 0.25; int main(void) { return ok; }\n", true),
+        ("struct S { int x; }; static struct S s = { 1.75 }; int main(void) { return s.x; }\n", true),
+        ("extern double runtime(void); struct S {int x;}; extern struct S get(void); int f(void) { double a = runtime(); struct S b = get(); return (int)a + b.x; }\n", true),
+    ];
+    for (source, accepted) in cases {
+        std::fs::write(&path, source).unwrap();
+        match check(p, None) {
+            Ok(()) => assert!(accepted, "unexpected acceptance: {source}"),
+            Err(error) => {
+                assert!(!accepted, "unexpected rejection: {source}: {error}");
+                assert!(error.contains("constant expression"), "{source}: {error}");
+            }
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn static_assert_checks_block_and_file_scope_conditions() {
     let path = std::env::temp_dir().join(format!("mini-c-static-assert-{}.c", std::process::id()));
     let p = path.to_str().unwrap();
