@@ -150,27 +150,25 @@ fn legacy_byte_in_character_constant_keeps_its_value() {
     );
 }
 
-/// A legacy byte where a token must start must still be rejected, exactly
-/// like the genuine non-ASCII identifiers this frontend already rejects:
-/// the internal CPP preserves the byte as an escape character and the
-/// syntax lexer refuses it at parse time ("invalid character"), which is
-/// the stage where non-ASCII identifier bytes have always been diagnosed.
-/// GCC likewise rejects these bytes ("stray '\262' in program"); only the
-/// diagnostic stage differs from GCC, as it does for valid UTF-8 today.
+/// A legacy byte where a token must start must still be rejected.
+/// The CPP now reports this error directly rather than deferring it to the
+/// syntax lexer; both materialized and streaming paths must retain it.
 #[test]
 fn legacy_byte_in_identifier_position_is_still_rejected() {
     let fixture = Fixture::new(b"int ok;\nint bad\xb2name;\n", &[]);
-    let internal = fixture.internal().unwrap();
-    // The byte is preserved, not silently dropped or replaced.
-    assert!(internal.contains('\u{e0b2}'));
-    assert!(!internal.contains('\u{fffd}'));
-    // The syntax lexer rejects the escaped byte at token position.
-    let error = mini_c_syntax::lexer::scan(&internal).unwrap_err();
-    assert_eq!(error.code, mini_c_syntax::diag::DiagnosticCode::LexicalInvalidCharacter);
-    // Genuine non-ASCII identifiers behave identically (no blind relaxation).
+    let error = fixture.internal().unwrap_err().to_string();
+    assert!(error.contains("error[E0001]") && error.contains(":2:8:"), "{error}");
+    let stream = fixture.stream_spellings().unwrap_err();
+    assert!(stream.contains("error[E0001]") && stream.contains(":2:8:"), "{stream}");
+    // Source decoding still preserves the original bytes.
+    let decoded = decode_source_bytes(b"int bad\xb2name;");
+    assert_eq!(encode_source_text(&decoded), b"int bad\xb2name;".to_vec());
+    // Genuine non-ASCII identifiers are still rejected by Mini-C's parser.
     let unicode = Fixture::new("int ok;\nint bad\u{e9}name;\n".as_bytes(), &[]);
-    let unicode_output = unicode.internal().unwrap();
-    assert!(mini_c_syntax::lexer::scan(&unicode_output).is_err());
+    match unicode.internal() {
+        Ok(output) => assert!(mini_c_syntax::lexer::scan(&output).is_err()),
+        Err(error) => assert!(error.to_string().contains("error[E0001]"), "{error}"),
+    }
 }
 
 #[test]
@@ -187,11 +185,11 @@ fn legacy_byte_in_included_header_comment_is_accepted() {
 #[test]
 fn invalid_and_truncated_sequences_round_trip_exactly() {
     // Lone continuation bytes, an overlong form and a sequence truncated at
-    // EOF inside a comment: accepted, and every original byte recoverable.
+    // EOF inside a line comment: accepted, and every original byte recoverable.
     for body in [
         &b"/* lone \xb2 byte */\nint x;\n"[..],
         &b"/* overlong \xc0\xaf */\nint x;\n"[..],
-        &b"/* truncated \xe2\x82"[..],
+        &b"// truncated \xe2\x82"[..],
         &b"// eof comment with \xf0\x90\x28 tail\nint x;\n"[..],
     ] {
         let fixture = Fixture::new(body, &[]);
@@ -199,6 +197,15 @@ fn invalid_and_truncated_sequences_round_trip_exactly() {
         let decoded = decode_source_bytes(body);
         assert_eq!(encode_source_text(&decoded), body.to_vec());
     }
+}
+
+#[test]
+fn unterminated_block_comment_with_truncated_bytes_is_rejected() {
+    let body = b"/* truncated \xe2\x82";
+    let fixture = Fixture::new(body, &[]);
+    let error = fixture.internal().unwrap_err().to_string();
+    assert!(error.contains("error[E0004]"), "{error}");
+    assert_eq!(encode_source_text(&decode_source_bytes(body)), body.to_vec());
 }
 
 #[test]
@@ -239,18 +246,16 @@ fn external_cpp_parity_for_legacy_comment_and_literal() {
 
 #[test]
 fn line_locations_survive_legacy_bytes() {
-    // Newlines are ASCII and never escaped, so a legacy byte earlier in the
-    // file cannot move any following line: the escaped byte below still
-    // sits on line 4 of the preprocessed output, and the syntax lexer
-    // rejects it there.
+    // Newlines are ASCII and never escaped: the diagnostic for the bad
+    // identifier must retain its physical line after a legacy-byte comment.
     let fixture = Fixture::new(
         b"/* comment \xb2 spanning\n   two lines */\nint a;\nint b\xb2ad;\n",
         &[],
     );
-    let internal = fixture.internal().unwrap();
-    let escape = internal.find('\u{e0b2}').expect("escaped byte preserved");
-    assert_eq!(internal[..escape].matches('\n').count(), 3, "line 4 preserved");
-    assert!(mini_c_syntax::lexer::scan(&internal).is_err());
+    let error = fixture.internal().unwrap_err().to_string();
+    assert!(error.contains(":4:6:") && error.contains("error[E0001]"), "{error}");
+    let error = fixture.stream_spellings().unwrap_err();
+    assert!(error.contains(":4:6:") && error.contains("error[E0001]"), "{error}");
 }
 
 #[test]

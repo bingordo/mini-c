@@ -302,6 +302,22 @@ impl Iterator for Tokenizer<'_> {
                 // trigraph). It is not necessarily a valid parser token.
                 '\\' => {
                     self.cursor.bump();
+                    // C99 6.4p1's last pp-token category explicitly includes
+                    // non-whitespace characters not matching another category.
+                    // Diagnose the suspicious spelling without rejecting -E;
+                    // the parser must still reject it as an ordinary C token.
+                    self.record_diagnostic(Diagnostic {
+                        level: Level::Warning,
+                        code: None,
+                        message: "standalone backslash outside a literal or universal character name".into(),
+                        labels: vec![Label {
+                            span: self.span_from(lo),
+                            message: "not an ordinary C token".into(),
+                            primary: true,
+                        }],
+                        notes: Vec::new(),
+                        help: Vec::new(),
+                    });
                     return Some(self.make_token(PpTokenKind::Unknown, lo));
                 }
 
@@ -1238,7 +1254,9 @@ mod standalone_backslash_tests {
             assert_eq!(token.kind, PpTokenKind::Unknown);
             assert_eq!(token.span.hi.0 as usize, spelling.len());
             assert!(tokenizer.next().is_none());
-            assert!(tokenizer.take_diagnostics().is_empty());
+            let diagnostics = tokenizer.take_diagnostics();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].level, Level::Warning);
         }
     }
 }

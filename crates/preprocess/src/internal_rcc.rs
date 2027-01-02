@@ -633,6 +633,20 @@ mod tests {
     use super::*;
     use std::{ffi::OsString, time::{SystemTime, UNIX_EPOCH}};
 
+    #[test]
+    fn named_variadic_dialect_policy_is_explicit() {
+        let enabled = |args: &[&str]| {
+            options_from_args(&args.iter().map(OsString::from).collect::<Vec<_>>())
+                .unwrap().gnu_named_variadic
+        };
+        assert!(!enabled(&[]));
+        assert!(enabled(&["-std=gnu99"]));
+        assert!(enabled(&["-D_GNU_SOURCE"]));
+        assert!(!enabled(&["-D_GNU_SOURCE", "-U_GNU_SOURCE"]));
+        assert!(!enabled(&["-std=c99", "-D_GNU_SOURCE"]));
+        assert!(!enabled(&["-std=gnu99", "-std=c99"]));
+    }
+
     fn normalized_materialized_signature(text: &str) -> Vec<String> {
         let mut lines = Vec::new();
         for line in text.lines() {
