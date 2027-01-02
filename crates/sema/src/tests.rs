@@ -6821,17 +6821,27 @@ fn variadic_definition_signature_and_va_builtins() {
 
 #[test]
 fn va_builtins_require_variadic_definition_and_va_list_operand() {
-    for source in [
+    reject(
         "typedef __builtin_va_list va_list; int f(int x) { va_list ap; __builtin_va_start(ap, x); return 0; }",
-        "typedef __builtin_va_list va_list; int f(int x) { va_list ap; __builtin_va_arg(ap, int); return 0; }",
+        "variadic function definition");
+    // Caller-owned lists may be passed to ordinary fixed-prototype helpers,
+    // which may consume/end/copy them even though this function is not itself
+    // the variadic definition.
+    for source in [
+        "typedef __builtin_va_list va_list; int f(int x) { va_list ap; return __builtin_va_arg(ap, int); }",
         "typedef __builtin_va_list va_list; int f(int x) { va_list ap; __builtin_va_end(ap); return 0; }",
+        "typedef __builtin_va_list va_list; int f(int x) { va_list ap, copy; __builtin_va_copy(copy, ap); __builtin_va_end(copy); return 0; }",
+        "typedef __builtin_va_list va_list; int first(__builtin_va_list ap) { return __builtin_va_arg(ap, int); }",
     ] {
-        reject(source, "variadic function definition");
+        check(source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
     }
     for source in [
         "int f(int count, ...) { int x = 0; __builtin_va_start(x, count); return 0; }",
         "int f(int count, ...) { int x = 0; __builtin_va_arg(x, int); return x; }",
         "int f(int count, ...) { int x = 0; __builtin_va_end(x); return 0; }",
+        "int f(int x) { int y = 0; __builtin_va_arg(y, int); return y; }",
+        "int f(int x) { int y = 0; __builtin_va_end(y); return y; }",
+        "int f(int x) { int y = 0, z = 0; __builtin_va_copy(y, z); return y; }",
     ] {
         reject(source, "__builtin_va_list");
     }
@@ -6839,6 +6849,85 @@ fn va_builtins_require_variadic_definition_and_va_list_operand() {
         "__builtin_va_list");
     reject("int f(int count, ...) { unsigned long x = __builtin_va_arg(missing, unsigned long); return 0; }",
         "undeclared identifier");
+}
+
+#[test]
+fn va_list_passed_to_ordinary_helper_retains_tag_pointer_and_copy_checks() {
+    use mini_c_syntax::ast::FloatRank;
+    let source = r#"
+        typedef __builtin_va_list va_list;
+        static int first(__builtin_va_list ap) { return __builtin_va_arg(ap, int); }
+        static double second(va_list ap) { return __builtin_va_arg(ap, double); }
+        static void copy(va_list dest, va_list src) {
+            __builtin_va_copy(dest, src);
+            __builtin_va_end(dest);
+        }
+        int f(int n, ...) {
+            va_list ap;
+            __builtin_va_start(ap, n);
+            int r = first(ap);
+            double d = second(ap);
+            __builtin_va_end(ap);
+            return r + (int)d;
+        }
+    "#;
+    let items = check(source).unwrap();
+    let first_param_type = items.iter().find_map(|item| match item {
+        CheckedItem::Function(function) if function.name == "first" =>
+            function.params.first().map(|param| param.ty.clone()),
+        _ => None,
+    }).expect("first parameter type");
+    for (name, expected_result) in [("first", CType::int()),
+        ("second", CType::Floating(FloatRank::Double))] {
+        let function = items.iter().find_map(|item| match item {
+            CheckedItem::Function(function) if function.name == name => Some(function),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing {name}"));
+        let CType::Function { result, params } = &function.signature else {
+            panic!("fixed helper signature expected");
+        };
+        assert_eq!(**result, expected_result);
+        assert_eq!(params[0], function.params[0].ty);
+        let CType::Pointer(tag) = &function.params[0].ty else {
+            panic!("{:?} parameter must decay from va_list array to tag pointer",
+                function.params[0].ty);
+        };
+        assert!(matches!(tag.unqualified(), CType::Struct { identity: u64::MAX,
+            tag: Some(tag), .. } if tag == "__va_list_tag"));
+        let CheckedStmt::Block(stmts) = &function.body else { panic!("body") };
+        let CheckedStmt::Return(Some(value)) = &stmts[0] else { panic!("return") };
+        let CheckedExprKind::BuiltinVaArg { list } = &value.kind else {
+            panic!("builtin va_arg expected");
+        };
+        assert!(matches!(list.ty.unqualified(), CType::Pointer(tag)
+            if matches!(tag.unqualified(), CType::Struct { identity: u64::MAX,
+                tag: Some(tag), .. } if tag == "__va_list_tag")));
+    }
+    let copy = items.iter().find_map(|item| match item {
+        CheckedItem::Function(function) if function.name == "copy" => Some(function),
+        _ => None,
+    }).unwrap();
+    let CheckedStmt::Block(stmts) = &copy.body else { panic!("copy body") };
+    let CheckedStmt::Expr(Some(call)) = &stmts[0] else { panic!("va_copy") };
+    let CheckedExprKind::BuiltinVaCopy { dest, src } = &call.kind else {
+        panic!("checked va_copy expected");
+    };
+    for list in [dest, src] {
+        assert!(matches!(list.ty.unqualified(), CType::Pointer(tag)
+            if matches!(tag.unqualified(), CType::Struct { identity: u64::MAX,
+                tag: Some(tag), .. } if tag == "__va_list_tag")));
+    }
+    let f = items.iter().find_map(|item| match item {
+        CheckedItem::Function(function) if function.name == "f" => Some(function),
+        _ => None,
+    }).unwrap();
+    let CheckedStmt::Block(stmts) = &f.body else { panic!("f body") };
+    let CheckedStmt::Decl(call_decl) = &stmts[2] else { panic!("first(ap) decl") };
+    let Some(CheckedExpr { kind: CheckedExprKind::Call(_, args), .. }) =
+        &call_decl.initializer else { panic!("call initializer") };
+    assert_eq!(args[0].ty, first_param_type,
+        "caller passes va_list pointer after array-to-pointer decay");
+    assert!(matches!(args[0].kind, CheckedExprKind::ArrayDecay(_)));
 }
 
 #[test]
