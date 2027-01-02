@@ -3472,3 +3472,74 @@ fn raw_buffered_check_shares_policy_discovery_for_false_positives_and_real_pragm
     assert_eq!(raw_policy_builds(), 1);
     std::fs::remove_file(path).unwrap();
 }
+
+#[cfg(feature = "internal-cpp")]
+#[test]
+fn bare_function_like_macro_names_match_cli_modes_and_gcc() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    const BODY_TOKENS: usize = 512;
+    const BARE_USES: usize = 64;
+    let wide_body = std::iter::repeat_n("1", BODY_TOKENS)
+        .collect::<Vec<_>>().join(" ");
+    let references = std::iter::repeat_n("(WIDE == 0)", BARE_USES)
+        .collect::<Vec<_>>().join(" + ");
+    let source = format!(concat!(
+        "#define WIDE(x) {}\n",
+        "#define SCALE(x) ((x) * 2)\n",
+        "#define OBJ 17\n",
+        "#define ZERO() 9\n",
+        "int (*WIDE)(int);\n",
+        "int (*ZERO)(void);\n",
+        "int apply(int x) {{ return SCALE(x) + OBJ + ZERO(); }}\n",
+        "int zero_ref(void) {{ return ZERO == 0; }}\n",
+        "int bare_refs(void) {{ return {}; }}\n",
+    ), wide_body, references);
+    let dir = std::env::temp_dir().join(format!(
+        "mini-c-cli-bare-macro-{}-{}", std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.join("bare.c");
+    std::fs::write(&root, &source).unwrap();
+    let args: Vec<OsString> = ["-E", "-std=c11", "-nostdinc"].into_iter()
+        .map(OsString::from).collect();
+    let internal = preprocess::Config { executable: "internal".into(), args: args.clone() };
+    let streamed = preprocess::Config { executable: "internal-stream".into(), args: args.clone() };
+    for (label, config) in [("internal", &internal), ("internal-stream", &streamed)] {
+        let result = check(root.to_str().unwrap(), Some(config));
+        assert!(result.is_ok(), "{label}: {result:?}");
+    }
+    let scan = |text: &str| {
+        mini_c_syntax::lexer::scan(text).expect("scan preprocessed output").into_iter()
+            .map(|token| token.text.to_string()).collect::<Vec<_>>()
+    };
+    let internal_tokens = scan(
+        &preprocess::file(&root, &internal).expect("internal CPP output"));
+    let cc_available = std::process::Command::new("cc").arg("--version").output().is_ok();
+    if cc_available {
+        let external = preprocess::Config { executable: "cc".into(), args: args.clone() };
+        let result = check(root.to_str().unwrap(), Some(&external));
+        assert!(result.is_ok(), "host cc: {result:?}");
+        let external_tokens = scan(
+            &preprocess::file(&root, &external).expect("host cc output"));
+        assert_eq!(external_tokens, internal_tokens, "internal/host cc token parity");
+        let gcc = std::process::Command::new("cc")
+            .args(["-std=c11", "-E", "-P", "-nostdinc"])
+            .arg(&root).output().unwrap();
+        assert!(gcc.status.success(), "GCC oracle: {}",
+            String::from_utf8_lossy(&gcc.stderr));
+        let gcc_tokens = scan(std::str::from_utf8(&gcc.stdout).unwrap());
+        assert_eq!(gcc_tokens, internal_tokens, "GCC -E -P token parity");
+    }
+
+    let invalid = source.replace(
+        "int zero_ref(void) { return ZERO == 0; }",
+        "int zero_ref(void) { return ZERO + missing; }",
+    );
+    std::fs::write(&root, invalid).unwrap();
+    let batch_error = check(root.to_str().unwrap(), Some(&internal)).unwrap_err();
+    let stream_error = check(root.to_str().unwrap(), Some(&streamed)).unwrap_err();
+    assert_eq!(stream_error, batch_error, "bare macro diagnostic parity");
+    assert!(batch_error.contains(":8:"), "{batch_error}");
+    assert!(batch_error.contains("missing"), "{batch_error}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

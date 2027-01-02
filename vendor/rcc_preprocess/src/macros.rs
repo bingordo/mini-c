@@ -1,5 +1,7 @@
 //! Macro table, macro definitions, and the *hide set* tracked per expansion.
 
+use std::sync::Arc;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Canonical spelling of the variadic pseudo-parameter.
@@ -131,13 +133,13 @@ pub type HideSet = FxHashSet<Symbol>;
 /// Name -> definition table. Later passes (conditional `#undef`) may remove entries.
 #[derive(Default, Debug)]
 pub struct MacroTable {
-    map: FxHashMap<Symbol, MacroDef>,
+    map: FxHashMap<Symbol, Arc<MacroDef>>,
 }
 
 impl MacroTable {
     /// Define or redefine a macro. C99 §6.10.3p2: redefinition must match.
     pub fn define(&mut self, def: MacroDef) {
-        self.map.insert(def.name, def);
+        self.map.insert(def.name, Arc::new(def));
     }
 
     /// Remove a definition. Returns whether it existed. Callers that
@@ -149,7 +151,13 @@ impl MacroTable {
 
     /// Look up a definition.
     pub fn get(&self, name: Symbol) -> Option<&MacroDef> {
-        self.map.get(&name)
+        self.map.get(&name).map(Arc::as_ref)
+    }
+
+    /// Borrow a definition through a shared handle so expansion can keep
+    /// the immutable replacement list alive while mutating expander state.
+    pub(crate) fn get_shared(&self, name: Symbol) -> Option<Arc<MacroDef>> {
+        self.map.get(&name).cloned()
     }
 
     /// Whether a macro with this name is currently defined.
@@ -166,7 +174,7 @@ impl MacroTable {
 
     /// Iterate every definition.
     pub fn iter(&self) -> impl Iterator<Item = &MacroDef> {
-        self.map.values()
+        self.map.values().map(Arc::as_ref)
     }
 }
 

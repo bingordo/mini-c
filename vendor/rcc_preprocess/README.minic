@@ -13,6 +13,12 @@ from the spelling span through token substitution, rescanning and builtins.
 The original spelling spans must remain untouched so #/## keep their C99
 semantics. See docs/Internal_CPP_Prototype.md and issue #12.
 
+Macro definitions are shared immutably through the table, and expand.rs
+checks function-like invocation eligibility against the borrowed definition
+and lookahead token before taking a shared definition or allocating a trace
+frame. Bare function-like macro names therefore keep their original tokens
+and spans without copying replacement bodies. See issue #499.
+
 Mini-C uses the shared mini-c-syntax::source_charset decoder via
 src/source_charset.rs so root and included files decode with the same
 GCC-compatible, byte-preserving input charset policy. Non-UTF-8 bytes in comments and literals are
