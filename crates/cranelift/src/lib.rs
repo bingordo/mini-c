@@ -482,11 +482,29 @@ fn static_relocation_source(expr: &CheckedExpr) -> Option<RelocationSource> {
 /// are rejected explicitly. Relocations remain separate from raw bytes.
 type StaticAggregate = (Vec<u8>, Vec<(u32, RelocationSource)>);
 
+fn static_integer_initializer_value(init: &CheckedExpr) -> Result<i128> {
+    match mini_c_sema::const_eval::evaluate_arithmetic(init, Target::default()) {
+        Ok(mini_c_sema::const_eval::ScalarConstant::Integer(value)) => Ok(value),
+        Ok(mini_c_sema::const_eval::ScalarConstant::Float(_)) =>
+            Err("expected an integer initializer value".into()),
+        Err(why) => Err(why.to_string()),
+    }
+}
+
 fn static_fp_initializer_bytes(ty: &CType, init: &CheckedExpr) -> Result<Option<Vec<u8>>> {
-    match ty.unqualified() {
-        CType::Floating(FloatRank::Float) => Ok(Some((mini_c_sema::const_eval::evaluate_float(init, Target::default())? as f32).to_le_bytes().to_vec())),
-        CType::Floating(FloatRank::Double) => Ok(Some(mini_c_sema::const_eval::evaluate_float(init, Target::default())?.to_le_bytes().to_vec())),
-        _ => Ok(None),
+    let CType::Floating(rank) = ty.unqualified() else { return Ok(None); };
+    let value = match mini_c_sema::const_eval::evaluate_arithmetic(init, Target::default())? {
+        mini_c_sema::const_eval::ScalarConstant::Float(value) => value,
+        mini_c_sema::const_eval::ScalarConstant::Integer(value) => match rank {
+            FloatRank::Float => f64::from(value as f32),
+            FloatRank::Double => value as f64,
+            _ => return Err("unsupported static floating initializer".into()),
+        },
+    };
+    match rank {
+        FloatRank::Float => Ok(Some((value as f32).to_le_bytes().to_vec())),
+        FloatRank::Double => Ok(Some(value.to_le_bytes().to_vec())),
+        _ => Err("unsupported static floating initializer".into()),
     }
 }
 
@@ -518,7 +536,7 @@ fn static_initializer_bytes(
         let end = at.checked_add(unit_bytes).ok_or("bit-field offset overflow")?;
         let bytes = out.get_mut(at..end)
             .ok_or("bit-field storage extends beyond aggregate")?;
-        let value = mini_c_sema::const_eval::evaluate(init, Target::default())
+        let value = static_integer_initializer_value(init)
             .map_err(|why| format!("nonconstant bit-field initializer: {why}"))?;
         let mask = if info.width == 64 {
             u64::MAX
@@ -614,7 +632,7 @@ fn static_initializer_bytes(
                 } else if let Some(bytes) = static_fp_initializer_bytes(ty, init)? {
                     out[offset..end].copy_from_slice(&bytes);
                 } else if ty.is_integer() {
-                    let value = mini_c_sema::const_eval::evaluate(init, Target::default())
+                    let value = static_integer_initializer_value(init)
                         .map_err(|e| format!("nonconstant aggregate initializer: {e}"))?;
                     out[offset..end].copy_from_slice(&value.to_le_bytes()[..size]);
                 } else if matches!(ty.unqualified(), CType::Pointer(_)) {
@@ -872,7 +890,7 @@ impl Compiler {
                     }
                 }
             } else {
-                mini_c_sema::const_eval::evaluate(init, Target::default())
+                static_integer_initializer_value(init)
                     .map_err(|e| format!("global initializer for '{name}': {e}"))?
             };
             let size = decl.ty.size_bytes(Target::default())

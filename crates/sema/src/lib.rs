@@ -3478,13 +3478,35 @@ impl Checker {
             return Err(type_error(span, "array initializer requires aggregate initialization support"));
         }
         if ty.is_integer() {
-            if let Err(why) = const_eval::evaluate(expression, self.target) {
+            let strict_failure = if expression.ty.is_integer() {
+                match const_eval::evaluate(expression, self.target) {
+                    Ok(_) => return Ok(()),
+                    Err("not an integer constant expression") =>
+                        Some("not an integer constant expression"),
+                    Err(why) => return Err(type_error(span,
+                        format!("initializer is not a valid integer constant expression: {why}"))),
+                }
+            } else {
+                None
+            };
+            if let Err(why) = const_eval::evaluate_arithmetic_as(expression, ty, self.target) {
                 if !const_eval::static_integer_address(expression, self.target)
                     .is_some_and(|(root, _)| self.static_address_root(root)) {
                     return Err(type_error(span,
-                        format!("initializer is not a valid integer constant expression: {why}")));
+                        format!("initializer is not a valid integer constant expression: {}",
+                            strict_failure.unwrap_or(why))));
                 }
             }
+        } else if matches!(ty, CType::Floating(_)) {
+            if let Err(why) = const_eval::evaluate_arithmetic_as(expression, ty, self.target) {
+                return Err(type_error(span,
+                    format!("initializer is not a constant expression: {why}")));
+            }
+        } else if matches!(ty, CType::Struct { .. } | CType::Union { .. })
+            && ty.same_type(expression.ty.unqualified())
+        {
+            return Err(type_error(span,
+                "initializer is not a constant expression"));
         } else if matches!(ty, CType::Pointer(_)) {
             // A checked C null pointer initializer is commonly represented
             // as a conversion from an integer constant expression (including

@@ -115,6 +115,33 @@ pub fn static_integer_address(expr: &CheckedExpr, target: Target) -> Option<(&Ch
     }
 }
 
+fn convert_float_to_integer(value: f64, dest: &CType, target: Target)
+    -> Result<i128, &'static str>
+{
+    let CType::Integer { rank, unsigned } = dest.unqualified() else {
+        return Err("not an integer destination");
+    };
+    if !value.is_finite() {
+        return Err("non-finite floating constant in integer constant expression");
+    }
+    if *rank == IntRank::Bool { return Ok(i128::from(value != 0.0)); }
+    let truncated = value.trunc();
+    let bits = target.bits(*rank);
+    if *unsigned {
+        let limit = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+        if truncated < 0.0 || truncated > limit as f64 {
+            return Err("floating constant outside destination unsigned range");
+        }
+        Ok(truncated as u128 as i128)
+    } else {
+        let bound = 1i128 << (bits - 1);
+        if truncated < -(bound as f64) || truncated > (bound - 1) as f64 {
+            return Err("floating constant outside destination signed range");
+        }
+        Ok(truncated as i128)
+    }
+}
+
 /// C99/C11 6.6p6 permits a floating constant as the immediate operand of a
 /// cast in an integer constant expression. Evaluate exactly that shape; a
 /// general floating expression is still not an integer constant expression.
@@ -122,7 +149,7 @@ fn immediate_float_cast(inner: &CheckedExpr, dest: &CType, target: Target)
     -> Result<Option<i128>, &'static str>
 {
     let CheckedExprKind::FloatLiteral(text) = &inner.kind else { return Ok(None); };
-    let CType::Integer { rank, unsigned } = dest.unqualified() else { return Ok(None); };
+    if !matches!(dest.unqualified(), CType::Integer { .. }) { return Ok(None); }
     let value = match inner.ty.unqualified() {
         CType::Floating(FloatRank::Float) => f64::from(f32::from_bits(
             crate::float_literal::binary32_bits(text)
@@ -132,25 +159,7 @@ fn immediate_float_cast(inner: &CheckedExpr, dest: &CType, target: Target)
                 .map_err(|_| "invalid binary64 floating constant")?),
         _ => return Err("extended floating constant in integer constant expression is unsupported"),
     };
-    if !value.is_finite() {
-        return Err("non-finite floating constant in integer constant expression");
-    }
-    if *rank == IntRank::Bool { return Ok(Some(i128::from(value != 0.0))); }
-    let truncated = value.trunc();
-    let bits = target.bits(*rank);
-    if *unsigned {
-        let limit = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
-        if truncated < 0.0 || truncated > limit as f64 {
-            return Err("floating constant outside destination unsigned range");
-        }
-        Ok(Some(truncated as u128 as i128))
-    } else {
-        let bound = 1i128 << (bits - 1);
-        if truncated < -(bound as f64) || truncated > (bound - 1) as f64 {
-            return Err("floating constant outside destination signed range");
-        }
-        Ok(Some(truncated as i128))
-    }
+    convert_float_to_integer(value, dest, target).map(Some)
 }
 
 
@@ -201,6 +210,260 @@ pub fn evaluate_float(expr: &CheckedExpr, target: Target) -> Result<f64, &'stati
     let value = if *rank == FloatRank::Float { f64::from(value as f32) } else { value };
     if !value.is_finite() { return Err("non-finite floating initializer"); }
     Ok(value)
+}
+
+/// Typed result of a C arithmetic constant expression before any
+/// destination conversion. Used by static-initializer validation and static
+/// data emission; integer constant expression callers keep using `evaluate`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScalarConstant {
+    Integer(i128),
+    Float(f64),
+}
+
+fn decode_float_literal(text: &str, rank: FloatRank) -> Result<f64, &'static str> {
+    match rank {
+        FloatRank::Float => Ok(f64::from(f32::from_bits(
+            crate::float_literal::binary32_bits(text)
+                .map_err(|_| "invalid binary32 constant")?))),
+        FloatRank::Double => Ok(f64::from_bits(
+            crate::float_literal::binary64_bits(text)
+                .map_err(|_| "invalid binary64 constant")?)),
+        _ => Err("unsupported floating initializer type"),
+    }
+}
+
+fn checked_float_value(value: f64, rank: FloatRank) -> Result<f64, &'static str> {
+    let value = if rank == FloatRank::Float { f64::from(value as f32) } else { value };
+    if !value.is_finite() {
+        return Err("non-finite floating initializer");
+    }
+    Ok(value)
+}
+
+fn floating_rank(ty: &CType) -> Result<FloatRank, &'static str> {
+    match ty.unqualified() {
+        CType::Floating(rank @ (FloatRank::Float | FloatRank::Double)) => Ok(*rank),
+        CType::Floating(_) => Err("unsupported floating initializer type"),
+        _ => Err("not an arithmetic constant expression"),
+    }
+}
+
+fn convert_scalar(
+    value: ScalarConstant, dest: &CType, target: Target,
+) -> Result<ScalarConstant, &'static str> {
+    match dest.unqualified() {
+        CType::Integer { .. } => match value {
+            ScalarConstant::Integer(value) =>
+                normalize(value, dest, target).map(ScalarConstant::Integer),
+            ScalarConstant::Float(value) =>
+                convert_float_to_integer(value, dest, target).map(ScalarConstant::Integer),
+        },
+        CType::Floating(rank @ (FloatRank::Float | FloatRank::Double)) => match value {
+            ScalarConstant::Integer(value) => {
+                let converted = if *rank == FloatRank::Float {
+                    f64::from(value as f32)
+                } else { value as f64 };
+                checked_float_value(converted, *rank).map(ScalarConstant::Float)
+            }
+            ScalarConstant::Float(value) =>
+                checked_float_value(value, *rank).map(ScalarConstant::Float),
+        },
+        CType::Floating(_) => Err("unsupported floating initializer type"),
+        _ => Err("not an arithmetic constant expression"),
+    }
+}
+
+fn integer_unary(op: UnOp, value: i128, ty: &CType, target: Target)
+    -> Result<i128, &'static str>
+{
+    match op {
+        UnOp::Plus => Ok(value),
+        UnOp::Neg => {
+            let negated = value.checked_neg().ok_or("signed integer overflow in constant expression")?;
+            bounded_arithmetic(negated, ty, target)
+        }
+        UnOp::Not => Ok(i128::from(value == 0)),
+        UnOp::BitNot => normalize(!value, ty, target),
+        UnOp::Deref | UnOp::Address => Err("not an integer constant expression"),
+    }
+}
+
+fn integer_binary(
+    op: BinOp, a: i128, b: i128, ty: &CType, target: Target,
+) -> Result<i128, &'static str> {
+    if matches!(op, BinOp::Shl | BinOp::Shr) {
+        let CType::Integer { rank, unsigned } = ty.unqualified() else {
+            return Err("shift requires integer type");
+        };
+        let width = target.bits(*rank);
+        if b < 0 || b >= i128::from(width) {
+            return Err("shift count out of range in constant expression");
+        }
+        let count = u32::try_from(b).map_err(|_| "shift count out of range")?;
+        return match op {
+            BinOp::Shl => {
+                if !*unsigned && a < 0 {
+                    return Err("left shift of negative signed integer");
+                }
+                let shifted = a.checked_shl(count).ok_or("invalid left shift")?;
+                if *unsigned {
+                    normalize(shifted, ty, target)
+                } else {
+                    bounded_arithmetic(shifted, ty, target)
+                }
+            }
+            BinOp::Shr => normalize(a >> count, ty, target),
+            _ => unreachable!(),
+        };
+    }
+    let result = match op {
+        BinOp::Add => a.checked_add(b),
+        BinOp::Sub => a.checked_sub(b),
+        BinOp::Mul => a.checked_mul(b),
+        BinOp::Div => a.checked_div(b),
+        BinOp::Mod => a.checked_rem(b),
+        BinOp::Eq => return Ok(i128::from(a == b)),
+        BinOp::Ne => return Ok(i128::from(a != b)),
+        BinOp::Lt => return Ok(i128::from(a < b)),
+        BinOp::Le => return Ok(i128::from(a <= b)),
+        BinOp::Gt => return Ok(i128::from(a > b)),
+        BinOp::Ge => return Ok(i128::from(a >= b)),
+        BinOp::BitAnd => return normalize(a & b, ty, target),
+        BinOp::BitOr => return normalize(a | b, ty, target),
+        BinOp::BitXor => return normalize(a ^ b, ty, target),
+        BinOp::And => return Ok(i128::from(a != 0 && b != 0)),
+        BinOp::Or => return Ok(i128::from(a != 0 || b != 0)),
+        BinOp::Shl | BinOp::Shr => unreachable!(),
+    };
+    let result = result.ok_or("integer constant expression divides by zero or overflows")?;
+    bounded_arithmetic(result, ty, target)
+}
+
+fn float_binary(op: BinOp, a: f64, b: f64, rank: FloatRank)
+    -> Result<f64, &'static str>
+{
+    let value = if rank == FloatRank::Float {
+        let (a, b) = (a as f32, b as f32);
+        f64::from(match op {
+            BinOp::Add => a + b, BinOp::Sub => a - b, BinOp::Mul => a * b,
+            BinOp::Div if b != 0.0 => a / b,
+            _ => return Err("unsupported floating constant operation"),
+        })
+    } else {
+        match op {
+            BinOp::Add => a + b, BinOp::Sub => a - b, BinOp::Mul => a * b,
+            BinOp::Div if b != 0.0 => a / b,
+            _ => return Err("unsupported floating constant operation"),
+        }
+    };
+    checked_float_value(value, rank)
+}
+
+fn truthy(value: ScalarConstant) -> bool {
+    match value {
+        ScalarConstant::Integer(value) => value != 0,
+        ScalarConstant::Float(value) => value != 0.0,
+    }
+}
+
+fn evaluate_scalar_inner(expr: &CheckedExpr, target: Target)
+    -> Result<ScalarConstant, &'static str>
+{
+    match &expr.kind {
+        CheckedExprKind::FloatLiteral(text) => {
+            let rank = floating_rank(&expr.ty)?;
+            let value = decode_float_literal(text, rank)?;
+            checked_float_value(value, rank).map(ScalarConstant::Float)
+        }
+        CheckedExprKind::Literal(_) | CheckedExprKind::EnumConstant(_) |
+        CheckedExprKind::BuiltinBitCount(..) | CheckedExprKind::BuiltinByteSwap(..) =>
+            evaluate(expr, target).map(ScalarConstant::Integer),
+        CheckedExprKind::Convert(inner) => {
+            let value = evaluate_scalar_inner(inner, target)?;
+            convert_scalar(value, &expr.ty, target)
+        }
+        CheckedExprKind::Unary(op, inner) => {
+            let value = evaluate_scalar_inner(inner, target)?;
+            match op {
+                UnOp::Plus => match value {
+                    ScalarConstant::Integer(value) => Ok(ScalarConstant::Integer(value)),
+                    ScalarConstant::Float(value) =>
+                        checked_float_value(value, floating_rank(&expr.ty)?)
+                            .map(ScalarConstant::Float),
+                },
+                UnOp::Neg => match value {
+                    ScalarConstant::Integer(value) =>
+                        integer_unary(UnOp::Neg, value, &expr.ty, target)
+                            .map(ScalarConstant::Integer),
+                    ScalarConstant::Float(value) =>
+                        checked_float_value(-value, floating_rank(&expr.ty)?)
+                            .map(ScalarConstant::Float),
+                },
+                UnOp::Not => Ok(ScalarConstant::Integer(match value {
+                    ScalarConstant::Integer(value) => i128::from(value == 0),
+                    ScalarConstant::Float(value) => i128::from(value == 0.0),
+                })),
+                UnOp::BitNot => match value {
+                    ScalarConstant::Integer(value) =>
+                        integer_unary(UnOp::BitNot, value, &expr.ty, target)
+                            .map(ScalarConstant::Integer),
+                    ScalarConstant::Float(_) => Err("not an arithmetic constant expression"),
+                },
+                UnOp::Deref | UnOp::Address => Err("not an arithmetic constant expression"),
+            }
+        }
+        CheckedExprKind::Conditional(condition, yes, no) => {
+            let condition = evaluate_scalar_inner(condition, target)?;
+            evaluate_scalar_inner(if truthy(condition) { yes } else { no }, target)
+        }
+        CheckedExprKind::Binary(op, lhs, rhs) => {
+            let left = evaluate_scalar_inner(lhs, target)?;
+            if matches!(op, BinOp::And | BinOp::Or) {
+                if (matches!(op, BinOp::And) && !truthy(left))
+                    || (matches!(op, BinOp::Or) && truthy(left))
+                {
+                    return Ok(ScalarConstant::Integer(i128::from(matches!(op, BinOp::Or))));
+                }
+                let right = evaluate_scalar_inner(rhs, target)?;
+                return Ok(ScalarConstant::Integer(i128::from(truthy(right))));
+            }
+            let right = evaluate_scalar_inner(rhs, target)?;
+            match (left, right) {
+                (ScalarConstant::Integer(a), ScalarConstant::Integer(b)) =>
+                    integer_binary(*op, a, b, &expr.ty, target)
+                        .map(ScalarConstant::Integer),
+                (ScalarConstant::Float(a), ScalarConstant::Float(b)) => match op {
+                    BinOp::Eq => Ok(ScalarConstant::Integer(i128::from(a == b))),
+                    BinOp::Ne => Ok(ScalarConstant::Integer(i128::from(a != b))),
+                    BinOp::Lt => Ok(ScalarConstant::Integer(i128::from(a < b))),
+                    BinOp::Le => Ok(ScalarConstant::Integer(i128::from(a <= b))),
+                    BinOp::Gt => Ok(ScalarConstant::Integer(i128::from(a > b))),
+                    BinOp::Ge => Ok(ScalarConstant::Integer(i128::from(a >= b))),
+                    _ => float_binary(*op, a, b, floating_rank(lhs.ty.unqualified())?)
+                        .map(ScalarConstant::Float),
+                },
+                _ => Err("not an arithmetic constant expression"),
+            }
+        }
+        _ => Err("not an arithmetic constant expression"),
+    }
+}
+
+/// Evaluate an arithmetic constant expression at its checked operand types.
+pub fn evaluate_arithmetic(expr: &CheckedExpr, target: Target)
+    -> Result<ScalarConstant, &'static str>
+{
+    evaluate_scalar_inner(expr, target)
+}
+
+/// Evaluate an arithmetic constant expression and apply the C assignment
+/// conversion to its destination scalar type.
+pub fn evaluate_arithmetic_as(expr: &CheckedExpr, ty: &CType, target: Target)
+    -> Result<ScalarConstant, &'static str>
+{
+    let value = evaluate_arithmetic(expr, target)?;
+    convert_scalar(value, ty, target)
 }
 
 pub fn evaluate(expr: &CheckedExpr, target: Target) -> Result<i128, &'static str> {

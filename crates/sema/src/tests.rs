@@ -1221,6 +1221,63 @@ fn static_initializers_respect_target_arithmetic_and_short_circuit() {
 }
 
 #[test]
+fn static_initializers_require_constant_expressions_for_scalars_and_records() {
+    // GCC 14.2 -std=c11 -pedantic-errors rejects runtime calls for static
+    // float and record objects, while accepting the same automatic initializers.
+    reject("extern double runtime(void); double bad = runtime();", "constant expression");
+    reject("struct S { int x; }; extern struct S get(void); struct S also_bad = get();", "constant expression");
+    reject("struct S { double x; }; extern double runtime(void); static struct S bad = { runtime() };", "constant expression");
+    reject("struct S { int x; }; static struct S first = {1}; static struct S copy_bad = first;", "constant expression");
+    reject("int f(void) { extern double runtime(void); static double bad = runtime(); return 0; }", "constant expression");
+    reject("int f(void) { struct S {int x;}; extern struct S get(void); static struct S bad = get(); return 0; }", "constant expression");
+    reject("static int overflow = 1e100;", "floating constant outside destination signed range");
+    check(concat!(
+        "extern double runtime(void); struct S {int x;}; extern struct S get(void);",
+        "int f(void) { double a = runtime(); struct S b = get();",
+        "struct S c = { runtime() }; return (int)a + b.x + c.x; }"
+    )).unwrap();
+
+    let items = check(concat!(
+        "static int trunc = 1.75;",
+        "static int folded = 1.75 + 0.25;",
+        "static int casted = (int)(1.5f + 0.5f);",
+        "static double widened = 1 + 2;",
+        "static double divided = 1.0 / 2.0;",
+        "static _Bool flag = 0.5;",
+        "struct S { int x; double y; };",
+        "static struct S record = { 1.75, 2 };",
+    )).unwrap();
+    let initializer = |name: &str| -> &CheckedExpr {
+        items.iter().find_map(|item| match item {
+            CheckedItem::Declaration(decl) if decl.name == name =>
+                decl.initializer.as_ref(),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing initializer for {name}"))
+    };
+    use const_eval::ScalarConstant::{Float as FloatValue, Integer as IntValue};
+    let target = Target::default();
+    assert_eq!(const_eval::evaluate_arithmetic_as(initializer("trunc"), &CType::int(), target),
+        Ok(IntValue(1)));
+    assert_eq!(const_eval::evaluate_arithmetic_as(initializer("folded"), &CType::int(), target),
+        Ok(IntValue(2)));
+    assert_eq!(const_eval::evaluate_arithmetic_as(initializer("casted"), &CType::int(), target),
+        Ok(IntValue(2)));
+    assert_eq!(const_eval::evaluate_arithmetic_as(initializer("widened"),
+        &CType::Floating(mini_c_syntax::ast::FloatRank::Double), target), Ok(FloatValue(3.0)));
+    assert_eq!(const_eval::evaluate_arithmetic_as(initializer("divided"),
+        &CType::Floating(mini_c_syntax::ast::FloatRank::Double), target), Ok(FloatValue(0.5)));
+    assert_eq!(const_eval::evaluate_arithmetic_as(initializer("flag"),
+        &CType::Integer { rank: IntRank::Bool, unsigned: true }, target), Ok(IntValue(1)));
+    let CheckedExprKind::Initializer(values) = &initializer("record").kind else {
+        panic!("record initializer expected");
+    };
+    assert_eq!(const_eval::evaluate_arithmetic_as(&values[0], &CType::int(), target),
+        Ok(IntValue(1)));
+    assert_eq!(const_eval::evaluate_arithmetic_as(&values[1],
+        &CType::Floating(mini_c_syntax::ast::FloatRank::Double), target), Ok(FloatValue(2.0)));
+}
+
+#[test]
 fn explicit_signed_char_overrides_target_plain_char() {
     let target = Target { char_is_signed: false, ..Target::default() };
     let mut checker = Checker::new(target).unwrap();
