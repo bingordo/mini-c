@@ -3213,3 +3213,32 @@ fn cli_target_validation_rejects_unrepresentable_models_and_preserves_layouts() 
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn cli_checks_dense_and_repeated_initializers() {
+    let path = std::env::temp_dir().join(format!(
+        "mini-c-dense-initializers-{}-{}.c", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos()));
+    let p = path.to_str().unwrap();
+    let mut dense = String::new();
+    for i in 0..4096 {
+        if i > 0 { dense.push(','); }
+        dense.push_str(&(i % 257).to_string());
+    }
+    let mut designators = String::new();
+    for i in 0..1024 {
+        if i > 0 { designators.push(','); }
+        designators.push_str(&format!("[{}][{}]={}", (i / 4) % 4, i % 4, i));
+    }
+    let source = format!(concat!(
+        "int dense[4096] = {{ {} }};\n",
+        "int grid[4][4] = {{ {} }};\n",
+        "union U {{ unsigned a:3; unsigned b:5; }};\n",
+        "union U u = {{ .a=1, .b=3, .a=5 }};\n",
+        "int repeated[8] = {{ [0]=1, [7]=2, [0]=3 }};\n",
+    ), dense, designators);
+    std::fs::write(&path, source).unwrap();
+    check(p, None).unwrap_or_else(|error| panic!("dense initializer rejected: {error}"));
+    std::fs::remove_file(path).unwrap();
+}

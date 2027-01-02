@@ -577,6 +577,10 @@ pub struct Checker {
     member_linear_comparisons: Cell<usize>,
     #[cfg(test)]
     complete_record_type_calls: Cell<usize>,
+    #[cfg(test)]
+    initializer_shallow_scans: Cell<usize>,
+    #[cfg(test)]
+    initializer_deep_scans: Cell<usize>,
     pack_policy: std::rc::Rc<RefCell<mini_c_syntax::pack::SourcePackPolicy>>,
     // Suppress runtime operator warnings while checking definitely unevaluated operands.
     suppress_operator_warnings: bool,
@@ -590,6 +594,184 @@ struct TagRollbackLog {
     tags: HashMap<(usize, String), Option<TagEntry>>,
     definitions: HashMap<u64, Option<CType>>,
     declaration_groups: HashMap<u64, Option<CType>>,
+}
+
+#[derive(Default)]
+struct InitializerTrieNode {
+    children: HashMap<usize, usize>,
+    entry: Option<usize>,
+}
+
+/// Active deep-initializer leaf writes indexed by their subobject path.
+/// Removed writes are tombstoned and dropped immediately; surviving writes
+/// keep their chronological source order without rescanning all prior paths.
+struct InitializerPathIndex {
+    nodes: Vec<InitializerTrieNode>,
+    entries: Vec<(Vec<usize>, Option<CheckedExpr>)>,
+    #[cfg(test)]
+    scans: usize,
+}
+
+impl InitializerPathIndex {
+    fn new() -> Self {
+        Self {
+            nodes: vec![InitializerTrieNode::default()],
+            entries: Vec::new(),
+            #[cfg(test)]
+            scans: 0,
+        }
+    }
+
+    fn prefix_has_non_string_aggregate(&mut self, path: &[usize]) -> bool {
+        let mut node = 0usize;
+        for (depth, &slot) in path.iter().enumerate() {
+            let Some(&child) = self.nodes[node].children.get(&slot) else {
+                return false;
+            };
+            node = child;
+            if depth + 1 == path.len() {
+                break;
+            }
+            #[cfg(test)]
+            {
+                self.scans += 1;
+            }
+            if let Some(entry) = self.nodes[node].entry {
+                if let Some((_, Some(checked))) = self.entries.get(entry) {
+                    if matches!(
+                        checked.ty.unqualified(),
+                        CType::Struct { .. } | CType::Union { .. } | CType::Array(..)
+                    ) && !matches!(checked.kind, CheckedExprKind::StringLiteral(_)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn take_subtree(&mut self, root: usize) {
+        let mut stack = vec![root];
+        while let Some(index) = stack.pop() {
+            #[cfg(test)]
+            {
+                self.scans += 1;
+            }
+            let (entry, children) = {
+                let node = &mut self.nodes[index];
+                (node.entry.take(), std::mem::take(&mut node.children))
+            };
+            if let Some(entry) = entry {
+                let _ = self.entries[entry].1.take();
+                #[cfg(test)]
+                {
+                    self.scans += 1;
+                }
+            }
+            stack.extend(children.into_values());
+        }
+    }
+
+    fn remove_path_subtree(&mut self, path: &[usize]) {
+        if path.is_empty() {
+            return;
+        }
+        let mut node = 0usize;
+        for (depth, &slot) in path.iter().enumerate() {
+            #[cfg(test)]
+            {
+                self.scans += 1;
+            }
+            let Some(&child) = self.nodes[node].children.get(&slot) else {
+                return;
+            };
+            if depth + 1 == path.len() {
+                self.nodes[node].children.remove(&slot);
+                self.take_subtree(child);
+                return;
+            }
+            node = child;
+        }
+    }
+
+    fn remove_union_siblings(&mut self, ty: &CType, path: &[usize]) {
+        let mut node = 0usize;
+        let mut current = ty;
+        for &slot in path {
+            if matches!(current.unqualified(), CType::Union { .. }) {
+                let others: Vec<usize> = self.nodes[node].children.iter()
+                    .filter_map(|(key, child)| (*key != slot).then_some(*child))
+                    .collect();
+                if !others.is_empty() {
+                    #[cfg(test)]
+                    {
+                        self.scans += 1;
+                    }
+                    self.nodes[node].children.retain(|key, _| *key == slot);
+                    for child in others {
+                        self.take_subtree(child);
+                    }
+                }
+            }
+            let Some(&child) = self.nodes[node].children.get(&slot) else {
+                return;
+            };
+            node = child;
+            current = match current.unqualified() {
+                CType::Struct { members, .. } | CType::Union { members, .. } =>
+                    match members.get(slot) {
+                        Some(member) => &member.ty,
+                        None => return,
+                    },
+                CType::Array(element, _) => element.as_ref(),
+                _ => return,
+            };
+        }
+    }
+
+    fn remove_exact_entry(&mut self, path: &[usize]) {
+        let mut node = 0usize;
+        for &slot in path {
+            let Some(&child) = self.nodes[node].children.get(&slot) else {
+                return;
+            };
+            node = child;
+        }
+        if let Some(entry) = self.nodes[node].entry.take() {
+            let _ = self.entries[entry].1.take();
+        }
+    }
+
+    fn remove_overridden(&mut self, ty: &CType, path: &[usize]) {
+        self.remove_union_siblings(ty, path);
+        self.remove_path_subtree(path);
+    }
+
+    fn remove_leaf_overrides(&mut self, ty: &CType, path: &[usize]) {
+        self.remove_union_siblings(ty, path);
+        self.remove_exact_entry(path);
+    }
+
+    fn insert_leaf(&mut self, path: Vec<usize>, checked: CheckedExpr) {
+        let mut node = 0usize;
+        for &slot in &path {
+            let next = match self.nodes[node].children.get(&slot).copied() {
+                Some(child) => child,
+                None => {
+                    let child = self.nodes.len();
+                    self.nodes.push(InitializerTrieNode::default());
+                    self.nodes[node].children.insert(slot, child);
+                    child
+                }
+            };
+            node = next;
+        }
+        let entry = self.entries.len();
+        self.entries.push((path, Some(checked)));
+        if let Some(previous) = self.nodes[node].entry.replace(entry) {
+            let _ = self.entries[previous].1.take();
+        }
+    }
 }
 
 impl Checker {
@@ -612,6 +794,10 @@ impl Checker {
             member_linear_comparisons: Cell::new(0),
             #[cfg(test)]
             complete_record_type_calls: Cell::new(0),
+            #[cfg(test)]
+            initializer_shallow_scans: Cell::new(0),
+            #[cfg(test)]
+            initializer_deep_scans: Cell::new(0),
             pack_policy: std::rc::Rc::new(RefCell::new(mini_c_syntax::pack::SourcePackPolicy::default())),
             suppress_operator_warnings: false, emitted_warnings: Vec::new(),
             conversion_warnings: RefCell::new(Vec::new()),
@@ -1956,54 +2142,6 @@ impl Checker {
         }
     }
 
-    /// Two paths overlap if they designate the same object, one contains
-    /// the other, or they select different arms of the same union. Distinct
-    /// struct/array members are independent, even if their bit-fields occupy
-    /// the same underlying storage unit.
-    fn initializer_paths_overlap(ty: &CType, a: &[usize], b: &[usize]) -> bool {
-        let mut current = ty;
-        for (left, right) in a.iter().zip(b) {
-            if left != right {
-                return matches!(current.unqualified(), CType::Union { .. });
-            }
-            current = match current.unqualified() {
-                CType::Struct { members, .. } | CType::Union { members, .. } =>
-                    match members.get(*left) {
-                        Some(member) => &member.ty,
-                        None => return true,
-                    },
-                CType::Array(element, _) => element.as_ref(),
-                _ => return true,
-            };
-        }
-        // Exact duplicate or parent/child overwrite.
-        true
-    }
-
-    /// An exact duplicate or selection of another union arm replaces the
-    /// entire earlier initializer. Other parent/child overlaps are handled
-    /// by descending into explicitly initialized leaves, so unrelated
-    /// subobjects survive later designated writes.
-    fn initializer_override_is_whole(ty: &CType, a: &[usize], b: &[usize]) -> bool {
-        if a == b { return true; }
-        let mut current = ty;
-        for (left, right) in a.iter().zip(b) {
-            if left != right {
-                return matches!(current.unqualified(), CType::Union { .. });
-            }
-            current = match current.unqualified() {
-                CType::Struct { members, .. } | CType::Union { members, .. } =>
-                    match members.get(*left) {
-                        Some(member) => &member.ty,
-                        None => return false,
-                    },
-                CType::Array(element, _) => element.as_ref(),
-                _ => return false,
-            };
-        }
-        false
-    }
-
     /// Expand a *braced* checked aggregate initializer into explicit
     /// leaf writes, with source-order subobject paths. Omitted members are
     /// intentionally absent: the enclosing object is zero-filled once by
@@ -2091,6 +2229,10 @@ impl Checker {
     fn check_deep_initializer(
         &mut self, values: &[Expr], ty: &CType, span: Span, is_static: bool,
     ) -> Result<CheckedExpr, Diagnostic> {
+        let any_designated = values.iter().any(|value| matches!(
+            value.without_location(), Expr::Designated { .. }
+        ));
+        let mut indexed = any_designated.then(InitializerPathIndex::new);
         let mut checked_paths: Vec<(Vec<usize>, CheckedExpr)> = Vec::new();
         // None means the initializer exhausted the enclosing object.
         // A later explicit designator may still select any valid path.
@@ -2159,36 +2301,47 @@ impl Checker {
             // that whole earlier copy, while Clang retains its siblings.
             // Braced parents are normalized to explicit leaves below;
             // non-braced aggregate copies remain fail-closed in this case.
-            if checked_paths.iter().any(|(prior, previous)|
-                path.starts_with(prior) && path.len() > prior.len()
-                && matches!(previous.ty.unqualified(),
-                    CType::Struct { .. } | CType::Union { .. } | CType::Array(..))
-                && !matches!(previous.kind, CheckedExprKind::StringLiteral(_)))
-            {
-                return Err(type_error(located,
-                    "partial override of non-braced aggregate initializer is unsupported"));
-            }
-            // A later initializer of an entire parent replaces all earlier
-            // children, including those omitted by its braces. Selecting a
-            // different union arm also replaces all prior writes to that
-            // union. Earlier whole-object values are kept when a later
-            // designator modifies only one child of the same object.
-            checked_paths.retain(|(prior, _)|
-                !Self::initializer_paths_overlap(ty, prior, &path)
-                || !(prior.starts_with(&path)
-                    || Self::initializer_override_is_whole(ty, prior, &path)));
-            let mut leaves = Vec::new();
-            Self::initializer_explicit_leaves(path.clone(), checked, &mut leaves);
-            for (leaf_path, leaf) in leaves {
-                // A later leaf overrides exactly that earlier leaf (or a
-                // different active union member), never its siblings. The
-                // displaced expression and its side effects leave checked IR.
-                checked_paths.retain(|(prior, _)|
-                    !Self::initializer_override_is_whole(ty, prior, &leaf_path));
-                checked_paths.push((leaf_path, leaf));
+            if let Some(index) = indexed.as_mut() {
+                if index.prefix_has_non_string_aggregate(&path) {
+                    return Err(type_error(located,
+                        "partial override of non-braced aggregate initializer is unsupported"));
+                }
+                // A later initializer of an entire parent replaces all earlier
+                // children, including those omitted by its braces. Selecting a
+                // different union arm also replaces all prior writes to that
+                // union. Earlier whole-object values are kept when a later
+                // designator modifies only one child of the same object.
+                index.remove_overridden(ty, &path);
+                let mut leaves = Vec::new();
+                Self::initializer_explicit_leaves(path.clone(), checked, &mut leaves);
+                for (leaf_path, leaf) in leaves {
+                    // A later leaf overrides exactly that earlier leaf (or a
+                    // different active union member), never its siblings. The
+                    // displaced expression and its side effects leave checked IR.
+                    index.remove_leaf_overrides(ty, &leaf_path);
+                    index.insert_leaf(leaf_path, leaf);
+                }
+            } else {
+                // All-positional brace elision walks the subobject cursor
+                // monotonically, so no prior path can overlap and leaves append
+                // directly without any override rescan.
+                let mut leaves = Vec::new();
+                Self::initializer_explicit_leaves(path.clone(), checked, &mut leaves);
+                checked_paths.extend(leaves);
             }
             next_path = Self::initializer_next_subobject(ty, &path);
         }
+        #[cfg(test)]
+        let deep_scans = indexed.as_ref().map_or(0, |index| index.scans);
+        let checked_paths = match indexed {
+            Some(index) => index.entries.into_iter()
+                .filter_map(|(path, value)| value.map(|value| (path, value)))
+                .collect(),
+            None => checked_paths,
+        };
+        #[cfg(test)]
+        self.initializer_deep_scans
+            .set(self.initializer_deep_scans.get() + deep_scans);
         Ok(CheckedExpr::value(ty.clone(),
             CheckedExprKind::DeepInitializer(checked_paths)))
     }
@@ -2208,6 +2361,9 @@ impl Checker {
         // static object emitters pack only each selected bit range and leave
         // neighboring fields intact.
         if let Expr::Initializer(values) = original {
+            let any_designated = values.iter().any(|value| matches!(
+                value.without_location(), Expr::Designated { .. }
+            ));
             if values.iter().any(|value| matches!(
                 value.without_location(), Expr::Designated { path, .. } if path.len() > 1
             )) {
@@ -2220,6 +2376,9 @@ impl Checker {
                 Vec::with_capacity(values.len());
             let mut cursor = 0usize;
             let mut has_designators = false;
+            let is_union_type = matches!(ty.unqualified(), CType::Union { .. });
+            let mut override_slots: Option<HashMap<usize, usize>> =
+                (any_designated && !is_union_type).then(HashMap::new);
             let array = matches!(ty.unqualified(), CType::Array(..));
             for value in values {
                 let designated = matches!(value.without_location(), Expr::Designated { .. });
@@ -2274,8 +2433,7 @@ impl Checker {
                         return self.check_object_initializer(value, ty, span, is_static);
                     }
                 };
-                let is_union = matches!(ty.unqualified(), CType::Union { .. });
-                if !array && is_union && !entries.is_empty() && !designated {
+                if !array && is_union_type && !entries.is_empty() && !designated {
                     // Undesignated union initialization still selects only
                     // its first member. A later explicit .member, however,
                     // can replace the earlier selected arm as a whole.
@@ -2303,19 +2461,28 @@ impl Checker {
                     }
                     Err(error) => return Err(error),
                 };
-                if is_union {
+                if is_union_type {
                     // Every new explicit union selection completely replaces
                     // the previously active member, including any side effects.
                     entries.clear();
-                } else {
-                    // Duplicate struct/array/bit-field leaf: retain only the
-                    // last initializer, preserving final source order.
-                    entries.retain(|(old, _)| *old != slot);
+                } else if let Some(slots) = override_slots.as_mut() {
+                    slots.insert(slot, entries.len());
                 }
                 entries.push((slot, checked));
                 cursor = slot.checked_add(1)
                     .ok_or_else(|| type_error(span, "initializer cursor overflow"))?;
             }
+            let entries = match override_slots {
+                Some(slots) => {
+                    #[cfg(test)]
+                    self.initializer_shallow_scans
+                        .set(self.initializer_shallow_scans.get() + entries.len());
+                    entries.into_iter().enumerate().filter_map(|(index, (slot, value))| {
+                        (slots.get(&slot) == Some(&index)).then_some((slot, value))
+                    }).collect()
+                }
+                None => entries,
+            };
             return Ok(CheckedExpr::value(ty.clone(),
                 if has_designators {
                     CheckedExprKind::SparseInitializer(entries)

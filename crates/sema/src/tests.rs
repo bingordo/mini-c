@@ -762,6 +762,92 @@ fn c99_partial_parent_child_initializers_preserve_explicit_leaves_and_reset_sibl
 }
 
 #[test]
+fn dense_and_repeated_initializers_use_bounded_override_work() {
+    const N: usize = 4096;
+    let values = (0..N).map(|i| (i % 257).to_string())
+        .collect::<Vec<_>>().join(",");
+    let source = format!("int dense[{N}] = {{ {values} }};");
+    let (checker, items) = checked_with_checker(&source);
+    assert_eq!(checker.initializer_shallow_scans.get(), 0);
+    assert_eq!(checker.initializer_deep_scans.get(), 0);
+    let CheckedItem::Declaration(dense) = &items[0] else { panic!("dense") };
+    let Some(CheckedExpr { kind: CheckedExprKind::Initializer(entries), .. }) =
+        &dense.initializer else { panic!("dense initializer") };
+    assert_eq!(entries.len(), N);
+    assert_eq!(const_eval::evaluate(&entries[N - 1], Target::default()),
+        const_eval::evaluate(&entries[(N - 1) % 257], Target::default()));
+
+    const WRITES: usize = 2048;
+    let mut repeated_values = String::new();
+    for i in 0..WRITES {
+        if i > 0 { repeated_values.push(','); }
+        repeated_values.push_str(&format!("[{}]={}", i % 16, i));
+    }
+    let source = format!("int repeated[16] = {{ {repeated_values} }};");
+    let (checker, items) = checked_with_checker(&source);
+    assert_eq!(checker.initializer_shallow_scans.get(), WRITES);
+    assert_eq!(checker.initializer_deep_scans.get(), 0);
+    let CheckedItem::Declaration(repeated) = &items[0] else { panic!("repeated") };
+    let Some(CheckedExpr { kind: CheckedExprKind::SparseInitializer(entries), .. }) =
+        &repeated.initializer else { panic!("sparse initializer") };
+    assert_eq!(entries.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
+        (0..16).collect::<Vec<_>>());
+
+    let (checker, items) = checked_with_checker(
+        "union U { unsigned a:3; unsigned b:5; };\n\
+         union U u = { .a=1, .b=3, .a=5, .b=6, .a=9 };");
+    assert_eq!(checker.initializer_shallow_scans.get(), 0);
+    let CheckedItem::Declaration(union) = &items[1] else { panic!("union") };
+    let Some(CheckedExpr { kind: CheckedExprKind::SparseInitializer(entries), .. }) =
+        &union.initializer else { panic!("sparse union") };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, 0);
+
+    let mut matrix_values = String::new();
+    for i in 0..64 * 64 {
+        if i > 0 { matrix_values.push(','); }
+        matrix_values.push_str(&(i % 97).to_string());
+    }
+    let source = format!("int matrix[64][64] = {{ {matrix_values} }};");
+    let (checker, items) = checked_with_checker(&source);
+    assert_eq!(checker.initializer_shallow_scans.get(), 0);
+    assert_eq!(checker.initializer_deep_scans.get(), 0);
+    let CheckedItem::Declaration(matrix) = &items[0] else { panic!("matrix") };
+    let Some(CheckedExpr { kind: CheckedExprKind::DeepInitializer(entries), .. }) =
+        &matrix.initializer else { panic!("deep matrix") };
+    assert_eq!(entries.len(), 64 * 64);
+    assert_eq!(entries.first().map(|(path, _)| path.as_slice()), Some(&[0, 0][..]));
+    assert_eq!(entries.last().map(|(path, _)| path.as_slice()), Some(&[63, 63][..]));
+
+    const GRID_WRITES: usize = 1024;
+    let mut grid_values = String::new();
+    for i in 0..GRID_WRITES {
+        if i > 0 { grid_values.push(','); }
+        grid_values.push_str(&format!("[{}][{}]={}", (i / 4) % 4, i % 4, i));
+    }
+    let source = format!("int grid[4][4] = {{ {grid_values} }};");
+    let (checker, items) = checked_with_checker(&source);
+    assert_eq!(checker.initializer_shallow_scans.get(), 0);
+    assert!(checker.initializer_deep_scans.get() <= GRID_WRITES * 8,
+        "deep designator work must stay linear: {}", checker.initializer_deep_scans.get());
+    let CheckedItem::Declaration(grid) = &items[0] else { panic!("grid") };
+    let Some(CheckedExpr { kind: CheckedExprKind::DeepInitializer(entries), .. }) =
+        &grid.initializer else { panic!("deep grid") };
+    assert_eq!(entries.len(), 16);
+
+    let source = concat!(
+        "union U { struct P { int x; int y; } p; unsigned long raw; };\n",
+        "union U u = { .p.x=1, .p.y=2, .raw=3, .p.y=4 };"
+    );
+    let (_, items) = checked_with_checker(source);
+    let CheckedItem::Declaration(union) = &items[1] else { panic!("deep union") };
+    let Some(CheckedExpr { kind: CheckedExprKind::DeepInitializer(entries), .. }) =
+        &union.initializer else { panic!("deep union initializer") };
+    assert_eq!(entries.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(),
+        vec![vec![0, 1]]);
+}
+
+#[test]
 fn c99_compound_literals_have_object_types_lvalues_and_inferred_array_bounds() {
     let checked = check(concat!(
         "typedef int Word;",
