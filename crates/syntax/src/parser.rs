@@ -4144,6 +4144,34 @@ mod tests {
         assert_eq!(stmts[0], Stmt::Expr(Some(Expr::StringLiteral(b"hi\n\0".to_vec()))));
     }
     #[test]
+    fn escape_prefix_rules_decode_in_parser_with_token_error_spans() {
+        let source = concat!(
+            r#"int f(void){ "\n\x000000000000000041\101\0\08";"#,
+            r#" '\377'; '\x000041'; '\0'; return 0; }"#,
+        );
+        let mut parser = Parser::new(source);
+        let item = parser.next_item().unwrap().unwrap();
+        let ExternalItem::Function(function) = item else { panic!("expected function"); };
+        let Stmt::Block(stmts) = function.body else { panic!("expected block"); };
+        assert_eq!(stmts[0], Stmt::Expr(Some(Expr::StringLiteral(
+            vec![10, 65, 65, 0, 0, b'8', 0]))));
+        assert_eq!(stmts[1], Stmt::Expr(Some(Expr::Int(255))));
+        assert_eq!(stmts[2], Stmt::Expr(Some(Expr::Int(65))));
+        assert_eq!(stmts[3], Stmt::Expr(Some(Expr::Int(0))));
+
+        let source = r#"int f(void){ return "\x"; }"#;
+        let start = source.find(r#""\x""#).unwrap();
+        let error = Parser::new(source).next_item().unwrap_err();
+        assert_eq!(error.message, "hex escape needs a digit");
+        assert_eq!(error.span, Span { lo: start, hi: start + r#""\x""#.len() });
+
+        let source = r#"int f(void){ return '\400'; }"#;
+        let start = source.find(r"'\400'").unwrap();
+        let error = Parser::new(source).next_item().unwrap_err();
+        assert_eq!(error.message, "octal character escape exceeds supported byte value");
+        assert_eq!(error.span, Span { lo: start, hi: start + r"'\400'".len() });
+    }
+    #[test]
     fn c99_bitfield_member_declarators_preserve_integer_width_expressions() {
         let mut p = Parser::new(concat!(
             "struct Flags {unsigned int a:3, b:5; signed int c:7; int tail;};",

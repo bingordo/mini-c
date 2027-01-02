@@ -38,34 +38,27 @@ pub fn decode_narrow_string(text: &str) -> Result<Vec<u8>, &'static str> {
                 None => return Err("non-ASCII narrow string unsupported"),
             }
         }
-        i += 1;
-        if i == end { return Err("truncated string escape"); }
-        if !b[i].is_ascii() {
+        if i + 1 == end { return Err("truncated string escape"); }
+        if !b[i + 1].is_ascii() {
             // A raw byte or non-ASCII character directly after a backslash is
             // not a supported escape. This previously failed when the escape
             // spelling was re-encoded as UTF-8.
             return Err("non-ASCII escape in string literal unsupported");
         }
-        let start = i;
-        if b[i] == b'x' {
-            i += 1;
-            while i < end && b[i].is_ascii_hexdigit() { i += 1; }
-            if i == start + 1 { return Err("hex escape needs a digit"); }
-        } else if matches!(b[i], b'0'..=b'7') {
-            i += 1;
-            while i < end && i < start+3 && matches!(b[i], b'0'..=b'7') { i += 1; }
-        } else {
-            i += 1;
+        match crate::char_literal::decode_escape(&b[i..end]) {
+            Ok((value, consumed)) => {
+                out.push(value);
+                i += consumed;
+            }
+            Err(error) => {
+                return Err(match error {
+                    "truncated character escape" => "truncated string escape",
+                    "hex character escape requires a hex digit"
+                    | "invalid hex character escape" => "hex escape needs a digit",
+                    other => other,
+                });
+            }
         }
-        // Reuse the character constant decoder for identical C escape rules.
-        let mut quoted = Vec::with_capacity(i-start+3);
-        quoted.push(b'\'');
-        quoted.push(b'\\');
-        quoted.extend_from_slice(&b[start..i]);
-        quoted.push(b'\'');
-        let spelling = std::str::from_utf8(&quoted).map_err(|_| "invalid escape encoding")?;
-        let value = crate::char_literal::parse_ascii_character(spelling)?;
-        out.push(value as u8);
     }
     out.push(0);
     Ok(out)
@@ -79,11 +72,32 @@ mod tests {
         assert_eq!(decode_narrow_string(r#""hello""#), Ok(b"hello\0".to_vec()));
         assert_eq!(decode_narrow_string(r#""a\n\x42\101\0""#), Ok(b"a\nBA\0\0".to_vec()));
         assert_eq!(decode_narrow_string(r#""\"\\\?""#), Ok(b"\"\\?\0".to_vec()));
+        assert_eq!(decode_narrow_string(r#""\08""#), Ok(vec![0, b'8', 0]));
+        assert_eq!(decode_narrow_string(r#""\1234""#), Ok(vec![0o123, b'4', 0]));
+        assert_eq!(decode_narrow_string(r#""\x4g""#), Ok(vec![4, b'g', 0]));
+        assert_eq!(decode_narrow_string(r#""\x000000000000000041""#), Ok(vec![65, 0]));
+        assert_eq!(decode_narrow_string(r#""a\0b""#), Ok(vec![b'a', 0, b'b', 0]));
+        let many = format!("\"{}\"", "\\n".repeat(4096));
+        let decoded = decode_narrow_string(&many).unwrap();
+        assert_eq!(decoded.len(), 4097);
+        assert!(decoded[..4096].iter().all(|&byte| byte == b'\n'));
+        assert_eq!(decoded[4096], 0);
+        let long_hex = format!("\"\\x{}1\"", "0".repeat(4096));
+        assert_eq!(decode_narrow_string(&long_hex), Ok(vec![1, 0]));
     }
     #[test]
     fn rejects_invalid_escapes() {
         for s in [r#""\x""#, r#""\q""#, r#""\400""#, r#""\x100""#, "\"unterminated", "\"line\nbreak\""] {
             assert!(decode_narrow_string(s).is_err(), "{s:?}");
+        }
+        for (s, reason) in [
+            (r#""\x""#, "hex escape needs a digit"),
+            (r#""\xg""#, "hex escape needs a digit"),
+            (r#""\q""#, "unsupported character escape"),
+            (r#""\400""#, "octal character escape exceeds supported byte value"),
+            (r#""\x100""#, "hex character escape exceeds supported byte value"),
+        ] {
+            assert_eq!(decode_narrow_string(s), Err(reason), "{s:?}");
         }
     }
     #[test]
