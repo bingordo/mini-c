@@ -1,6 +1,6 @@
 //! Macro table, macro definitions, and the *hide set* tracked per expansion.
 
-use rcc_data_structures::{FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Canonical spelling of the variadic pseudo-parameter.
 ///

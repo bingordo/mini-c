@@ -86,6 +86,9 @@ jobs:
       - name: Vendored source-map unit tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path vendor/rcc_span/Cargo.toml --target-dir target
+      - name: Preprocessing session and target unit tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path vendor/rcc_session/Cargo.toml --target-dir target
       - name: Vendored lexer unit tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path vendor/rcc_lexer/Cargo.toml --target-dir target

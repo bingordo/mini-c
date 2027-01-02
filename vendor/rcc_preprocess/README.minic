@@ -4,20 +4,19 @@ aa7ba4115a986cd533965ae297de6490315c35cb, originally
 licensed MIT OR Apache-2.0 according to its Cargo.toml.
 
 The lexer also has a narrow source copy in ../rcc_lexer for GNU dollar
-identifiers; session, source maps and other rcc dependencies remain pinned
-at the original upstream commit.
+identifiers; the session and source maps are locally maintained from the same
+upstream revision. The former rcc_data_structures crate only re-exported
+rustc-hash collections used here; those imports now use rustc-hash directly.
 
 Mini-C patches src/expand.rs to track macro invocation location separately
 from the spelling span through token substitution, rescanning and builtins.
 The original spelling spans must remain untouched so #/## keep their C99
 semantics. See docs/Internal_CPP_Prototype.md and issue #12.
 
-Mini-C adds src/source_charset.rs and uses it in load_include_source_bounded
-(src/lib.rs) so included files decode with the same GCC-compatible,
-byte-preserving input charset policy as the Mini-C preprocess crate
-(mirror of mini-c-syntax::source_charset; the vendored crates do not depend
-on Mini-C crates). Non-UTF-8 bytes in comments and literals are preserved as
-private-use escape characters instead of rejecting the header; bytes in
+Mini-C uses the shared mini-c-syntax::source_charset decoder via
+src/source_charset.rs so root and included files decode with the same
+GCC-compatible, byte-preserving input charset policy. Non-UTF-8 bytes in comments and literals are
+preserved as private-use escape characters instead of rejecting the header; bytes in
 token position are still diagnosed by the lexer. See issue #10642.
 
 Do not replace this copy with upstream blindly: run the direct/macro-wrapped

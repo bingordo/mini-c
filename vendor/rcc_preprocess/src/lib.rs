@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rcc_data_structures::FxHashMap;
+use rustc_hash::FxHashMap;
 
 // Bound ordinary runs whose expansion cannot consume tokens after the chunk.
 // Runs that might invoke function-like macros or _Pragma retain the original

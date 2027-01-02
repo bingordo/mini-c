@@ -6,14 +6,8 @@ rust-version = "1.82"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/noname0310/rcc"
 publish = false
-description = "Compilation session: options, source map, diagnostic handler"
-
-[features]
-default = []
-clap = ["dep:clap"]
+description = "Mini-C preprocessing session: options, source map, diagnostic handler"
 
 [dependencies]
 rcc_span = { path = "../rcc_span" }
 rcc_errors = { path = "../rcc_errors" }
-rcc_target = { path = "../rcc_target" }
-clap = { version = "4", features = ["derive"], optional = true }

@@ -1,74 +1,12 @@
-//! Byte-preserving source decode for included files.
-//!
-//! Mirror of `mini-c-syntax::source_charset` (see that module for the full
-//! rationale): GCC's default UTF-8 input charset passes bytes through
-//! untouched inside comments and literals, so this vendored crate decodes
-//! include sources with the same private-use escape policy instead of
-//! rejecting non-UTF-8 headers. The copy exists here because the vendored
-//! rcc crates deliberately do not depend on Mini-C crates; keep the two in
-//! sync when either changes. Escape characters are resolved back to their
-//! original bytes by the Mini-C syntax crate's literal decoders.
+//! Use the same byte-preserving decoder for root and included C sources.
 
-use std::borrow::Cow;
-
-/// Private-use base added to an undecodable source byte; mirrors
-/// `mini_c_syntax::source_charset::ESCAPE_BASE`.
-const ESCAPE_BASE: u32 = 0xE000;
-
-/// Map one undecodable source byte to its private-use escape character.
-fn escape_byte(byte: u8) -> char {
-    char::from_u32(ESCAPE_BASE + u32::from(byte))
-        .expect("private-use escape base plus byte is a valid char")
-}
-
-/// Decode source bytes the way GCC's default UTF-8 input charset accepts
-/// them: valid UTF-8 passes through unchanged and every other byte is
-/// preserved as a private-use escape character. Single pass, never fails;
-/// bytes in token position are diagnosed later by the lexer.
-pub fn decode_source_bytes(bytes: &[u8]) -> Cow<'_, str> {
-    let mut error = match std::str::from_utf8(bytes) {
-        Ok(text) => return Cow::Borrowed(text),
-        Err(error) => error,
-    };
-    let mut text = String::with_capacity(bytes.len());
-    let mut rest = bytes;
-    loop {
-        let valid = error.valid_up_to();
-        text.push_str(
-            std::str::from_utf8(&rest[..valid]).expect("valid_up_to prefix must be UTF-8"),
-        );
-        rest = &rest[valid..];
-        match error.error_len() {
-            Some(len) => {
-                for &byte in &rest[..len] {
-                    text.push(escape_byte(byte));
-                }
-                rest = &rest[len..];
-            }
-            None => {
-                for &byte in rest {
-                    text.push(escape_byte(byte));
-                }
-                rest = &[];
-            }
-        }
-        if rest.is_empty() {
-            break;
-        }
-        match std::str::from_utf8(rest) {
-            Ok(tail) => {
-                text.push_str(tail);
-                break;
-            }
-            Err(next) => error = next,
-        }
-    }
-    Cow::Owned(text)
-}
+pub use mini_c_syntax::source_charset::decode_source_bytes;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mini_c_syntax::source_charset::ESCAPE_BASE;
+    use std::borrow::Cow;
 
     #[test]
     fn matches_the_syntax_crate_mapping() {
