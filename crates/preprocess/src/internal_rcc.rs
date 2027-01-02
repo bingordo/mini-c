@@ -1,14 +1,14 @@
 //! Experimental, independently hosted C99 preprocessor adapter.
 //!
 //! This is NOT a dependency of Mini-C's lexer/parser/sema. It consumes the
-//! expanded preprocessing tokens of rcc_preprocess and converts them back to
+//! expanded preprocessing tokens of the Mini-C engine and converts them back to
 //! token-separated C text for Mini-C's unchanged, standalone parser.
 //! The adapter is feature gated pending GCC/Clang differential validation.
 use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc};
 
-use rcc_errors::Level;
-use rcc_lexer::PpTokenKind;
-use rcc_session::{Arch, DataModel, Endianness, Environment, Os, Session, TargetTriple};
+use mini_c_pp_engine::diagnostics::Level;
+use mini_c_pp_engine::lexer::PpTokenKind;
+use mini_c_pp_engine::session::{Arch, DataModel, Endianness, Environment, Os, Session, TargetTriple};
 
 // Both adapters snapshot traces while the source map is still live.
 macro_rules! capture_expansion {
@@ -29,12 +29,12 @@ macro_rules! capture_expansion {
         pending.push((key, current));
         frame = current.parent.as_ref();
     }
-    let site = |frame: &rcc_preprocess::expand::ExpansionFrame, definition: bool| {
+    let site = |frame: &mini_c_pp_engine::expand::ExpansionFrame, definition: bool| {
         let span = if definition { frame.definition } else { frame.invocation };
         if span.file.0 == u32::MAX { return None; }
         let physical = map.file(span.file);
         let raw = physical.source_slice(span.lo.0 as usize..span.hi.0 as usize)?;
-        let logical = rcc_lexer::strip_line_splices(raw);
+        let logical = mini_c_pp_engine::lexer::strip_line_splices(raw);
         let (start_rel, end_rel) = crate::token_origins::logical_physical_bounds(raw, logical.len());
         let start = span.lo.0 as usize + start_rel;
         let end = span.lo.0 as usize + end_rel;
@@ -79,10 +79,10 @@ pub use parser_tokens::CppTokens;
 /// -E, -std=<standard>, -I<path>, -D<name>[=<value>] and -U<name>. Unknown
 /// flags fail closed. This function never launches an external C preprocessor
 /// or shell.
-fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options, String> {
-    let mut opts = rcc_session::Options::default();
+fn options_from_args(args: &[std::ffi::OsString]) -> Result<mini_c_pp_engine::session::Options, String> {
+    let mut opts = mini_c_pp_engine::session::Options::default();
     // Hosted-mode include discovery is done by the adapter, not by
-    // rcc_session::Options::default(): the latter intentionally starts
+    // mini_c_pp_engine::session::Options::default(): the latter intentionally starts
     // with no system include roots. Keep user -isystem directories ahead
     // of the discovered target/host defaults.
     let mut no_stdinc = false;
@@ -122,9 +122,9 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options
         if let Some(standard) = arg.strip_prefix("-std=") {
             gnu_dialect = Some(standard.starts_with("gnu"));
             opts.language_standard = match standard {
-                "c99" | "gnu99" => rcc_session::LanguageStandard::C99,
-                "c11" | "gnu11" => rcc_session::LanguageStandard::C11,
-                "c17" | "gnu17" | "c18" | "gnu18" => rcc_session::LanguageStandard::C17,
+                "c99" | "gnu99" => mini_c_pp_engine::session::LanguageStandard::C99,
+                "c11" | "gnu11" => mini_c_pp_engine::session::LanguageStandard::C11,
+                "c17" | "gnu17" | "c18" | "gnu18" => mini_c_pp_engine::session::LanguageStandard::C17,
                 _ => return Err(format!(
                     "unsupported internal preprocessor option {arg:?}; use --cpp=cc for this switch"
                 )),
@@ -132,7 +132,7 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options
             continue;
         }
         if let Some(arch @ ("x86_64" | "aarch64")) = arg.strip_prefix("--cpp-target=") {
-            opts.target = rcc_session::TargetInfo::from_triple(
+            opts.target = mini_c_pp_engine::session::TargetInfo::from_triple(
                 &TargetTriple::new(format!("{arch}-unknown-linux-gnu")),
             ).map_err(|error| error.to_string())?;
             wasm32_target = false;
@@ -142,7 +142,7 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options
             // The pinned target library has no RISC-V variant. Use its LP64
             // layout with a preprocessing-only triple; predefined installation
             // recognizes this triple instead of the placeholder architecture.
-            opts.target = rcc_session::TargetInfo::baseline();
+            opts.target = mini_c_pp_engine::session::TargetInfo::baseline();
             opts.target.triple = TargetTriple::new(format!("{isa}-unknown-none"));
             opts.target.os = Os::None;
             opts.target.env = Environment::Unknown;
@@ -150,7 +150,7 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options
             continue;
         }
         if arg == "--cpp-target=wasm32" {
-            opts.target = rcc_session::TargetInfo::baseline();
+            opts.target = mini_c_pp_engine::session::TargetInfo::baseline();
             // The reused rcc frontend currently has no Wasm architecture
             // variant. Its target layout and OS are public data: configure
             // the exact ILP32 C sizes here and suppress the temporary i386
@@ -242,15 +242,15 @@ fn options_from_args(args: &[std::ffi::OsString]) -> Result<rcc_session::Options
 
 use crate::token_origins::{MacroOrigin, SourceSite, TokenOrigin, TokenOrigins};
 use mini_c_syntax::diag::{SourceWarningPolicy, SourceWarningSetting};
-use rcc_preprocess::{DiagnosticPragmaEvent, PackPragmaEvent};
+use mini_c_pp_engine::{DiagnosticPragmaEvent, PackPragmaEvent};
 
 /// Dump the actual initial macro inventory without reading a translation unit.
 /// Dynamic builtins use an explicit sentinel rather than a fabricated value.
 pub fn predefined_macro_dump(args: &[std::ffi::OsString]) -> Result<String, String> {
-    use rcc_preprocess::macros::MacroKind;
+    use mini_c_pp_engine::macros::MacroKind;
     let (mut session, _) = Session::for_test();
     session.opts = options_from_args(args)?;
-    let mut pp = rcc_preprocess::Preprocessor::new(&mut session);
+    let mut pp = mini_c_pp_engine::Preprocessor::new(&mut session);
     pp.install_cli_defines();
     pp.install_predefined();
     pp.install_cli_undefines();
@@ -282,7 +282,7 @@ pub fn predefined_macro_dump(args: &[std::ffi::OsString]) -> Result<String, Stri
                 // Dump the logical (phase-2 spliced) spelling so the
                 // inventory matches GCC -dM output (#10650).
                 let raw = &file.src[token.span.lo.0 as usize..token.span.hi.0 as usize];
-                replacement.push_str(&rcc_lexer::strip_line_splices(raw));
+                replacement.push_str(&mini_c_pp_engine::lexer::strip_line_splices(raw));
             }
             replacement
         };
@@ -472,7 +472,7 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
         let map = session.source_map.read().unwrap();
         escape_marker_filename(&map.file(root).name.to_string_lossy())
     };
-    let mut preprocessor = rcc_preprocess::Preprocessor::new(&mut session);
+    let mut preprocessor = mini_c_pp_engine::Preprocessor::new(&mut session);
     if track { preprocessor.enable_expansion_traces(); }
     if track_policy { preprocessor.enable_diagnostic_events(); }
     preprocessor.enable_pack_events();
@@ -536,7 +536,7 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
             // splice bytes it covers (#10650). Leading splices belong to
             // no logical character; map the logical token boundary to the
             // physical start/end used by diagnostics and line markers.
-            let spelling = rcc_lexer::strip_line_splices(raw);
+            let spelling = mini_c_pp_engine::lexer::strip_line_splices(raw);
             let (start_rel, end_rel) = crate::token_origins::logical_physical_bounds(raw, spelling.len());
             let logical_lo = lo + start_rel;
             let logical_hi = lo + end_rel;
@@ -603,7 +603,7 @@ fn run_file(path: &Path, args: &[std::ffi::OsString], track: bool, track_policy:
         }
     });
 
-    // The narrow rcc_preprocess patch preserves the invocation site of
+    // The preprocessing engine preserves the invocation site of
     // replacement-list tokens separately from their spelling spans, so
     // __LINE__ and __FILE__ inside nested macro calls use the caller.
     // Keep rcc's logical #line map alive while reconstructing the Mini-C
@@ -1242,7 +1242,7 @@ int zba;
         assert_eq!(opts.target.pointer_width,32);
         assert_eq!(opts.target.layouts.long.size,4);
         assert_eq!(opts.target.layouts.pointer.size,4);
-        assert_eq!(opts.target.os,rcc_session::Os::None);
+        assert_eq!(opts.target.os,mini_c_pp_engine::session::Os::None);
 
         let dir=std::env::temp_dir().join(format!(
             "mini-c-wasm32-internal-cpp-{}-{}",
@@ -2067,17 +2067,17 @@ const char *macro = __FILE__;
     fn language_standard_options_select_matching_predefined_version() {
         assert_eq!(
             options_from_args(&[OsString::from("-E")]).unwrap().language_standard,
-            rcc_session::LanguageStandard::C99,
+            mini_c_pp_engine::session::LanguageStandard::C99,
         );
         for (flag, expected, version) in [
-            ("-std=c99", rcc_session::LanguageStandard::C99, "199901L"),
-            ("-std=gnu99", rcc_session::LanguageStandard::C99, "199901L"),
-            ("-std=c11", rcc_session::LanguageStandard::C11, "201112L"),
-            ("-std=gnu11", rcc_session::LanguageStandard::C11, "201112L"),
-            ("-std=c17", rcc_session::LanguageStandard::C17, "201710L"),
-            ("-std=gnu17", rcc_session::LanguageStandard::C17, "201710L"),
-            ("-std=c18", rcc_session::LanguageStandard::C17, "201710L"),
-            ("-std=gnu18", rcc_session::LanguageStandard::C17, "201710L"),
+            ("-std=c99", mini_c_pp_engine::session::LanguageStandard::C99, "199901L"),
+            ("-std=gnu99", mini_c_pp_engine::session::LanguageStandard::C99, "199901L"),
+            ("-std=c11", mini_c_pp_engine::session::LanguageStandard::C11, "201112L"),
+            ("-std=gnu11", mini_c_pp_engine::session::LanguageStandard::C11, "201112L"),
+            ("-std=c17", mini_c_pp_engine::session::LanguageStandard::C17, "201710L"),
+            ("-std=gnu17", mini_c_pp_engine::session::LanguageStandard::C17, "201710L"),
+            ("-std=c18", mini_c_pp_engine::session::LanguageStandard::C17, "201710L"),
+            ("-std=gnu18", mini_c_pp_engine::session::LanguageStandard::C17, "201710L"),
         ] {
             let opts = options_from_args(&[OsString::from(flag)]).unwrap();
             assert_eq!(opts.language_standard, expected, "{flag}");
